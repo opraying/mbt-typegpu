@@ -1,0 +1,2556 @@
+///|
+/// CPU `simulate`: a tree-walking interpreter for `GpuFn` bodies,
+/// the MoonBit analogue of upstream TypeGPU's
+/// `tgpu['~unstable'].simulate`. It executes a shader function on
+/// the host with plain values so authored shader logic (loops,
+/// branches, vector math) can be unit-tested without a GPU.
+///
+/// ## Values
+/// `SimValue` has one variant per numeric family:
+/// - `Scalar(Double)` — an `f32`, held (and computed) in `Double`.
+/// - `Int(Int32)` / `UInt(UInt32)` — `i32` / `u32` scalars.
+/// - `Bool(Bool)`.
+/// - `VecF(VecI/VecU)` — fixed-length vectors of the three numeric
+///   families. Local arrays and `ObjectLit`s are represented as
+///   these vectors (see below).
+///
+/// Conversions follow simplified WGSL rules: in binary operations
+/// float dominates (`f32` wins); otherwise unsigned wins over
+/// signed. Exact values are never silently rounded through
+/// `Double` when both operands are integers (integer arithmetic
+/// runs in `Int64` and truncates to 32 bits on rebuild).
+///
+/// ## Errors
+/// `simulate` has no `Result` channel: unsupported constructs,
+/// type/shape mismatches, unbound variables, arity mismatches and
+/// fuel exhaustion `abort` with a `"simulate: ..."` message (the
+/// same programmer-error style as `schema.mbt`'s `pack`). Tests
+/// therefore cover happy paths only.
+///
+/// ## Supported subset (v1)
+/// - Statements: blocks, `let`/`var` (scope is one flat mutable
+///   environment; `let` mutability is not enforced), assignment
+///   (`=` and compound `+= -= *= /= %= &= |= ^= <<= >>=`),
+///   expression statements, `return` (bare `return` and falling
+///   off the end yield the return-type zero, or `Scalar(0.0)` for
+///   void functions), `if`, `for`, `for-of` over vectors,
+///   `break`/`continue`, `switch` (first matching case, `None`
+///   case is the default; no fallthrough, matching WGSL), and
+///   postfix `++`/`--`.
+/// - Expressions: numeric/bool literals, variables (locals, then
+///   the `externals~` map, then comptime `GpuFn` externals),
+///   arithmetic/bitwise/comparison/logical operators, ternary,
+///   swizzle members (`.x/.y/.z/.w`, `.r/.g/.b/.a`, `.s/.t/.p/.q`,
+///   single- and multi-component), indexing into vectors (a
+///   `Str` index is treated as a swizzle name), array literals,
+///   and object literals (2/3/4 fields become `VecF` of length
+///   2/3/4, mirroring WGSL lowering; named non-swizzle field
+///   access aborts).
+/// - Calls: scalar conversions (`f32`/`i32`/`u32`/`bool`), vector
+///   constructors (`vecNf`/`vecNi`/`vecNu`, with splat for a
+///   single scalar argument and flattening composition such as
+///   `vec4f(vec3f, w)`), `array(...)`, and the CPU builtin table
+///   in `dispatch_builtin` (gated on `builtin_sig`/`wgsl_method_name`
+///   from `builtins.mbt`; `std.`/`d.` prefixes and method-style
+///   callees like `"x.abs"` are normalized the same way `wgsl.mbt`
+///   lowering normalizes them).
+/// - Comparisons are scalar-only in v1, except whole-vector
+///   `==`/`!=` (same length and components). Vector `<` etc.
+///   abort. `??` evaluates only its left operand (mirroring
+///   lowering, where coalesce degrades to the left operand).
+///   `&&`/`||` short-circuit and return `Bool`.
+/// - Assignments to a whole variable, a single-component swizzle
+///   (`.x = ...`), an index, or a `"$"` member of an external in
+///   the `externals~` map (which is updated in place).
+///
+/// ## CPU builtin coverage
+/// Implemented whenever the registry (`all_builtins`) lists them:
+/// the transcendental set (`sin cos tan asin acos atan atan2 sinh
+/// cosh tanh asinh acosh atanh exp exp2 log log2`), roots and
+/// misc float (`sqrt inversesqrt pow ldexp fma quantizeToF16
+/// saturate`), component-wise (`abs ceil floor fract round trunc
+/// sign min max clamp mix step smoothstep radians degrees`),
+/// geometric (`length distance normalize dot cross reflect
+/// refract faceforward`), selection/logic (`select all any eq ne
+/// lt le gt ge not or and`), operator rows (`add sub mul div mod
+/// neg intdiv bitShiftLeft bitShiftRight`), integer bit functions
+/// (`countLeadingZeros countTrailingZeros countOneBits
+/// firstLeadingBit firstTrailingBit reverseBits extractBits
+/// insertBits dot4U8Packed dot4I8Packed`), packing
+/// (`pack4xU8* pack4xI8* pack4x8snorm/unorm pack2x16snorm/unorm`
+/// and the `unpack*` inverses; the `f16` pair aborts),
+/// `arrayLength`, `copy`, and the three fixed `bitcast*` aliases.
+/// `round` is round-half-away-from-zero and float `~x` is
+/// `f32(~(i32(x)))`, both mirroring WGSL/TS semantics. Note that
+/// `TypeGpu/moon.pkg` does not import `moonbitlang/core/math`, so
+/// transcendentals delegate to moonbitlang/core/math
+/// (range-reduced Taylor/polynomial evaluations, accurate to
+/// ~1e-9 or better for moderate arguments); adding the `@libm`
+/// import later can swap them for library calls.
+///
+/// ## Out of scope (v1) — all abort with a clear message
+/// Matrix values (`Mat4f` params/returns, matrix constructors and
+/// transforms), texture ops, atomics, subgroup/quad ops,
+/// derivatives (`dpdx`…), barriers, `discard`, storage buffers,
+/// `frexp`/`modf` (struct returns), calls to host `FnRef`
+/// externals that are not also in the `externals~` map, string
+/// literals as values, and vector conditions.
+///
+/// `fuel~` is a step budget: every statement and every loop
+/// iteration consumes one step; exhaustion aborts.
+
+///|
+#derive(Eq, Debug)
+pub(all) enum SimValue {
+  Scalar(Double)
+  Int(Int32)
+  UInt(UInt32)
+  Bool(Bool)
+  VecF(Array[Double])
+  VecI(Array[Int32])
+  VecU(Array[UInt32])
+}
+
+///|
+#derive(Eq)
+priv enum SimKind {
+  F32K
+  I32K
+  U32K
+}
+
+///|
+priv enum SimFlow {
+  Normal
+  Break
+  Continue
+  Return(SimValue)
+}
+
+///|
+priv struct Sim {
+  func : GpuFn
+  env : Map[String, SimValue]
+  externals : Map[String, SimValue]
+  fuel : Ref[Int32]
+}
+
+///|
+/// Execute `f` on the CPU with `args` bound to its parameters
+/// (coerced to each parameter's declared `WgslType`). `externals~`
+/// supplies host values readable (and `"$"`-writable) by name;
+/// it wins over the function's comptime externals. `fuel~` caps
+/// executed statements plus loop iterations.
+pub fn simulate(
+  f : GpuFn,
+  args : Array[SimValue],
+  externals~ : Map[String, SimValue] = Map([]),
+  fuel~ : Int32 = 100000,
+) -> SimValue {
+  if args.length() != f.params.length() {
+    abort(
+      "simulate: '\{f.name}' expects \{f.params.length()} args, got \{args.length()}",
+    )
+  }
+  let env : Map[String, SimValue] = Map([])
+  for i in 0..<f.params.length() {
+    let p = f.params[i]
+    env[p.name] = coerce_to_type(args[i], p.ty, "param '" + p.name + "'")
+  }
+  let sim = { func: f, env, externals, fuel: Ref(fuel), }
+  let flow = exec_stmt(sim, f.body)
+  match flow {
+    Return(v) =>
+      match f.ret {
+        Some(ty) => coerce_to_type(v, ty, "return value")
+        None => v
+      }
+    _ =>
+      match f.ret {
+        Some(ty) => zero_of(ty)
+        None => Scalar(0.0)
+      }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fuel, truthiness, conversions
+// ---------------------------------------------------------------------------
+
+///|
+fn burn(sim : Sim) -> Unit {
+  if sim.fuel.val <= 0 {
+    abort("simulate: fuel exhausted (step budget exceeded)")
+  }
+  sim.fuel.val = sim.fuel.val - 1
+}
+
+///|
+fn truthy(v : SimValue) -> Bool {
+  match v {
+    Bool(b) => b
+    Scalar(x) => x != 0.0
+    Int(x) => x != 0
+    UInt(x) => x != 0U
+    _ => abort("simulate: vector condition unsupported in simulate v1")
+  }
+}
+
+///|
+fn kind_of(v : SimValue, ctx : String) -> SimKind {
+  match v {
+    Scalar(_) | VecF(_) => F32K
+    Int(_) | VecI(_) => I32K
+    UInt(_) | VecU(_) => U32K
+    Bool(_) => abort("simulate: Bool used as number (" + ctx + ")")
+  }
+}
+
+///|
+fn sim_is_vec(v : SimValue) -> Bool {
+  // Named distinctly from wgsl.mbt's `is_vec(WgslType)` (same package).
+  match v {
+    VecF(_) | VecI(_) | VecU(_) => true
+    _ => false
+  }
+}
+
+///|
+fn shape_of(v : SimValue) -> Int32 {
+  match v {
+    Scalar(_) | Int(_) | UInt(_) | Bool(_) => 1
+    VecF(a) => a.length()
+    VecI(a) => a.length()
+    VecU(a) => a.length()
+  }
+}
+
+///|
+fn to_double(v : SimValue, ctx : String) -> Double {
+  match v {
+    Scalar(x) => x
+    Int(x) => x.to_int64().to_double()
+    UInt(x) => x.to_int64().to_double()
+    _ => abort("simulate: expected scalar number (" + ctx + ")")
+  }
+}
+
+///|
+fn to_int32(v : SimValue, ctx : String) -> Int32 {
+  match v {
+    Int(x) => x
+    UInt(x) => x.reinterpret_as_int()
+    Scalar(x) => x.to_int()
+    _ => abort("simulate: expected scalar integer (" + ctx + ")")
+  }
+}
+
+///|
+fn to_uint32(v : SimValue, ctx : String) -> UInt32 {
+  match v {
+    UInt(x) => x
+    Int(x) => x.reinterpret_as_uint()
+    Scalar(x) => x.to_int64().to_uint()
+    _ => abort("simulate: expected scalar unsigned (" + ctx + ")")
+  }
+}
+
+///|
+fn comps_of(v : SimValue, ctx : String) -> Array[Double] {
+  match v {
+    Scalar(x) => [x]
+    Int(x) => [x.to_int64().to_double()]
+    UInt(x) => [x.to_int64().to_double()]
+    VecF(a) => a.copy()
+    VecI(a) => a.map(x => x.to_int64().to_double())
+    VecU(a) => a.map(x => x.to_int64().to_double())
+    Bool(_) => abort("simulate: Bool used as number (" + ctx + ")")
+  }
+}
+
+///|
+fn comps_i64(v : SimValue, ctx : String) -> Array[Int64] {
+  match v {
+    Scalar(x) => [x.to_int64()]
+    Int(x) => [x.to_int64()]
+    UInt(x) => [x.to_int64()]
+    VecF(a) => a.map(x => x.to_int64())
+    VecI(a) => a.map(x => x.to_int64())
+    VecU(a) => a.map(x => x.to_int64())
+    Bool(_) => abort("simulate: Bool used as number (" + ctx + ")")
+  }
+}
+
+///|
+fn rebuild(kind : SimKind, vec : Bool, comps : Array[Double]) -> SimValue {
+  match kind {
+    F32K => if vec { VecF(comps) } else { Scalar(comps[0]) }
+    I32K =>
+      if vec {
+        VecI(comps.map(c => c.to_int()))
+      } else {
+        Int(comps[0].to_int())
+      }
+    U32K =>
+      if vec {
+        VecU(comps.map(c => c.to_int64().to_uint()))
+      } else {
+        UInt(comps[0].to_int64().to_uint())
+      }
+  }
+}
+
+///|
+fn promote_kind(a : SimKind, b : SimKind) -> SimKind {
+  match (a, b) {
+    (F32K, _) | (_, F32K) => F32K
+    (U32K, _) | (_, U32K) => U32K
+    _ => I32K
+  }
+}
+
+///|
+fn broadcast_len(la : Int32, lb : Int32, ctx : String) -> Int32 {
+  if la == lb {
+    la
+  } else if la == 1 {
+    lb
+  } else if lb == 1 {
+    la
+  } else {
+    abort("simulate: shape mismatch (" + ctx + ")")
+  }
+}
+
+///|
+fn map1(v : SimValue, f : (Double) -> Double, ctx : String) -> SimValue {
+  let kind = kind_of(v, ctx)
+  rebuild(kind, sim_is_vec(v), comps_of(v, ctx).map(f))
+}
+
+///|
+fn map2(
+  a : SimValue,
+  b : SimValue,
+  f : (Double, Double) -> Double,
+  ctx : String,
+) -> SimValue {
+  let kind = promote_kind(kind_of(a, ctx), kind_of(b, ctx))
+  let ca = comps_of(a, ctx)
+  let cb = comps_of(b, ctx)
+  let n = broadcast_len(ca.length(), cb.length(), ctx)
+  let out : Array[Double] = []
+  for i in 0..<n {
+    out.push(f(ca[i % ca.length()], cb[i % cb.length()]))
+  }
+  rebuild(kind, sim_is_vec(a) || sim_is_vec(b), out)
+}
+
+///|
+fn map3(
+  a : SimValue,
+  b : SimValue,
+  c : SimValue,
+  f : (Double, Double, Double) -> Double,
+  ctx : String,
+) -> SimValue {
+  let kind = promote_kind(
+    promote_kind(kind_of(a, ctx), kind_of(b, ctx)),
+    kind_of(c, ctx),
+  )
+  let ca = comps_of(a, ctx)
+  let cb = comps_of(b, ctx)
+  let cc = comps_of(c, ctx)
+  let n = broadcast_len(
+    broadcast_len(ca.length(), cb.length(), ctx),
+    cc.length(),
+    ctx,
+  )
+  let out : Array[Double] = []
+  for i in 0..<n {
+    out.push(f(ca[i % ca.length()], cb[i % cb.length()], cc[i % cc.length()]))
+  }
+  rebuild(kind, sim_is_vec(a) || sim_is_vec(b) || sim_is_vec(c), out)
+}
+
+///|
+fn map2_i64(
+  a : SimValue,
+  b : SimValue,
+  kind : SimKind,
+  f : (Int64, Int64) -> Int64,
+  ctx : String,
+) -> SimValue {
+  let ca = comps_i64(a, ctx)
+  let cb = comps_i64(b, ctx)
+  let n = broadcast_len(ca.length(), cb.length(), ctx)
+  let out : Array[Double] = []
+  for i in 0..<n {
+    out.push(f(ca[i % ca.length()], cb[i % cb.length()]).to_double())
+  }
+  rebuild(kind, sim_is_vec(a) || sim_is_vec(b), out)
+}
+
+///|
+fn coerce_to_type(v : SimValue, ty : WgslType, ctx : String) -> SimValue {
+  match ty {
+    F32 => Scalar(to_double(v, ctx))
+    I32 => Int(to_int32(v, ctx))
+    U32 => UInt(to_uint32(v, ctx))
+    Bool => Bool(truthy(v))
+    Vec2f => vec_of_len(v, 2, F32K, ctx)
+    Vec3f => vec_of_len(v, 3, F32K, ctx)
+    Vec4f => vec_of_len(v, 4, F32K, ctx)
+    Vec2i => vec_of_len(v, 2, I32K, ctx)
+    Vec3i => vec_of_len(v, 3, I32K, ctx)
+    Vec4i => vec_of_len(v, 4, I32K, ctx)
+    Vec2u => vec_of_len(v, 2, U32K, ctx)
+    Vec3u => vec_of_len(v, 3, U32K, ctx)
+    Vec4u => vec_of_len(v, 4, U32K, ctx)
+    Mat4f => abort("simulate: Mat4f unsupported in simulate v1 (" + ctx + ")")
+    ArrayOf(elem) =>
+      match elem {
+        F32 => rebuild(F32K, true, comps_of(v, ctx))
+        I32 => rebuild(I32K, true, comps_of(v, ctx))
+        U32 => rebuild(U32K, true, comps_of(v, ctx))
+        _ =>
+          abort(
+            "simulate: array element type unsupported in simulate v1 (" +
+            ctx +
+            ")",
+          )
+      }
+    _ => abort("simulate: unsupported WgslType in simulate v1 (" + ctx + ")")
+  }
+}
+
+///|
+fn splat_comps(first : Double, n : Int32) -> Array[Double] {
+  let out : Array[Double] = []
+  for _ in 0..<n {
+    out.push(first)
+  }
+  out
+}
+
+///|
+fn vec_of_len(
+  v : SimValue,
+  n : Int32,
+  kind : SimKind,
+  ctx : String,
+) -> SimValue {
+  let comps = comps_of(v, ctx)
+  if comps.length() == n {
+    rebuild(kind, true, comps)
+  } else if comps.length() == 1 {
+    rebuild(kind, true, splat_comps(comps[0], n))
+  } else {
+    abort("simulate: expected vec of length \{n} (" + ctx + ")")
+  }
+}
+
+///|
+fn zero_of(ty : WgslType) -> SimValue {
+  match ty {
+    F32 => Scalar(0.0)
+    I32 => Int(0)
+    U32 => UInt(0U)
+    Bool => Bool(false)
+    Vec2f => VecF([0.0, 0.0])
+    Vec3f => VecF([0.0, 0.0, 0.0])
+    Vec4f => VecF([0.0, 0.0, 0.0, 0.0])
+    Vec2i => VecI([0, 0])
+    Vec3i => VecI([0, 0, 0])
+    Vec4i => VecI([0, 0, 0, 0])
+    Vec2u => VecU([0U, 0U])
+    Vec3u => VecU([0U, 0U, 0U])
+    Vec4u => VecU([0U, 0U, 0U, 0U])
+    Mat4f => abort("simulate: Mat4f unsupported in simulate v1")
+    ArrayOf(elem) =>
+      match elem {
+        F32 => VecF([])
+        I32 => VecI([])
+        U32 => VecU([])
+        _ => abort("simulate: array element type unsupported in simulate v1")
+      }
+    _ => abort("simulate: unsupported WgslType in simulate v1")
+  }
+}
+
+///|
+/// Convert `v` to the kind/shape of `template` (assignment `=`).
+fn coerce_like(v : SimValue, template : SimValue) -> SimValue {
+  match template {
+    Bool(_) => Bool(truthy(v))
+    _ => {
+      let kind = kind_of(template, "assignment")
+      let comps = comps_of(v, "assignment")
+      let n = shape_of(template)
+      if comps.length() == n {
+        rebuild(kind, sim_is_vec(template), comps)
+      } else if comps.length() == 1 {
+        rebuild(kind, sim_is_vec(template), splat_comps(comps[0], n))
+      } else {
+        abort("simulate: assignment shape mismatch")
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Numeric literals
+// ---------------------------------------------------------------------------
+
+///|
+fn hex_digit(c : Char) -> Int32 {
+  match c {
+    '0'..<='9' => c.to_int() - '0'.to_int()
+    'a'..<='f' => c.to_int() - 'a'.to_int() + 10
+    'A'..<='F' => c.to_int() - 'A'.to_int() + 10
+    _ => abort("simulate: bad numeric literal")
+  }
+}
+
+///|
+fn parse_num(text : String) -> SimValue {
+  let chars : Array[Char] = []
+  for c in text {
+    chars.push(c)
+  }
+  if chars.length() == 0 {
+    abort("simulate: bad numeric literal ''")
+  }
+  let neg = chars[0] == '-'
+  let start = if neg { 1 } else { 0 }
+  let is_hex = chars.length() >= start + 2 &&
+    chars[start] == '0' &&
+    (chars[start + 1] == 'x' || chars[start + 1] == 'X')
+  if is_hex {
+    let mut v : Int64 = 0L
+    let mut any = false
+    let mut has_u = false
+    let mut i = start + 2
+    while i < chars.length() {
+      let c = chars[i]
+      if c == '_' {
+        ()
+      } else if c == 'u' || c == 'U' {
+        has_u = true
+      } else {
+        v = v * 16L + hex_digit(c).to_int64()
+        any = true
+      }
+      i += 1
+    }
+    if !any {
+      abort("simulate: bad numeric literal '" + text + "'")
+    }
+    let signed = if neg { -v } else { v }
+    if has_u {
+      UInt(signed.to_uint())
+    } else {
+      Int(signed.to_int())
+    }
+  } else if text.contains(".") || text.contains("e") || text.contains("E") {
+    // Float literal: strip `_` separators and a trailing f/F suffix,
+    // then defer to the core parser (which handles the sign).
+    let b = StringBuilder()
+    let mut end = chars.length()
+    while end > 0 {
+      let c = chars[end - 1]
+      if c == 'f' || c == 'F' {
+        end -= 1
+      } else {
+        break
+      }
+    }
+    let mut i = 0
+    while i < end {
+      if chars[i] != '_' {
+        b.write_char(chars[i])
+      }
+      i += 1
+    }
+    let cleaned = b.to_string()
+    let v = @string.parse_double(cleaned) catch {
+      _ => abort("simulate: bad numeric literal '" + text + "'")
+    }
+    Scalar(v)
+  } else {
+    let mut v : Int64 = 0L
+    let mut any = false
+    let mut has_u = false
+    let mut i = start
+    while i < chars.length() {
+      let c = chars[i]
+      if c == '_' {
+        ()
+      } else if c == 'u' || c == 'U' {
+        has_u = true
+      } else if c >= '0' && c <= '9' {
+        v = v * 10L + (c.to_int() - '0'.to_int()).to_int64()
+        any = true
+      } else {
+        abort("simulate: bad numeric literal '" + text + "'")
+      }
+      i += 1
+    }
+    if !any {
+      abort("simulate: bad numeric literal '" + text + "'")
+    }
+    let signed = if neg { -v } else { v }
+    if has_u {
+      UInt(signed.to_uint())
+    } else {
+      Int(signed.to_int())
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Operators
+// ---------------------------------------------------------------------------
+
+///|
+fn arith(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
+  let ctx = "binary operator"
+  let kind = promote_kind(kind_of(a, ctx), kind_of(b, ctx))
+  if kind == F32K {
+    map2(
+      a,
+      b,
+      fn(x, y) {
+        match op {
+          Add => x + y
+          Sub => x - y
+          Mul => x * y
+          Div => x / y
+          Mod => if y == 0.0 { 0.0 } else { x - (x / y).trunc() * y }
+          _ => abort("simulate: arithmetic op on comparison")
+        }
+      },
+      ctx,
+    )
+  } else {
+    map2_i64(
+      a,
+      b,
+      kind,
+      fn(x, y) {
+        match op {
+          Add => x + y
+          Sub => x - y
+          Mul => x * y
+          Div =>
+            if y == 0L {
+              abort("simulate: integer division by zero")
+            } else {
+              x / y
+            }
+          Mod =>
+            if y == 0L {
+              abort("simulate: integer division by zero")
+            } else {
+              x % y
+            }
+          _ => abort("simulate: arithmetic op on comparison")
+        }
+      },
+      ctx,
+    )
+  }
+}
+
+///|
+fn sim_not(v : SimValue) -> SimValue {
+  Bool(!truthy(v))
+}
+
+///|
+fn sim_neg(v : SimValue) -> SimValue {
+  map1(v, x => -x, "unary -")
+}
+
+///|
+fn shift_op(a : SimValue, b : SimValue, left : Bool) -> SimValue {
+  let kind = match kind_of(a, "shift") {
+    U32K => U32K
+    _ => I32K
+  }
+  map2_i64(
+    a,
+    b,
+    kind,
+    fn(x, y) {
+      let raw = y.to_int() % 32
+      let n = if raw < 0 { raw + 32 } else { raw }
+      if left {
+        x << n
+      } else {
+        x >> n
+      }
+    },
+    "shift",
+  )
+}
+
+///|
+fn bitwise_op(a : SimValue, b : SimValue, mode : String) -> SimValue {
+  let kind = promote_kind(kind_of(a, "bitwise"), kind_of(b, "bitwise"))
+  let rk = match kind {
+    F32K => I32K
+    _ => kind
+  }
+  map2_i64(
+    a,
+    b,
+    rk,
+    fn(x, y) {
+      match mode {
+        "&" => x & y
+        "|" => x | y
+        _ => x ^ y
+      }
+    },
+    "bitwise",
+  )
+}
+
+///|
+fn compare(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
+  match (a, b) {
+    (Bool(x), Bool(y)) =>
+      Bool(
+        match op {
+          Eq => x == y
+          NotEq => x != y
+          _ => abort("simulate: ordered comparison on Bool")
+        },
+      )
+    _ =>
+      if sim_is_vec(a) || sim_is_vec(b) {
+        match op {
+          Eq | NotEq => {
+            let ca = comps_of(a, "comparison")
+            let cb = comps_of(b, "comparison")
+            let mut eq = ca.length() == cb.length()
+            if eq {
+              let mut i = 0
+              while i < ca.length() {
+                if ca[i] != cb[i] {
+                  eq = false
+                }
+                i += 1
+              }
+            }
+            Bool(if op == Eq { eq } else { !eq })
+          }
+          _ => abort("simulate: vec comparison unsupported in simulate v1")
+        }
+      } else if kind_of(a, "comparison") == F32K ||
+        kind_of(b, "comparison") == F32K {
+        let x = to_double(a, "comparison")
+        let y = to_double(b, "comparison")
+        Bool(
+          match op {
+            Eq => x == y
+            NotEq => x != y
+            Lt => x < y
+            LtEq => x <= y
+            Gt => x > y
+            GtEq => x >= y
+            _ => abort("simulate: bad comparison")
+          },
+        )
+      } else {
+        let ca = comps_i64(a, "comparison")
+        let cb = comps_i64(b, "comparison")
+        let x = ca[0]
+        let y = cb[0]
+        Bool(
+          match op {
+            Eq => x == y
+            NotEq => x != y
+            Lt => x < y
+            LtEq => x <= y
+            Gt => x > y
+            GtEq => x >= y
+            _ => abort("simulate: bad comparison")
+          },
+        )
+      }
+  }
+}
+
+///|
+fn sim_equal(a : SimValue, b : SimValue) -> Bool {
+  match compare(Eq, a, b) {
+    Bool(x) => x
+    _ => abort("simulate: bad equality")
+  }
+}
+
+///|
+fn apply_unary(op : UnOp, v : SimValue) -> SimValue {
+  match op {
+    Neg => sim_neg(v)
+    Plus => v
+    Not => sim_not(v)
+    BitNot =>
+      match v {
+        Int(x) => Int(bit_not_i32(x))
+        UInt(x) => UInt(bit_not_u32(x))
+        Scalar(x) => Scalar(bit_not_i32(x.to_int()).to_int64().to_double())
+        VecI(a) => VecI(a.map(x => bit_not_i32(x)))
+        VecU(a) => VecU(a.map(x => bit_not_u32(x)))
+        VecF(a) =>
+          VecF(a.map(x => bit_not_i32(x.to_int()).to_int64().to_double()))
+        Bool(_) => abort("simulate: bitnot on Bool")
+      }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Variable / member / index access
+// ---------------------------------------------------------------------------
+
+///|
+fn dotted_path(expr : Expr) -> String? {
+  match expr {
+    Var(name) => Some(name)
+    Member(obj, prop) =>
+      match dotted_path(obj) {
+        Some(base) => Some(base + "." + prop)
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn external_value(ext : External) -> SimValue {
+  match ext {
+    F64(v) => Scalar(v)
+    I64(v) => Int(v.to_int())
+    Bool(b) => Bool(b)
+    Vec2F(x, y) => VecF([x, y])
+    Vec3F(x, y, z) => VecF([x, y, z])
+    Vec4F(x, y, z, w) => VecF([x, y, z, w])
+    FnRef(name) =>
+      abort(
+        "simulate: external fn '" +
+        name +
+        "' has no CPU value (not in externals map)",
+      )
+  }
+}
+
+///|
+fn lookup_var(sim : Sim, name : String) -> SimValue {
+  match sim.env.get(name) {
+    Some(v) => v
+    None =>
+      match sim.externals.get(name) {
+        Some(v) => v
+        None =>
+          match sim.func.externals.get(name) {
+            Some(ext) => external_value(ext)
+            None => abort("simulate: unbound variable '" + name + "'")
+          }
+      }
+  }
+}
+
+///|
+fn swizzle_index(c : Char) -> Int32 {
+  match c {
+    'x' | 'r' | 's' => 0
+    'y' | 'g' | 't' => 1
+    'z' | 'b' | 'p' => 2
+    'w' | 'a' | 'q' => 3
+    _ => -1
+  }
+}
+
+///|
+/// Indices for a swizzle string, or `None` if `prop` is not one.
+fn swizzle_indices_opt(prop : String) -> Array[Int32]? {
+  let out : Array[Int32] = []
+  for c in prop {
+    let idx = swizzle_index(c)
+    if idx < 0 {
+      return None
+    }
+    out.push(idx)
+  }
+  if out.length() == 0 {
+    None
+  } else {
+    Some(out)
+  }
+}
+
+///|
+fn pick_components(
+  base : SimValue,
+  indices : Array[Int32],
+  prop : String,
+) -> SimValue {
+  let kind = kind_of(base, "member '." + prop + "'")
+  let comps = comps_of(base, "member '." + prop + "'")
+  let picked : Array[Double] = []
+  for idx in indices {
+    if idx < 0 || idx >= comps.length() {
+      abort("simulate: swizzle '." + prop + "' out of range")
+    }
+    picked.push(comps[idx])
+  }
+  rebuild(kind, picked.length() > 1, picked)
+}
+
+///|
+fn eval_member(sim : Sim, obj : Expr, prop : String) -> SimValue {
+  // Whole dotted-path external wins first (covers `ext.$` and
+  // nested host values), mirroring WGSL lowering's prefix rule
+  // for full paths.
+  let full : String? = match dotted_path(obj) {
+    Some(base) => Some(base + "." + prop)
+    None => None
+  }
+  match full {
+    Some(path) =>
+      match sim.externals.get(path) {
+        Some(v) => return v
+        None => ()
+      }
+    None => ()
+  }
+  if prop == "$" {
+    abort("simulate: member '$' without matching external")
+  }
+  let base = eval_expr(sim, obj)
+  match base {
+    VecF(_) | VecI(_) | VecU(_) => {
+      let indices = match swizzle_indices_opt(prop) {
+        Some(ix) => ix
+        None =>
+          abort(
+            "simulate: member '." +
+            prop +
+            "' unsupported in simulate v1 (swizzle only)",
+          )
+      }
+      pick_components(base, indices, prop)
+    }
+    _ => abort("simulate: member access on scalar in simulate v1")
+  }
+}
+
+///|
+fn component_at(base : SimValue, idx : Int32) -> SimValue {
+  match base {
+    VecF(a) => {
+      if idx < 0 || idx >= a.length() {
+        abort("simulate: index out of bounds")
+      }
+      Scalar(a[idx])
+    }
+    VecI(a) => {
+      if idx < 0 || idx >= a.length() {
+        abort("simulate: index out of bounds")
+      }
+      Int(a[idx])
+    }
+    VecU(a) => {
+      if idx < 0 || idx >= a.length() {
+        abort("simulate: index out of bounds")
+      }
+      UInt(a[idx])
+    }
+    _ => abort("simulate: index into scalar in simulate v1")
+  }
+}
+
+///|
+fn set_component(base : SimValue, idx : Int32, value : SimValue) -> SimValue {
+  let kind = kind_of(base, "component assignment")
+  let comps = comps_of(base, "component assignment")
+  if idx < 0 || idx >= comps.length() {
+    abort("simulate: index out of bounds")
+  }
+  comps[idx] = to_double(value, "component assignment")
+  rebuild(kind, true, comps)
+}
+
+// ---------------------------------------------------------------------------
+// Expression evaluation
+// ---------------------------------------------------------------------------
+
+///|
+fn eval_expr(sim : Sim, expr : Expr) -> SimValue {
+  match expr {
+    Num(text) => parse_num(text)
+    Bool(b) => Bool(b)
+    Null => Scalar(0.0)
+    Str(s) =>
+      abort("simulate: string literal '" + s + "' unsupported in simulate v1")
+    Var(name) => lookup_var(sim, name)
+    Bin(op, l, r) => {
+      let lv = eval_expr(sim, l)
+      let rv = eval_expr(sim, r)
+      match op {
+        Eq | NotEq | Lt | LtEq | Gt | GtEq => compare(op, lv, rv)
+        _ => arith(op, lv, rv)
+      }
+    }
+    Log(op, l, r) =>
+      match op {
+        And =>
+          if truthy(eval_expr(sim, l)) {
+            Bool(truthy(eval_expr(sim, r)))
+          } else {
+            Bool(false)
+          }
+        Or =>
+          if truthy(eval_expr(sim, l)) {
+            Bool(true)
+          } else {
+            Bool(truthy(eval_expr(sim, r)))
+          }
+        // Coalesce degrades to the left operand (mirrors lowering);
+        // the right operand is not evaluated.
+        Coalesce => eval_expr(sim, l)
+      }
+    Un(op, e) => apply_unary(op, eval_expr(sim, e))
+    Ternary(c, a, b) =>
+      if truthy(eval_expr(sim, c)) {
+        eval_expr(sim, a)
+      } else {
+        eval_expr(sim, b)
+      }
+    Index(obj, idx) =>
+      match idx {
+        Str(prop) => eval_member(sim, obj, prop)
+        _ => {
+          let base = eval_expr(sim, obj)
+          let iv = eval_expr(sim, idx)
+          component_at(base, to_int32(iv, "index"))
+        }
+      }
+    Member(obj, prop) => eval_member(sim, obj, prop)
+    Call(callee, args) => eval_call(sim, callee, args)
+    ArrayLit(elems) =>
+      array_lit_value(elems.map(e => eval_expr(sim, e)), "array literal")
+    ObjectLit(fields) => {
+      let n = fields.length()
+      if n != 2 && n != 3 && n != 4 {
+        abort("simulate: ObjectLit with \{n} fields unsupported in simulate v1")
+      }
+      let comps : Array[Double] = []
+      for f in fields {
+        comps.push(to_double(eval_expr(sim, f.1), "object literal field"))
+      }
+      VecF(comps)
+    }
+  }
+}
+
+///|
+fn array_lit_value(vals : Array[SimValue], ctx : String) -> SimValue {
+  if vals.length() == 0 {
+    return VecF([])
+  }
+  let mut has_float = false
+  let mut has_uint = false
+  for v in vals {
+    match v {
+      Scalar(_) => has_float = true
+      UInt(_) => has_uint = true
+      Int(_) => ()
+      VecF(_) | VecI(_) | VecU(_) =>
+        abort(
+          "simulate: nested/vector array elements unsupported in simulate v1",
+        )
+      Bool(_) =>
+        abort("simulate: Bool array elements unsupported in simulate v1")
+    }
+  }
+  let kind = if has_float { F32K } else if has_uint { U32K } else { I32K }
+  let comps : Array[Double] = []
+  for v in vals {
+    comps.push(to_double(v, ctx))
+  }
+  rebuild(kind, true, comps)
+}
+
+// ---------------------------------------------------------------------------
+// Statement execution
+// ---------------------------------------------------------------------------
+
+///|
+fn write_var(sim : Sim, name : String, v : SimValue) -> Unit {
+  match sim.env.get(name) {
+    Some(_) => sim.env[name] = v
+    None =>
+      match sim.externals.get(name) {
+        Some(_) => sim.externals[name] = v
+        None =>
+          abort(
+            "simulate: assignment to unbound or comptime variable '" +
+            name +
+            "'",
+          )
+      }
+  }
+}
+
+///|
+fn read_writable_var(sim : Sim, name : String) -> SimValue {
+  match sim.env.get(name) {
+    Some(v) => v
+    None =>
+      match sim.externals.get(name) {
+        Some(v) => v
+        None =>
+          abort(
+            "simulate: assignment to unbound or comptime variable '" +
+            name +
+            "'",
+          )
+      }
+  }
+}
+
+///|
+fn combine_assign(op : String, cur : SimValue, rhs : SimValue) -> SimValue {
+  match op {
+    "=" => coerce_like(rhs, cur)
+    "+=" => arith(Add, cur, rhs)
+    "-=" => arith(Sub, cur, rhs)
+    "*=" => arith(Mul, cur, rhs)
+    "/=" => arith(Div, cur, rhs)
+    "%=" => arith(Mod, cur, rhs)
+    "&=" => bitwise_op(cur, rhs, "&")
+    "|=" => bitwise_op(cur, rhs, "|")
+    "^=" => bitwise_op(cur, rhs, "^")
+    "<<=" => shift_op(cur, rhs, true)
+    ">>=" => shift_op(cur, rhs, false)
+    _ => abort("simulate: unsupported assignment op '" + op + "'")
+  }
+}
+
+///|
+fn set_target_value(sim : Sim, target : Expr, v : SimValue) -> Unit {
+  match target {
+    Var(name) => write_var(sim, name, v)
+    Member(obj, prop) =>
+      match obj {
+        Var(name) =>
+          if prop == "$" {
+            match sim.externals.get(name) {
+              Some(_) => sim.externals[name] = v
+              None =>
+                abort(
+                  "simulate: assignment to external '" +
+                  name +
+                  ".$' not in externals map",
+                )
+            }
+          } else {
+            let indices = match swizzle_indices_opt(prop) {
+              Some(ix) => ix
+              None =>
+                abort(
+                  "simulate: assignment to field '." +
+                  prop +
+                  "' unsupported in simulate v1",
+                )
+            }
+            if indices.length() != 1 {
+              abort(
+                "simulate: multi-component swizzle assignment unsupported in simulate v1",
+              )
+            }
+            let base = read_writable_var(sim, name)
+            write_var(sim, name, set_component(base, indices[0], v))
+          }
+        _ =>
+          abort("simulate: nested member assignment unsupported in simulate v1")
+      }
+    Index(obj, idx_expr) =>
+      match obj {
+        Var(name) =>
+          match idx_expr {
+            Str(prop) => {
+              let indices = match swizzle_indices_opt(prop) {
+                Some(ix) => ix
+                None =>
+                  abort(
+                    "simulate: assignment to field '." +
+                    prop +
+                    "' unsupported in simulate v1",
+                  )
+              }
+              if indices.length() != 1 {
+                abort(
+                  "simulate: multi-component swizzle assignment unsupported in simulate v1",
+                )
+              }
+              let base = read_writable_var(sim, name)
+              write_var(sim, name, set_component(base, indices[0], v))
+            }
+            _ => {
+              let idx = to_int32(eval_expr(sim, idx_expr), "index assignment")
+              let base = read_writable_var(sim, name)
+              write_var(sim, name, set_component(base, idx, v))
+            }
+          }
+        _ =>
+          abort("simulate: nested index assignment unsupported in simulate v1")
+      }
+    _ => abort("simulate: unsupported assignment target in simulate v1")
+  }
+}
+
+///|
+fn exec_assign(sim : Sim, target : Expr, op : String, value : Expr) -> Unit {
+  let rhs = eval_expr(sim, value)
+  if op == "=" {
+    // Plain `=` converts to the current target kind where a
+    // current value is readable; whole-variable binds to fresh
+    // names keep the RHS as-is.
+    let cur : SimValue? = match target {
+      Var(name) =>
+        match sim.env.get(name) {
+          Some(v) => Some(v)
+          None =>
+            match sim.externals.get(name) {
+              Some(v) => Some(v)
+              None => None
+            }
+        }
+      _ => Some(eval_expr(sim, target))
+    }
+    let new_v = match cur {
+      Some(cv) => coerce_like(rhs, cv)
+      None => rhs
+    }
+    set_target_value(sim, target, new_v)
+  } else {
+    let cur = eval_expr(sim, target)
+    let new_v = combine_assign(op, cur, rhs)
+    set_target_value(sim, target, new_v)
+  }
+}
+
+///|
+fn one_like(v : SimValue) -> SimValue {
+  match v {
+    Scalar(_) => Scalar(1.0)
+    Int(_) => Int(1)
+    UInt(_) => UInt(1U)
+    _ => abort("simulate: ++/-- on vector or Bool unsupported in simulate v1")
+  }
+}
+
+///|
+fn exec_block(sim : Sim, stmts : Array[Stmt]) -> SimFlow {
+  for s in stmts {
+    let flow = exec_stmt(sim, s)
+    match flow {
+      Normal => ()
+      _ => return flow
+    }
+  }
+  Normal
+}
+
+///|
+fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
+  burn(sim)
+  match stmt {
+    Block(stmts) => exec_block(sim, stmts)
+    Let(name, _, init) => {
+      sim.env[name] = eval_expr(sim, init)
+      Normal
+    }
+    Assign(target, op, value) => {
+      exec_assign(sim, target, op, value)
+      Normal
+    }
+    ExprStmt(e) => {
+      ignore(eval_expr(sim, e))
+      Normal
+    }
+    Return(None) => Return(Scalar(0.0))
+    Return(Some(e)) => Return(eval_expr(sim, e))
+    If(cond, then_stmt, else_stmt) =>
+      if truthy(eval_expr(sim, cond)) {
+        exec_stmt(sim, then_stmt)
+      } else {
+        match else_stmt {
+          Some(s) => exec_stmt(sim, s)
+          None => Normal
+        }
+      }
+    For(init, cond, update, body) => {
+      let init_flow = exec_stmt(sim, init)
+      match init_flow {
+        Normal => ()
+        _ => return init_flow
+      }
+      while truthy(eval_expr(sim, cond)) {
+        burn(sim)
+        match exec_stmt(sim, body) {
+          Normal => ()
+          Break => return Normal
+          Continue => ()
+          Return(v) => return Return(v)
+        }
+        match exec_stmt(sim, update) {
+          Normal | Continue => ()
+          Break => return Normal
+          Return(v) => return Return(v)
+        }
+      }
+      Normal
+    }
+    ForOf(name, _, iter_expr, body) => {
+      let iter = eval_expr(sim, iter_expr)
+      let items = iter_components(iter)
+      for item in items {
+        burn(sim)
+        sim.env[name] = item
+        match exec_stmt(sim, body) {
+          Normal | Continue => ()
+          Break => return Normal
+          Return(v) => return Return(v)
+        }
+      }
+      Normal
+    }
+    Break => Break
+    Continue => Continue
+    Switch(disc_expr, cases) => {
+      let disc = eval_expr(sim, disc_expr)
+      let mut chosen : Stmt? = None
+      let mut default_stmt : Stmt? = None
+      for (case_expr, case_stmt) in cases {
+        match case_expr {
+          Some(e) =>
+            if chosen is None && sim_equal(disc, eval_expr(sim, e)) {
+              chosen = Some(case_stmt)
+            }
+          None => default_stmt = Some(case_stmt)
+        }
+      }
+      let picked = match chosen {
+        Some(s) => Some(s)
+        None => default_stmt
+      }
+      match picked {
+        Some(s) =>
+          match exec_stmt(sim, s) {
+            Break => Normal
+            flow => flow
+          }
+        None => Normal
+      }
+    }
+    Postfix(op, target) => {
+      let cur = eval_expr(sim, target)
+      let one = one_like(cur)
+      let new_v = if op == "++" {
+        arith(Add, cur, one)
+      } else if op == "--" {
+        arith(Sub, cur, one)
+      } else {
+        abort("simulate: unsupported postfix op '" + op + "'")
+      }
+      set_target_value(sim, target, new_v)
+      Normal
+    }
+  }
+}
+
+///|
+fn iter_components(v : SimValue) -> Array[SimValue] {
+  match v {
+    VecF(a) => a.map(x => Scalar(x))
+    VecI(a) => a.map(x => Int(x))
+    VecU(a) => a.map(x => UInt(x))
+    _ => abort("simulate: for-of over non-vector unsupported in simulate v1")
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Calls: normalization, constructors, builtin dispatch
+// ---------------------------------------------------------------------------
+
+///|
+fn last_segment(name : String) -> String {
+  let parts : Array[String] = name.split(".").map(v => v.to_owned()).collect()
+  if parts.length() == 0 {
+    name
+  } else {
+    parts[parts.length() - 1]
+  }
+}
+
+///|
+/// Build a `Var`/`Member` chain expression from dotted segments.
+fn chain_expr(parts : Array[String], upto : Int32) -> Expr {
+  let mut e = Var(parts[0])
+  let mut i = 1
+  while i < upto {
+    e = Member(e, parts[i])
+    i += 1
+  }
+  e
+}
+
+///|
+fn eval_call(sim : Sim, callee : String, arg_exprs : Array[Expr]) -> SimValue {
+  // A host `FnRef` external named verbatim (or via its WGSL name)
+  // resolves to that WGSL name before method normalization.
+  let fnref_target : String? = match sim.func.externals.get(callee) {
+    Some(FnRef(n)) => Some(n)
+    _ => None
+  }
+  let parts : Array[String] = callee.split(".").map(v => v.to_owned()).collect()
+  let (name, receiver) : (String, Expr?) = match fnref_target {
+    Some(n) => (last_segment(n), None)
+    None =>
+      if parts.length() == 1 {
+        (callee, None)
+      } else if parts.length() == 2 && (parts[0] == "std" || parts[0] == "d") {
+        (parts[1], None)
+      } else {
+        match wgsl_method_name(callee) {
+          Some(bare) => (bare, Some(chain_expr(parts, parts.length() - 1)))
+          None => abort("simulate: unknown callee '" + callee + "'")
+        }
+      }
+  }
+  let args : Array[SimValue] = []
+  match receiver {
+    Some(recv) => args.push(eval_expr(sim, recv))
+    None => ()
+  }
+  for a in arg_exprs {
+    args.push(eval_expr(sim, a))
+  }
+  dispatch_call(sim, name, args, callee)
+}
+
+///|
+fn dispatch_call(
+  sim : Sim,
+  name0 : String,
+  args : Array[SimValue],
+  orig : String,
+) -> SimValue {
+  ignore(sim)
+  let name = match name0 {
+    "inverseSqrt" => "inversesqrt"
+    "faceForward" => "faceforward"
+    _ => name0
+  }
+  // Constructors first: scalar conversions and vecN constructors
+  // are not `all_builtins()` rows.
+  match name {
+    "f32" => {
+      need_args(name, args, 1)
+      Scalar(to_double(args[0], "f32()"))
+    }
+    "i32" => {
+      need_args(name, args, 1)
+      Int(to_int32(args[0], "i32()"))
+    }
+    "u32" => {
+      need_args(name, args, 1)
+      UInt(to_uint32(args[0], "u32()"))
+    }
+    "bool" => {
+      need_args(name, args, 1)
+      Bool(truthy(args[0]))
+    }
+    "vec2f" => make_vec_ctor(name, args, 2, F32K)
+    "vec3f" => make_vec_ctor(name, args, 3, F32K)
+    "vec4f" => make_vec_ctor(name, args, 4, F32K)
+    "vec2i" => make_vec_ctor(name, args, 2, I32K)
+    "vec3i" => make_vec_ctor(name, args, 3, I32K)
+    "vec4i" => make_vec_ctor(name, args, 4, I32K)
+    "vec2u" => make_vec_ctor(name, args, 2, U32K)
+    "vec3u" => make_vec_ctor(name, args, 3, U32K)
+    "vec4u" => make_vec_ctor(name, args, 4, U32K)
+    "vec2b" | "vec3b" | "vec4b" =>
+      abort("simulate: bool vector constructors unsupported in simulate v1")
+    "array" => array_lit_value(args, "array()")
+    _ =>
+      if is_matrix_ctor(name) {
+        abort(
+          "simulate: matrix constructor '" +
+          name +
+          "' unsupported in simulate v1",
+        )
+      } else {
+        dispatch_builtin(name, args, orig)
+      }
+  }
+}
+
+///|
+fn is_matrix_ctor(name : String) -> Bool {
+  match name {
+    "mat2x2f"
+    | "mat2x3f"
+    | "mat2x4f"
+    | "mat3x2f"
+    | "mat3x3f"
+    | "mat3x4f"
+    | "mat4x2f"
+    | "mat4x3f"
+    | "mat4x4f"
+    | "mat4f" => true
+    _ => false
+  }
+}
+
+///|
+fn need_args(name : String, args : Array[SimValue], n : Int32) -> Unit {
+  if args.length() != n {
+    abort("simulate: '" + name + "' expects \{n} args, got \{args.length()}")
+  }
+}
+
+///|
+fn need_args_range(
+  name : String,
+  args : Array[SimValue],
+  lo : Int32,
+  hi : Int32,
+) -> Unit {
+  if args.length() < lo || args.length() > hi {
+    abort("simulate: '" + name + "' arity mismatch")
+  }
+}
+
+///|
+fn make_vec_ctor(
+  name : String,
+  args : Array[SimValue],
+  n : Int32,
+  kind : SimKind,
+) -> SimValue {
+  let comps : Array[Double] = []
+  for a in args {
+    for c in comps_of(a, name + "()") {
+      comps.push(c)
+    }
+  }
+  if comps.length() == 1 {
+    rebuild(kind, true, splat_comps(comps[0], n))
+  } else if comps.length() == n {
+    rebuild(kind, true, comps)
+  } else {
+    abort(
+      "simulate: '" +
+      name +
+      "' component count \{comps.length()} does not match \{n}",
+    )
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CPU builtin table (gated on the builtin registry)
+// ---------------------------------------------------------------------------
+
+///|
+fn dispatch_builtin(
+  name : String,
+  args : Array[SimValue],
+  orig : String,
+) -> SimValue {
+  match builtin_sig(name) {
+    None =>
+      abort(
+        "simulate: unknown callee '" + orig + "' (no builtin '" + name + "')",
+      )
+    Some(sig) => {
+      ignore(sig)
+      builtin_impl(name, args)
+    }
+  }
+}
+
+///|
+fn a1(name : String, args : Array[SimValue]) -> SimValue {
+  need_args(name, args, 1)
+  args[0]
+}
+
+///|
+fn a2(name : String, args : Array[SimValue]) -> (SimValue, SimValue) {
+  need_args(name, args, 2)
+  (args[0], args[1])
+}
+
+///|
+fn a3(name : String, args : Array[SimValue]) -> (SimValue, SimValue, SimValue) {
+  need_args(name, args, 3)
+  (args[0], args[1], args[2])
+}
+
+///|
+fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
+  match name {
+    // --- Transcendentals / roots (componentwise, float math). ---
+    "sin" => map1(a1(name, args), x => sim_sin(x), name)
+    "cos" => map1(a1(name, args), x => sim_cos(x), name)
+    "tan" => map1(a1(name, args), x => sim_tan(x), name)
+    "asin" => map1(a1(name, args), x => sim_asin(x), name)
+    "acos" => map1(a1(name, args), x => sim_acos(x), name)
+    "atan" => map1(a1(name, args), x => sim_atan(x), name)
+    "atan2" => {
+      let (y, x) = a2(name, args)
+      map2(y, x, (yy, xx) => sim_atan2(yy, xx), name)
+    }
+    "sinh" => map1(a1(name, args), x => sim_sinh(x), name)
+    "cosh" => map1(a1(name, args), x => sim_cosh(x), name)
+    "tanh" => map1(a1(name, args), x => sim_tanh(x), name)
+    "asinh" => map1(a1(name, args), x => sim_asinh(x), name)
+    "acosh" => map1(a1(name, args), x => sim_acosh(x), name)
+    "atanh" => map1(a1(name, args), x => sim_atanh(x), name)
+    "exp" => map1(a1(name, args), x => sim_exp(x), name)
+    "exp2" => map1(a1(name, args), x => sim_exp2(x), name)
+    "log" => map1(a1(name, args), x => sim_log(x), name)
+    "log2" => map1(a1(name, args), x => sim_log(x) / sim_ln2(), name)
+    "sqrt" => map1(a1(name, args), x => x.sqrt(), name)
+    "inversesqrt" => map1(a1(name, args), x => 1.0 / x.sqrt(), name)
+    "pow" => {
+      let (x, y) = a2(name, args)
+      map2(x, y, (xx, yy) => sim_pow(xx, yy), name)
+    }
+    "ldexp" => {
+      let (x, e) = a2(name, args)
+      map2(x, e, (xx, ee) => xx * sim_exp2(ee), name)
+    }
+    "fma" => {
+      let (x, y, z) = a3(name, args)
+      map3(x, y, z, (xx, yy, zz) => xx * yy + zz, name)
+    }
+    "quantizeToF16" =>
+      map1(a1(name, args), x => Float::from_double(x).to_double(), name)
+    "saturate" => map1(a1(name, args), x => clamp01(x), name)
+    "radians" => map1(a1(name, args), x => x * (sim_pi() / 180.0), name)
+    "degrees" => map1(a1(name, args), x => x * (180.0 / sim_pi()), name)
+    // --- Componentwise common functions. ---
+    "abs" => map1(a1(name, args), x => x.abs(), name)
+    "ceil" => map1(a1(name, args), x => x.ceil(), name)
+    "floor" => map1(a1(name, args), x => x.floor(), name)
+    "trunc" => map1(a1(name, args), x => x.trunc(), name)
+    "round" => map1(a1(name, args), x => round_half_away(x), name)
+    "fract" => map1(a1(name, args), x => x - x.floor(), name)
+    "sign" =>
+      map1(
+        a1(name, args),
+        x => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 },
+        name,
+      )
+    "min" => {
+      let (x, y) = a2(name, args)
+      map2(x, y, (xx, yy) => if xx < yy { xx } else { yy }, name)
+    }
+    "max" => {
+      let (x, y) = a2(name, args)
+      map2(x, y, (xx, yy) => if xx > yy { xx } else { yy }, name)
+    }
+    "clamp" => {
+      let (x, lo, hi) = a3(name, args)
+      map3(
+        x,
+        lo,
+        hi,
+        (xx, l, h) => if xx < l { l } else if xx > h { h } else { xx },
+        name,
+      )
+    }
+    "mix" => {
+      let (x, y, a) = a3(name, args)
+      map3(x, y, a, (xx, yy, aa) => xx * (1.0 - aa) + yy * aa, name)
+    }
+    "step" => {
+      let (edge, x) = a2(name, args)
+      map2(edge, x, (e, xx) => if xx < e { 0.0 } else { 1.0 }, name)
+    }
+    "smoothstep" => {
+      let (e0, e1, x) = a3(name, args)
+      map3(
+        e0,
+        e1,
+        x,
+        (a, b, xx) => {
+          let t = clamp01((xx - a) / (b - a))
+          t * t * (3.0 - 2.0 * t)
+        },
+        name,
+      )
+    }
+    // --- Geometric. ---
+    "length" => Scalar(vec_length(comps_of(a1(name, args), name)))
+    "distance" => {
+      let (x, y) = a2(name, args)
+      Scalar(vec_distance(comps_of(x, name), comps_of(y, name), name))
+    }
+    "dot" => {
+      let (x, y) = a2(name, args)
+      Scalar(vec_dot(comps_of(x, name), comps_of(y, name), name))
+    }
+    "normalize" => {
+      let v = a1(name, args)
+      let comps = comps_of(v, name)
+      let len = vec_length(comps)
+      if len == 0.0 {
+        rebuild(F32K, sim_is_vec(v), comps.map(_ => 0.0))
+      } else {
+        rebuild(F32K, sim_is_vec(v), comps.map(c => c / len))
+      }
+    }
+    "cross" => {
+      let (x, y) = a2(name, args)
+      cross_impl(comps_of(x, name), comps_of(y, name))
+    }
+    "reflect" => {
+      let (i, n) = a2(name, args)
+      let ic = comps_of(i, name)
+      let nc = comps_of(n, name)
+      let d = vec_dot(nc, ic, name)
+      let out : Array[Double] = []
+      for idx in 0..<ic.length() {
+        out.push(ic[idx] - 2.0 * d * nc[idx])
+      }
+      rebuild(F32K, sim_is_vec(i) || sim_is_vec(n), out)
+    }
+    "refract" => {
+      let (i, n, eta_v) = a3(name, args)
+      let ic = comps_of(i, name)
+      let nc = comps_of(n, name)
+      if comps_of(eta_v, name).length() != 1 {
+        abort("simulate: 'refract' eta must be scalar")
+      }
+      let eta = to_double(eta_v, name)
+      let d = vec_dot(nc, ic, name)
+      let k = 1.0 - eta * eta * (1.0 - d * d)
+      let out : Array[Double] = []
+      if k < 0.0 {
+        for c in ic {
+          ignore(c)
+          out.push(0.0)
+        }
+      } else {
+        let f = eta * d + k.sqrt()
+        for idx in 0..<ic.length() {
+          out.push(eta * ic[idx] - f * nc[idx])
+        }
+      }
+      rebuild(F32K, sim_is_vec(i) || sim_is_vec(n), out)
+    }
+    "faceforward" => {
+      let (n, i, nref) = a3(name, args)
+      let nc = comps_of(n, name)
+      let ic = comps_of(i, name)
+      let rc = comps_of(nref, name)
+      if vec_dot(rc, ic, name) < 0.0 {
+        rebuild(F32K, sim_is_vec(n), nc)
+      } else {
+        rebuild(F32K, sim_is_vec(n), nc.map(c => -c))
+      }
+    }
+    // --- Selection / logic / comparisons / operator rows. ---
+    "select" => {
+      let (f, t, c) = a3(name, args)
+      if truthy(c) {
+        t
+      } else {
+        f
+      }
+    }
+    "all" =>
+      match a1(name, args) {
+        Bool(b) => Bool(b)
+        _ => abort("simulate: 'all' expects Bool in simulate v1")
+      }
+    "any" =>
+      match a1(name, args) {
+        Bool(b) => Bool(b)
+        _ => abort("simulate: 'any' expects Bool in simulate v1")
+      }
+    "eq" => {
+      let (x, y) = a2(name, args)
+      compare(Eq, x, y)
+    }
+    "ne" => {
+      let (x, y) = a2(name, args)
+      compare(NotEq, x, y)
+    }
+    "lt" => {
+      let (x, y) = a2(name, args)
+      compare(Lt, x, y)
+    }
+    "le" => {
+      let (x, y) = a2(name, args)
+      compare(LtEq, x, y)
+    }
+    "gt" => {
+      let (x, y) = a2(name, args)
+      compare(Gt, x, y)
+    }
+    "ge" => {
+      let (x, y) = a2(name, args)
+      compare(GtEq, x, y)
+    }
+    "not" => sim_not(a1(name, args))
+    "and" => {
+      let (x, y) = a2(name, args)
+      Bool(truthy(x) && truthy(y))
+    }
+    "or" => {
+      let (x, y) = a2(name, args)
+      Bool(truthy(x) || truthy(y))
+    }
+    "add" => {
+      let (x, y) = a2(name, args)
+      arith(Add, x, y)
+    }
+    "sub" => {
+      let (x, y) = a2(name, args)
+      arith(Sub, x, y)
+    }
+    "mul" => {
+      let (x, y) = a2(name, args)
+      arith(Mul, x, y)
+    }
+    "div" => {
+      let (x, y) = a2(name, args)
+      arith(Div, x, y)
+    }
+    "mod" => {
+      let (x, y) = a2(name, args)
+      arith(Mod, x, y)
+    }
+    "neg" => sim_neg(a1(name, args))
+    "intdiv" => {
+      let (x, y) = a2(name, args)
+      map2_i64(
+        x,
+        y,
+        I32K,
+        fn(xx, yy) {
+          if yy == 0L {
+            abort("simulate: integer division by zero")
+          } else {
+            xx / yy
+          }
+        },
+        name,
+      )
+    }
+    "bitShiftLeft" => {
+      let (x, y) = a2(name, args)
+      shift_op(x, y, true)
+    }
+    "bitShiftRight" => {
+      let (x, y) = a2(name, args)
+      shift_op(x, y, false)
+    }
+    "allEq" => {
+      let (x, y) = a2(name, args)
+      Bool(sim_equal(x, y))
+    }
+    "isCloseTo" => {
+      need_args_range(name, args, 2, 3)
+      let prec = if args.length() == 3 {
+        to_double(args[2], name)
+      } else {
+        0.001
+      }
+      let (x, y) = (to_double(args[0], name), to_double(args[1], name))
+      Bool((x - y).abs() <= prec)
+    }
+    "copy" => a1(name, args)
+    "arrayLength" =>
+      match a1(name, args) {
+        VecF(a) => UInt(a.length().to_int64().to_uint())
+        VecI(a) => UInt(a.length().to_int64().to_uint())
+        VecU(a) => UInt(a.length().to_int64().to_uint())
+        _ => abort("simulate: 'arrayLength' expects a vector/array value")
+      }
+    // --- Integer bit functions. ---
+    "countLeadingZeros" =>
+      uint_map1(a1(name, args), x => count_leading_zeros(x), name)
+    "countTrailingZeros" =>
+      uint_map1(a1(name, args), x => count_trailing_zeros(x), name)
+    "countOneBits" => uint_map1(a1(name, args), x => count_one_bits(x), name)
+    "firstLeadingBit" =>
+      uint_map1(a1(name, args), x => first_leading_bit(x), name)
+    "firstTrailingBit" =>
+      uint_map1(a1(name, args), x => first_trailing_bit(x), name)
+    "reverseBits" => uint_map1(a1(name, args), x => reverse_bits(x), name)
+    "extractBits" => {
+      let (e, off_v, cnt_v) = a3(name, args)
+      uint_map3(e, off_v, cnt_v, (ee, oo, cc) => extract_bits(ee, oo, cc), name)
+    }
+    "insertBits" => {
+      need_args(name, args, 4)
+      uint_map4(
+        args[0],
+        args[1],
+        args[2],
+        args[3],
+        (ee, ins, oo, cc) => insert_bits(ee, ins, oo, cc),
+        name,
+      )
+    }
+    "dot4U8Packed" => {
+      let (x, y) = a2(name, args)
+      UInt(dot4_u8(to_uint32(x, name), to_uint32(y, name)))
+    }
+    "dot4I8Packed" => {
+      let (x, y) = a2(name, args)
+      Int(dot4_i8(to_uint32(x, name), to_uint32(y, name)))
+    }
+    // --- Packing. ---
+    "pack4xU8" => pack4x8(a1(name, args), name, PackU8)
+    "pack4xU8Clamp" => pack4x8(a1(name, args), name, PackU8Clamp)
+    "pack4xI8" => pack4x8(a1(name, args), name, PackI8)
+    "pack4xI8Clamp" => pack4x8(a1(name, args), name, PackI8Clamp)
+    "pack4x8unorm" => pack4x8(a1(name, args), name, Pack8Unorm)
+    "pack4x8snorm" => pack4x8(a1(name, args), name, Pack8Snorm)
+    "pack2x16unorm" => pack2x16(a1(name, args), name, false)
+    "pack2x16snorm" => pack2x16(a1(name, args), name, true)
+    "pack2x16float" =>
+      abort("simulate: 'pack2x16float' needs f16 conversion (simulate v1)")
+    "unpack4xU8" => unpack4x8(a1(name, args), name, PackU8)
+    "unpack4xI8" => unpack4x8(a1(name, args), name, PackI8)
+    "unpack4x8unorm" => unpack4x8(a1(name, args), name, Pack8Unorm)
+    "unpack4x8snorm" => unpack4x8(a1(name, args), name, Pack8Snorm)
+    "unpack2x16unorm" => unpack2x16(a1(name, args), name, false)
+    "unpack2x16snorm" => unpack2x16(a1(name, args), name, true)
+    "unpack2x16float" =>
+      abort("simulate: 'unpack2x16float' needs f16 conversion (simulate v1)")
+    // --- Bitcast aliases. ---
+    "bitcastU32toF32" =>
+      Scalar(bitcast_u32_to_f32(to_uint32(a1(name, args), name)))
+    "bitcastU32toI32" =>
+      Int(to_uint32(a1(name, args), name).reinterpret_as_int())
+    "bitcastF32toU32" =>
+      UInt(bitcast_f32_to_u32(to_double(a1(name, args), name)))
+    // --- Registry-known but unsupported in simulate v1. ---
+    _ => abort(unsupported_builtin_msg(name))
+  }
+}
+
+///|
+fn unsupported_builtin_msg(name : String) -> String {
+  if barrier_builtin(name) {
+    "simulate: barrier '" + name + "' unsupported in simulate v1"
+  } else if struct_returning_builtin(name) {
+    "simulate: struct-returning builtin '" +
+    name +
+    "' unsupported in simulate v1"
+  } else {
+    "simulate: builtin '" +
+    name +
+    "' not implemented in simulate v1 (supported: componentwise float/int math, transcendentals, geometric, bit ops, pack4x8/pack2x16 non-f16, select/logic)"
+  }
+}
+
+///|
+fn clamp01(x : Double) -> Double {
+  if x < 0.0 {
+    0.0
+  } else if x > 1.0 {
+    1.0
+  } else {
+    x
+  }
+}
+
+///|
+fn round_half_away(x : Double) -> Double {
+  if x >= 0.0 {
+    (x + 0.5).floor()
+  } else {
+    (x - 0.5).ceil()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry helpers
+// ---------------------------------------------------------------------------
+
+///|
+fn vec_length(comps : Array[Double]) -> Double {
+  let mut s = 0.0
+  for c in comps {
+    s += c * c
+  }
+  s.sqrt()
+}
+
+///|
+fn vec_dot(a : Array[Double], b : Array[Double], ctx : String) -> Double {
+  if a.length() != b.length() {
+    abort("simulate: vector length mismatch in '" + ctx + "'")
+  }
+  let mut s = 0.0
+  for i in 0..<a.length() {
+    s += a[i] * b[i]
+  }
+  s
+}
+
+///|
+fn vec_distance(a : Array[Double], b : Array[Double], ctx : String) -> Double {
+  if a.length() != b.length() {
+    abort("simulate: vector length mismatch in '" + ctx + "'")
+  }
+  let mut s = 0.0
+  for i in 0..<a.length() {
+    let d = a[i] - b[i]
+    s += d * d
+  }
+  s.sqrt()
+}
+
+///|
+fn cross_impl(a : Array[Double], b : Array[Double]) -> SimValue {
+  if a.length() != 3 || b.length() != 3 {
+    abort("simulate: 'cross' expects vec3 operands")
+  }
+  VecF([
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ])
+}
+
+// ---------------------------------------------------------------------------
+// Integer bit helpers (on UInt32 components)
+// ---------------------------------------------------------------------------
+
+///|
+fn uint_comps(v : SimValue, ctx : String) -> (Bool, Array[UInt32]) {
+  match v {
+    Scalar(x) => (false, [x.to_int64().to_uint()])
+    Int(x) => (false, [x.reinterpret_as_uint()])
+    UInt(x) => (false, [x])
+    VecF(a) => (true, a.map(x => x.to_int64().to_uint()))
+    VecI(a) => (true, a.map(x => x.reinterpret_as_uint()))
+    VecU(a) => (true, a.copy())
+    Bool(_) => abort("simulate: Bool used as integer (" + ctx + ")")
+  }
+}
+
+///|
+fn uint_map1(v : SimValue, f : (UInt32) -> UInt32, ctx : String) -> SimValue {
+  let (vec, comps) = uint_comps(v, ctx)
+  let mapped = comps.map(f)
+  if vec {
+    VecU(mapped)
+  } else {
+    UInt(mapped[0])
+  }
+}
+
+///|
+fn uint_map3(
+  a : SimValue,
+  b : SimValue,
+  c : SimValue,
+  f : (UInt32, UInt32, UInt32) -> UInt32,
+  ctx : String,
+) -> SimValue {
+  let (va, ca) = uint_comps(a, ctx)
+  let (_, cb) = uint_comps(b, ctx)
+  let (_, cc) = uint_comps(c, ctx)
+  let n = broadcast_len(
+    broadcast_len(ca.length(), cb.length(), ctx),
+    cc.length(),
+    ctx,
+  )
+  let out : Array[UInt32] = []
+  for i in 0..<n {
+    out.push(f(ca[i % ca.length()], cb[i % cb.length()], cc[i % cc.length()]))
+  }
+  if va || sim_is_vec(b) || sim_is_vec(c) {
+    VecU(out)
+  } else {
+    UInt(out[0])
+  }
+}
+
+///|
+fn uint_map4(
+  a : SimValue,
+  b : SimValue,
+  c : SimValue,
+  d : SimValue,
+  f : (UInt32, UInt32, UInt32, UInt32) -> UInt32,
+  ctx : String,
+) -> SimValue {
+  let (va, ca) = uint_comps(a, ctx)
+  let (_, cb) = uint_comps(b, ctx)
+  let (_, cc) = uint_comps(c, ctx)
+  let (_, cd) = uint_comps(d, ctx)
+  let n = broadcast_len(
+    broadcast_len(
+      broadcast_len(ca.length(), cb.length(), ctx),
+      cc.length(),
+      ctx,
+    ),
+    cd.length(),
+    ctx,
+  )
+  let out : Array[UInt32] = []
+  for i in 0..<n {
+    out.push(
+      f(
+        ca[i % ca.length()],
+        cb[i % cb.length()],
+        cc[i % cc.length()],
+        cd[i % cd.length()],
+      ),
+    )
+  }
+  if va || sim_is_vec(b) || sim_is_vec(c) || sim_is_vec(d) {
+    VecU(out)
+  } else {
+    UInt(out[0])
+  }
+}
+
+///|
+/// MoonBit has no unary `~`; complement is `x ^ all-ones`
+/// (equivalently `-x - 1` for signed).
+fn bit_not_i32(x : Int32) -> Int32 {
+  x ^ -1
+}
+
+///|
+fn bit_not_u32(x : UInt32) -> UInt32 {
+  x ^ 0xFFFFFFFFU
+}
+
+///|
+fn ush(x : UInt32, n : Int32) -> UInt32 {
+  // Right shift by a (masked) count, via the signed view.
+  (x.reinterpret_as_int() >> (n & 31)).reinterpret_as_uint()
+}
+
+///|
+fn count_leading_zeros(x : UInt32) -> UInt32 {
+  if x == 0U {
+    32U
+  } else {
+    let mut n = 0
+    let mut v = x
+    while (v & 0x80000000U) == 0U {
+      n += 1
+      v = v << 1
+    }
+    n.to_int64().to_uint()
+  }
+}
+
+///|
+fn count_trailing_zeros(x : UInt32) -> UInt32 {
+  if x == 0U {
+    32U
+  } else {
+    let mut n = 0
+    let mut v = x
+    while (v & 1U) == 0U {
+      n += 1
+      v = ush(v, 1)
+    }
+    n.to_int64().to_uint()
+  }
+}
+
+///|
+fn count_one_bits(x : UInt32) -> UInt32 {
+  let mut n = 0
+  let mut v = x
+  while v != 0U {
+    if (v & 1U) == 1U {
+      n += 1
+    }
+    v = ush(v, 1)
+  }
+  n.to_int64().to_uint()
+}
+
+///|
+fn first_leading_bit(x : UInt32) -> UInt32 {
+  if x == 0U {
+    0U
+  } else {
+    let clz = count_leading_zeros(x).reinterpret_as_int()
+    1U << (31 - clz)
+  }
+}
+
+///|
+fn first_trailing_bit(x : UInt32) -> UInt32 {
+  if x == 0U {
+    0U
+  } else {
+    let ctz = count_trailing_zeros(x).reinterpret_as_int()
+    1U << ctz
+  }
+}
+
+///|
+fn reverse_bits(x : UInt32) -> UInt32 {
+  let mut r = 0U
+  let mut v = x
+  for _ in 0..<32 {
+    r = (r << 1) | (v & 1U)
+    v = ush(v, 1)
+  }
+  r
+}
+
+///|
+fn bit_mask(count : UInt32) -> UInt32 {
+  let c = count.reinterpret_as_int()
+  if c >= 32 {
+    0xFFFFFFFFU
+  } else if c <= 0 {
+    0U
+  } else {
+    (1U << c) - 1U
+  }
+}
+
+///|
+fn extract_bits(e : UInt32, offset : UInt32, count : UInt32) -> UInt32 {
+  let off = offset.reinterpret_as_int() & 31
+  ush(e, off) & bit_mask(count)
+}
+
+///|
+fn insert_bits(
+  base : UInt32,
+  ins : UInt32,
+  offset : UInt32,
+  count : UInt32,
+) -> UInt32 {
+  let off = offset.reinterpret_as_int() & 31
+  let shifted_mask = bit_mask(count) << off
+  (base & bit_not_u32(shifted_mask)) | ((ins << off) & shifted_mask)
+}
+
+///|
+fn byte_at(x : UInt32, i : Int32) -> UInt32 {
+  ush(x, i * 8) & 0xFFU
+}
+
+///|
+fn dot4_u8(a : UInt32, b : UInt32) -> UInt32 {
+  let mut s = 0U
+  for i in 0..<4 {
+    s += byte_at(a, i) * byte_at(b, i)
+  }
+  s
+}
+
+///|
+fn signed_byte_at(x : UInt32, i : Int32) -> Int32 {
+  let b = byte_at(x, i).reinterpret_as_int()
+  if b >= 128 {
+    b - 256
+  } else {
+    b
+  }
+}
+
+///|
+fn dot4_i8(a : UInt32, b : UInt32) -> Int32 {
+  let mut s = 0
+  for i in 0..<4 {
+    s += signed_byte_at(a, i) * signed_byte_at(b, i)
+  }
+  s
+}
+
+// ---------------------------------------------------------------------------
+// Packing helpers
+// ---------------------------------------------------------------------------
+
+///|
+priv enum PackMode {
+  PackU8
+  PackU8Clamp
+  PackI8
+  PackI8Clamp
+  Pack8Unorm
+  Pack8Snorm
+}
+
+///|
+fn pack_byte(c : Double, mode : PackMode) -> UInt32 {
+  match mode {
+    PackU8 => c.to_int64().to_uint() & 0xFFU
+    PackU8Clamp => round_half_away(c).to_int64().to_uint() & 0xFFU
+    PackI8 => c.to_int64().to_uint() & 0xFFU
+    PackI8Clamp => {
+      let r = round_half_away(c)
+      let clamped = if r < -128.0 {
+        -128.0
+      } else if r > 127.0 {
+        127.0
+      } else {
+        r
+      }
+      clamped.to_int64().to_uint() & 0xFFU
+    }
+    Pack8Unorm => {
+      let v = round_half_away(clamp01(c) * 255.0)
+      v.to_int64().to_uint() & 0xFFU
+    }
+    Pack8Snorm => {
+      let cl = if c < -1.0 { -1.0 } else if c > 1.0 { 1.0 } else { c }
+      let v = round_half_away(cl * 127.0)
+      v.to_int64().to_uint() & 0xFFU
+    }
+  }
+}
+
+///|
+fn pack4x8(v : SimValue, name : String, mode : PackMode) -> SimValue {
+  let comps = comps_of(v, name)
+  if comps.length() != 4 {
+    abort("simulate: '" + name + "' expects vec4")
+  }
+  let mut r = 0U
+  for i in 0..<4 {
+    r = r | (pack_byte(comps[i], mode) << (i * 8))
+  }
+  UInt(r)
+}
+
+///|
+fn unpack4x8(v : SimValue, name : String, mode : PackMode) -> SimValue {
+  let x = to_uint32(v, name)
+  match mode {
+    PackU8 => VecU([byte_at(x, 0), byte_at(x, 1), byte_at(x, 2), byte_at(x, 3)])
+    PackI8 =>
+      VecI([
+        signed_byte_at(x, 0),
+        signed_byte_at(x, 1),
+        signed_byte_at(x, 2),
+        signed_byte_at(x, 3),
+      ])
+    Pack8Unorm =>
+      VecF([
+        byte_at(x, 0).to_int64().to_double() / 255.0,
+        byte_at(x, 1).to_int64().to_double() / 255.0,
+        byte_at(x, 2).to_int64().to_double() / 255.0,
+        byte_at(x, 3).to_int64().to_double() / 255.0,
+      ])
+    Pack8Snorm =>
+      VecF([
+        signed_byte_at(x, 0).to_int64().to_double() / 127.0,
+        signed_byte_at(x, 1).to_int64().to_double() / 127.0,
+        signed_byte_at(x, 2).to_int64().to_double() / 127.0,
+        signed_byte_at(x, 3).to_int64().to_double() / 127.0,
+      ])
+    _ => abort("simulate: bad unpack mode")
+  }
+}
+
+///|
+fn pack2x16(v : SimValue, name : String, snorm : Bool) -> SimValue {
+  let comps = comps_of(v, name)
+  if comps.length() != 2 {
+    abort("simulate: '" + name + "' expects vec2")
+  }
+  let conv = fn(c : Double) {
+    if snorm {
+      let cl = if c < -1.0 { -1.0 } else if c > 1.0 { 1.0 } else { c }
+      round_half_away(cl * 32767.0).to_int64().to_uint() & 0xFFFFU
+    } else {
+      round_half_away(clamp01(c) * 65535.0).to_int64().to_uint() & 0xFFFFU
+    }
+  }
+  UInt(conv(comps[0]) | (conv(comps[1]) << 16))
+}
+
+///|
+fn unpack2x16(v : SimValue, name : String, snorm : Bool) -> SimValue {
+  let x = to_uint32(v, name)
+  let lo = x & 0xFFFFU
+  let hi = ush(x, 16)
+  if snorm {
+    let s = fn(u : UInt32) {
+      let s16 = u.reinterpret_as_int()
+      let signed = if s16 >= 32768 { s16 - 65536 } else { s16 }
+      signed.to_int64().to_double() / 32767.0
+    }
+    VecF([s(lo), s(hi)])
+  } else {
+    VecF([
+      lo.to_int64().to_double() / 65535.0,
+      hi.to_int64().to_double() / 65535.0,
+    ])
+  }
+}
+
+///|
+fn bitcast_f32_to_u32(x : Double) -> UInt32 {
+  Float::from_double(x).reinterpret_as_uint()
+}
+
+///|
+fn bitcast_u32_to_f32(x : UInt32) -> Double {
+  // No UInt32->Float bit-reinterpret API exists in core, so decode
+  // IEEE-754 binary32 manually (all steps are exact in Double).
+  let sign = if (x & 0x80000000U) != 0U { -1.0 } else { 1.0 }
+  let exp = ((x >> 23) & 0xFFU).reinterpret_as_int()
+  let mant = (x & 0x7FFFFFU).to_int64().to_double()
+  if exp == 255 {
+    if mant == 0.0 {
+      sign * (1.0 / 0.0)
+    } else {
+      sim_nan()
+    }
+  } else if exp == 0 {
+    sign * (mant / 8388608.0) * pow2i(-126)
+  } else {
+    sign * (1.0 + mant / 8388608.0) * pow2i(exp - 127)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Transcendentals (delegated to moonbitlang/core/math)
+// ---------------------------------------------------------------------------
+
+///|
+fn sim_pi() -> Double {
+  3.14159265358979323846
+}
+
+///|
+fn sim_ln2() -> Double {
+  0.69314718055994530942
+}
+
+///|
+fn sim_nan() -> Double {
+  0.0 / 0.0
+}
+
+///|
+///|
+fn pow2i(n : Int) -> Double {
+  let mut r = 1.0
+  if n >= 0 {
+    for _ in 0..<n {
+      r = r * 2.0
+    }
+  } else {
+    for _ in 0..<(-n) {
+      r = r / 2.0
+    }
+  }
+  r
+}
+
+///|
+fn sim_exp(x : Double) -> Double {
+  @libm.exp(x)
+}
+
+///|
+fn sim_exp2(x : Double) -> Double {
+  @libm.pow(2.0, x)
+}
+
+///|
+fn sim_pow(x : Double, y : Double) -> Double {
+  @libm.pow(x, y)
+}
+
+///|
+fn sim_sin(x : Double) -> Double {
+  @libm.sin(x)
+}
+
+///|
+fn sim_cos(x : Double) -> Double {
+  @libm.cos(x)
+}
+
+///|
+fn sim_tan(x : Double) -> Double {
+  @libm.tan(x)
+}
+
+///|
+fn sim_atan(x : Double) -> Double {
+  @libm.atan(x)
+}
+
+///|
+fn sim_atan2(y : Double, x : Double) -> Double {
+  @libm.atan2(y, x)
+}
+
+///|
+fn sim_asin(x : Double) -> Double {
+  @libm.asin(x)
+}
+
+///|
+fn sim_acos(x : Double) -> Double {
+  @libm.acos(x)
+}
+
+///|
+fn sim_sinh(x : Double) -> Double {
+  @libm.sinh(x)
+}
+
+///|
+fn sim_cosh(x : Double) -> Double {
+  @libm.cosh(x)
+}
+
+///|
+fn sim_tanh(x : Double) -> Double {
+  @libm.tanh(x)
+}
+
+///|
+fn sim_log(x : Double) -> Double {
+  @libm.ln(x)
+}
+
+///|
+fn sim_asinh(x : Double) -> Double {
+  @libm.asinh(x)
+}
+
+///|
+fn sim_acosh(x : Double) -> Double {
+  @libm.acosh(x)
+}
+
+///|
+fn sim_atanh(x : Double) -> Double {
+  @libm.atanh(x)
+}

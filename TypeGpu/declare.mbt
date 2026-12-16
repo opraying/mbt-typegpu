@@ -826,6 +826,14 @@ fn append_vertex_attribs(
         "TypeGpu declare vertex_layout_for: disarray fields are " +
         "not supported (only a top-level DisarrayOf(StructOf) layout is)",
       )
+    // Added for `RuntimeArrayOf` (schema wave): runtime arrays
+    // have no fixed vertex-attribute footprint, mirroring the
+    // `ArrayOf` field rejection above.
+    RuntimeArrayOf(_) =>
+      abort(
+        "TypeGpu declare vertex_layout_for: runtime array fields " +
+        "are not supported (no fixed attribute footprint)",
+      )
   }
 }
 
@@ -987,6 +995,12 @@ pub fn is_contiguous(layout : Layout, space : AddressSpace) -> Bool {
       } else {
         is_contiguous(elem, space)
       }
+    // Added for `RuntimeArrayOf` (schema wave): mirrors `ArrayOf`
+    // without a count — contiguous when the element is and the
+    // runtime stride leaves no inter-element gap.
+    RuntimeArrayOf(elem) =>
+      is_contiguous(elem, space) &&
+      stride_of(layout, space) == decl_packed_size(elem, space)
     StructOf(_, fields) => {
       let offsets = field_offsets(fields, space)
       let mut expected = 0
@@ -1267,6 +1281,28 @@ fn decl_unpack_at(
       let stride = decl_packed_size(elem, space)
       let items : Array[Value] = []
       for i in 0..<count.max(0) {
+        items.push(decl_unpack_at(elem, space, bytes, offset + i * stride))
+      }
+      ElemsOf(items)
+    }
+    // Added for `RuntimeArrayOf` (schema wave): no count exists
+    // in the layout, so the element count is inferred from the
+    // remaining bytes — every element whose stride slot starts
+    // inside `bytes` is read (the exact inverse of `pack`, which
+    // pads each element to `stride_of`). This is only meaningful
+    // for a trailing (or top-level) runtime array: a non-trailing
+    // one would absorb the following fields' bytes, which WGSL
+    // forbids anyway.
+    RuntimeArrayOf(elem) => {
+      let stride = stride_of(layout, space)
+      let remaining = bytes.length() - offset
+      let count = if stride <= 0 || remaining <= 0 {
+        0
+      } else {
+        (remaining - 1) / stride + 1
+      }
+      let items : Array[Value] = []
+      for i in 0..<count {
         items.push(decl_unpack_at(elem, space, bytes, offset + i * stride))
       }
       ElemsOf(items)

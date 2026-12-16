@@ -27,7 +27,7 @@ provides the rest:
 
 | Package | Role |
 |---|---|
-| `TypeGpu` | tinyest AST types + serialization, WGSL lowering (vertex/fragment/compute entries, storage bindings, `@location`/`@builtin`/`@interpolate` param attrs), data schemas/layout/packing, the 189-entry WGSL builtins registry, runtime declaration layer (buffers/bind groups/textures/samplers, vertex-layout derivation, data IO) over `opraying/webgpu` |
+| `TypeGpu` | tinyest AST types + serialization, WGSL lowering (vertex/fragment/compute entries, storage bindings, `@location`/`@builtin`/`@interpolate` param attrs), data schemas/layout/packing, the 189-entry WGSL builtins registry, runtime declaration layer (buffers/bind groups/textures/samplers, vertex-layout derivation, data IO), pipeline creation helpers, and a CPU `simulate` interpreter over `opraying/webgpu` |
 | `TypeGpu/fixtures` | MoonBit translations of TSRS `ts_ext_typegpu` cases (generator inputs; not compiled) |
 | `TypeGpu/fixtures_gen` | Generator output (checked in): `GpuFn` registrations per fixture + snapshot tests |
 | `examples` | Ported Holt-kit and example-gpu-workbench shader bodies (generator inputs + compiled support types) |
@@ -110,6 +110,8 @@ license, and any simplification made to fit the generator subset.
 | `examples/workbench_boids_step.mbt` | example-gpu-workbench `typegpu/boids.ts` (`simulate` kernel) | Compute boids step (reduced): bounded neighbour scan with separation/alignment/cohesion, ping-pong storage |
 | `examples/workbench_raymarch.mbt` | example-gpu-workbench `typegpu/ray-marching.ts` (`rayMarch` loop) | Fragment ray march: 64-step sphere tracing of smooth-unioned spheres + rotating box over a checker floor, scalarized |
 | `examples/workbench_sdf.mbt` | example-gpu-workbench `typegpu/sdf.ts` (+ `ray-marching.ts` smooth union/box) | Combined SDF field: pulsing disc smooth-unioned with a rotating box, raw signed distance |
+| `examples/workbench_dials.mbt` | example-gpu-workbench `dither/gauge.ts` (dial configs in `dither/entries/gauge.ts`; `typegpu/dial-fragments/batch*.ts` are config-only) | Gauge/dial tone: segmented arc track + filled segments + needle at the reading angle (value/segments/form params), scalarized |
+| `examples/holt_wave_step.mbt` | Holt kit `guest/shaders/src/gpu/kit/waves.ts` (`propagateKernel`) | Compute damped wave step: `(avg - prev) * damp` over prev/curr/next flat storage with edge-clamped neighbours + Gaussian cursor splat |
 
 Compute entries use `EntryKind::Compute(wg_x, wg_y, wg_z)` (generator
 marker: `/// @compute(8, 8, 1)`). Params named `gid`/`wgid`/`lid`

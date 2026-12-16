@@ -111,6 +111,14 @@ fn i32(x : UInt32) -> Int32 {
   x.reinterpret_as_int()
 }
 
+///|
+/// Host stub for the generator's `f32(...)` scalar conversion (device
+/// side resolves to WGSL `f32(...)`; the generator skips it as an
+/// external, like `i32`/`u32`).
+fn f32(x : Int32) -> Double {
+  x.to_double()
+}
+
 
 ///|
 /// (support: host types/helpers for the ported examples)

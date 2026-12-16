@@ -32,6 +32,12 @@ pub let tsrs_arrow_control_scale_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_arrow_halve_gpu_fn : @TypeGpu.GpuFn
 
+pub let tsrs_attrs_attrs_control_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_attrs_attrs_fs_main_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_attrs_attrs_vs_main_gpu_fn : @TypeGpu.GpuFn
+
 pub let tsrs_coalesce_f_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_entries_fs_main_gpu_fn : @TypeGpu.GpuFn
@@ -49,6 +55,22 @@ pub let tsrs_literals_edge_f_gpu_fn : @TypeGpu.GpuFn
 pub let tsrs_object_f_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_object_g_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_types_atomic_add_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_types_bitcast_conv_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_types_boolvec_pick_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_types_frexp_parts_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_types_method_abs_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_types_method_clamp_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_types_modf_parts_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_types_texture_sample_gpu_fn : @TypeGpu.GpuFn
 
 pub let unary_f_gpu_fn : @TypeGpu.GpuFn
 

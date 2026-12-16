@@ -43,6 +43,31 @@
 ///   alignment; the array alignment is `max(elem_align, 16)` in
 ///   uniform and `elem_align` in storage (WGSL uniform addressing
 ///   rules), so uniform and storage strides can differ.
+/// - `RuntimeArrayOf(elem)` is a WGSL runtime-sized array
+///   (`array<T>`, no count — mirroring upstream `d.arrayOf` with no
+///   length / TypeGPU runtime-size arrays). It is only legal in
+///   WGSL as the last member of a storage-buffer struct (runtime
+///   arrays do not exist in uniform address space) and is
+///   host-shareable only in `Storage` (when its element is).
+///   `size_of` reports 0: the FIXED size of the layout, with no
+///   contribution from the (runtime-determined) elements — buffer
+///   sizing uses `stride_of(runtime_array) * element_count` at
+///   declaration time instead (see `field_offsets` note below).
+///   `align_of` is the element alignment in both spaces (no
+///   uniform bump: uniform runtime arrays are not WGSL-legal, so
+///   there is no uniform alignment rule to mirror) and
+///   `stride_of` is the element size rounded up to that alignment
+///   (the counted-array stride rule), so `pack` of `ElemsOf`
+///   writes elements at stride offsets from the field offset —
+///   exactly what `declare.unpack` reads back (element count
+///   inferred from the remaining byte length there).
+///   `field_offsets` computes a runtime-array member's footprint
+///   as 0 fixed bytes: a following member (WGSL-invalid, but kept
+///   deterministic here) sits right after it at its own alignment,
+///   and the enclosing struct's fixed size likewise excludes the
+///   elements. `pack` still writes the elements at stride offsets
+///   from the member offset, so a non-trailing runtime array's
+///   packed elements overlap the following-field offsets.
 
 ///|
 #derive(Eq, Debug)
@@ -73,6 +98,7 @@ pub(all) enum Layout {
   UnstructOf(Array[(String, Layout)])
   Aligned(Int32, Layout)
   Sized(Int32, Layout)
+  RuntimeArrayOf(Layout)
 }
 
 ///|
@@ -113,6 +139,9 @@ pub fn align_of(layout : Layout, space : AddressSpace) -> Int32 {
       }
     }
     DisarrayOf(elem, _) => align_of(elem, space)
+    // No uniform bump (unlike `ArrayOf`): runtime arrays are not
+    // legal in uniform space at all (see `is_host_shareable`).
+    RuntimeArrayOf(elem) => align_of(elem, space)
     StructOf(_, fields) => {
       let mut m = 4
       for (_, f) in fields {
@@ -153,6 +182,9 @@ fn packed_size_of(layout : Layout, space : AddressSpace) -> Int32 {
       total
     }
     DisarrayOf(elem, count) => packed_size_of(elem, space) * count.max(0)
+    // Fixed packed footprint is 0 (elements are runtime-sized);
+    // matches `size_of`. Used only via container sums here.
+    RuntimeArrayOf(_) => 0
     Aligned(_, inner) =>
       round_up(packed_size_of(inner, space), align_of(layout, space))
     Sized(n, inner) => n.max(packed_size_of(inner, space))
@@ -170,11 +202,21 @@ fn packed_size_of(layout : Layout, space : AddressSpace) -> Int32 {
 pub fn stride_of(layout : Layout, space : AddressSpace) -> Int32 {
   match layout {
     ArrayOf(elem, _) => round_up(size_of(elem, space), align_of(layout, space))
+    // Same rule as `ArrayOf` without a count: element size rounded
+    // up to the array alignment (= element alignment here). For an
+    // element whose size is already alignment-rounded (scalars,
+    // vec2/vec4, matrices, structs) this equals
+    // `stride_of(elem, space)`; for `vec3*`-style elements it is
+    // the WGSL array stride (e.g. vec3f: 12 -> 16), not the bare
+    // element size.
+    RuntimeArrayOf(elem) =>
+      round_up(size_of(elem, space), align_of(layout, space))
     DisarrayOf(elem, _) => packed_size_of(elem, space)
     Aligned(_, inner) => stride_of(inner, space)
     Sized(_, inner) =>
       match inner {
-        ArrayOf(_, _) | DisarrayOf(_, _) => stride_of(inner, space)
+        ArrayOf(_, _) | DisarrayOf(_, _) | RuntimeArrayOf(_) =>
+          stride_of(inner, space)
         _ => size_of(layout, space)
       }
     StructOf(_, fields) => {
@@ -203,6 +245,9 @@ pub fn size_of(layout : Layout, space : AddressSpace) -> Int32 {
     Mat3f => 48
     Mat4f => 64
     ArrayOf(_, count) => stride_of(layout, space) * count.max(0)
+    // Fixed size only: runtime elements are sized at buffer
+    // creation (`stride_of * count`), not here.
+    RuntimeArrayOf(_) => 0
     DisarrayOf(elem, count) => packed_size_of(elem, space) * count.max(0)
     StructOf(_, fields) => {
       let (size, _) = struct_layout(fields, space)
@@ -249,7 +294,12 @@ fn packed_offsets(
 }
 
 ///|
-/// Field offsets of a struct layout, in declaration order.
+/// Field offsets of a struct layout, in declaration order. A
+/// `RuntimeArrayOf` member occupies 0 fixed bytes here (its
+/// elements are runtime-sized and live at `stride_of` offsets
+/// from the member offset in `pack`/`unpack`), so a following
+/// member's offset is computed as if the array were empty —
+/// deterministic, but WGSL only allows runtime arrays last.
 pub fn field_offsets(
   fields : Array[(String, Layout)],
   space : AddressSpace,
@@ -288,6 +338,7 @@ pub fn wgsl_type(layout : Layout) -> String {
     Mat3f => "mat3x3<f32>"
     Mat4f => "mat4x4f"
     ArrayOf(elem, count) => "array<\{wgsl_type(elem)}, \{count}>"
+    RuntimeArrayOf(elem) => "array<\{wgsl_type(elem)}>"
     DisarrayOf(elem, count) => "array<\{wgsl_type(elem)}, \{count}>"
     StructOf(name, _) => name
     UnstructOf(_) => "Unstruct"
@@ -381,6 +432,13 @@ pub fn is_host_shareable(layout : Layout, space : AddressSpace) -> Bool {
   match layout {
     Bool => false
     ArrayOf(elem, _) => is_host_shareable(elem, space)
+    // WGSL has no runtime-sized arrays in uniform buffers; in
+    // storage the element's shareability governs.
+    RuntimeArrayOf(elem) =>
+      match space {
+        Uniform => false
+        Storage => is_host_shareable(elem, space)
+      }
     DisarrayOf(_, _) => false
     StructOf(_, fields) => {
       let mut ok = true
@@ -586,6 +644,21 @@ fn pack_into(
           }
           None => pad_to(writer, writer.length() + stride)
         }
+      }
+    }
+    (RuntimeArrayOf(elem), ElemsOf(items)) => {
+      // Same stride layout as `ArrayOf` (elements at
+      // `stride_of(runtime, space)` from the field offset), but
+      // the element count is the value's own length: `size_of`
+      // is 0, so `pack`'s final pad-to-size is a no-op and the
+      // result is exactly `items.length() * stride` bytes.
+      // `declare.unpack` mirrors this by inferring the count
+      // from the remaining buffer length.
+      let stride = stride_of(layout, space)
+      for item in items {
+        let start = writer.length()
+        pack_into(writer, elem, item, space)
+        pad_to(writer, start + stride)
       }
     }
     (DisarrayOf(elem, count), ElemsOf(items)) =>

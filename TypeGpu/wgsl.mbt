@@ -24,6 +24,27 @@ fn type_name(ty : WgslType) -> String {
     Vec2i => "vec2i"
     Vec3i => "vec3i"
     Vec4i => "vec4i"
+    F16 => "f16"
+    Vec2h => "vec2h"
+    Vec3h => "vec3h"
+    Vec4h => "vec4h"
+    Vec2b => "vec2b"
+    Vec3b => "vec3b"
+    Vec4b => "vec4b"
+    Mat2x2f => "mat2x2f"
+    Mat3x3f => "mat3x3f"
+    AtomicU32 => "atomic<u32>"
+    AtomicI32 => "atomic<i32>"
+    Texture2d => "texture_2d<f32>"
+    Texture2dArray => "texture_2d_array<f32>"
+    Texture3d => "texture_3d<f32>"
+    TextureCube => "texture_cube<f32>"
+    TextureDepth2d => "texture_depth_2d"
+    TextureMultisampled2d => "texture_multisampled_2d<f32>"
+    StorageTexture2d(format, access) =>
+      "texture_storage_2d<\{format}, \{access}>"
+    SamplerT => "sampler"
+    ComparisonSamplerT => "sampler_comparison"
   }
 }
 
@@ -143,7 +164,8 @@ fn is_wgsl_reserved(name : String) -> Bool {
     | "discard"
     | "true"
     | "false"
-    | "as" => true
+    | "as" | "active" | "resource" | "coherent" | "delete" | "instanceof"
+    | "abstract" => true
     _ => false
   }
 }
@@ -168,8 +190,21 @@ fn wgsl_emit_name(name : String) -> String {
 ///|
 fn is_vec(ty : WgslType) -> Bool {
   match ty {
-    Vec2f | Vec3f | Vec4f | Vec2u | Vec3u | Vec4u | Vec2i | Vec3i | Vec4i =>
-      true
+    Vec2f
+    | Vec3f
+    | Vec4f
+    | Vec2u
+    | Vec3u
+    | Vec4u
+    | Vec2i
+    | Vec3i
+    | Vec4i
+    | Vec2h
+    | Vec3h
+    | Vec4h
+    | Vec2b
+    | Vec3b
+    | Vec4b => true
     _ => false
   }
 }
@@ -177,7 +212,17 @@ fn is_vec(ty : WgslType) -> Bool {
 ///|
 fn is_float_ty(ty : WgslType) -> Bool {
   match ty {
-    F32 | Vec2f | Vec3f | Vec4f | Mat4f => true
+    F32
+    | F16
+    | Vec2f
+    | Vec3f
+    | Vec4f
+    | Vec2h
+    | Vec3h
+    | Vec4h
+    | Mat2x2f
+    | Mat3x3f
+    | Mat4f => true
     _ => false
   }
 }
@@ -213,12 +258,69 @@ fn vec_of_i(n : Int32) -> WgslType {
 }
 
 ///|
+
+///|
+fn vec_of_h(n : Int32) -> WgslType {
+  match n {
+    1 => F16
+    2 => Vec2h
+    3 => Vec3h
+    _ => Vec4h
+  }
+}
+
+///|
+fn vec_of_b(n : Int32) -> WgslType {
+  match n {
+    1 => Bool
+    2 => Vec2b
+    3 => Vec3b
+    _ => Vec4b
+  }
+}
+
+///|
+/// The `vecNb` counterpart of a vector type (same width), or the
+/// scalar `Bool` when `ty` is not a vector.
+fn bool_vec_of(ty : WgslType) -> WgslType? {
+  match ty {
+    Vec2f | Vec2u | Vec2i | Vec2h | Vec2b => Some(Vec2b)
+    Vec3f | Vec3u | Vec3i | Vec3h | Vec3b => Some(Vec3b)
+    Vec4f | Vec4u | Vec4i | Vec4h | Vec4b => Some(Vec4b)
+    _ => None
+  }
+}
+
+///|
+fn is_bool_vec(ty : WgslType) -> Bool {
+  match ty {
+    Vec2b | Vec3b | Vec4b => true
+    _ => false
+  }
+}
+
+///|
+/// Scalar component type of a vector type.
+fn component_ty(ty : WgslType) -> WgslType {
+  match ty {
+    Vec2f | Vec3f | Vec4f => F32
+    Vec2u | Vec3u | Vec4u => U32
+    Vec2i | Vec3i | Vec4i => I32
+    Vec2h | Vec3h | Vec4h => F16
+    Vec2b | Vec3b | Vec4b => Bool
+    _ => F32
+  }
+}
+
+///|
 fn swizzle_type(ty : WgslType, swizzle : String) -> WgslType {
   let n = swizzle.length()
   match ty {
     Vec2f | Vec3f | Vec4f => vec_of(ty, n)
     Vec2u | Vec3u | Vec4u => vec_of_u(n)
     Vec2i | Vec3i | Vec4i => vec_of_i(n)
+    Vec2h | Vec3h | Vec4h => vec_of_h(n)
+    Vec2b | Vec3b | Vec4b => vec_of_b(n)
     _ => F32
   }
 }
@@ -302,6 +404,8 @@ fn Env::lookup(self : Env, name : String) -> WgslType {
 fn convert(expr : String, from : WgslType, want : WgslType) -> String {
   if from == want {
     expr
+  } else if want == F16 && from == F32 {
+    "f16(\{expr})"
   } else if is_float_ty(want) && !is_float_ty(from) && !is_vec(from) {
     "f32(\{expr})"
   } else if want == I32 && from == F32 {
@@ -320,11 +424,13 @@ fn convert(expr : String, from : WgslType, want : WgslType) -> String {
 ///|
 fn splat(scalar : String, scalar_ty : WgslType, vec_ty : WgslType) -> String {
   let ctor = type_name(vec_ty)
-  let fexpr = convert(scalar, scalar_ty, F32)
+  let cexpr = convert(scalar, scalar_ty, component_ty(vec_ty))
   match vec_ty {
-    Vec2f => "\{ctor}(\{fexpr}, \{fexpr})"
-    Vec3f => "\{ctor}(\{fexpr}, \{fexpr}, \{fexpr})"
-    Vec4f => "\{ctor}(\{fexpr}, \{fexpr}, \{fexpr}, \{fexpr})"
+    Vec2f | Vec2u | Vec2i | Vec2h | Vec2b => "\{ctor}(\{cexpr}, \{cexpr})"
+    Vec3f | Vec3u | Vec3i | Vec3h | Vec3b =>
+      "\{ctor}(\{cexpr}, \{cexpr}, \{cexpr})"
+    Vec4f | Vec4u | Vec4i | Vec4h | Vec4b =>
+      "\{ctor}(\{cexpr}, \{cexpr}, \{cexpr}, \{cexpr})"
     _ => scalar
   }
 }
@@ -434,6 +540,209 @@ fn prefix_external(
 }
 
 ///|
+
+///|
+/// Bare callee name with a `std.`/`d.` prefix stripped (the whole
+/// callee otherwise, so method-style callees keep their dots).
+fn bare_builtin_callee(callee : String) -> String {
+  let parts : Array[String] = callee.split(".").map(v => v.to_owned()).collect()
+  if parts.length() == 2 && (parts[0] == "std" || parts[0] == "d") {
+    parts[1]
+  } else {
+    callee
+  }
+}
+
+///|
+/// Receiver expression for a method-style callee (`"x.abs"` ->
+/// `Var("x")`, `"a.b.clamp"` -> `Member(Var("a"), "b")`), or `None`
+/// when the callee is not a plain var/member chain rooted at a
+/// non-`std`/`d` name.
+fn receiver_expr_of(callee : String) -> Expr? {
+  let parts : Array[String] = callee.split(".").map(v => v.to_owned()).collect()
+  if parts.length() < 2 {
+    return None
+  }
+  if parts[0] == "" || parts[0] == "std" || parts[0] == "d" {
+    return None
+  }
+  for seg in parts {
+    if seg == "" {
+      return None
+    }
+  }
+  let mut e = Var(parts[0])
+  let mut i = 1
+  while i < parts.length() - 1 {
+    e = Member(e, parts[i])
+    i += 1
+  }
+  Some(e)
+}
+
+///|
+/// The WGSL target type named by a `bitcast_*` callee
+/// (`"bitcast_f32"`, `"bitcast_vec2u"`, …), a `d.`-prefixed form of
+/// either, or one of the deprecated camelCase aliases
+/// (`"bitcastU32toF32"`, …); `None` for anything else (including
+/// the generic `"bitcast"`, whose target cannot be inferred).
+fn bitcast_target_type(callee : String) -> WgslType? {
+  let bare = bare_builtin_callee(callee)
+  match bare {
+    "bitcastU32toF32" | "bitcastI32toF32" => return Some(F32)
+    "bitcastU32toI32" | "bitcastF32toI32" => return Some(I32)
+    "bitcastF32toU32" | "bitcastI32toU32" => return Some(U32)
+    _ => ()
+  }
+  let parts : Array[String] = bare.split("_").map(v => v.to_owned()).collect()
+  if parts.length() != 2 || parts[0] != "bitcast" {
+    return None
+  }
+  match parts[1] {
+    "f32" => Some(F32)
+    "i32" => Some(I32)
+    "u32" => Some(U32)
+    "f16" => Some(F16)
+    "vec2f" => Some(Vec2f)
+    "vec3f" => Some(Vec3f)
+    "vec4f" => Some(Vec4f)
+    "vec2u" => Some(Vec2u)
+    "vec3u" => Some(Vec3u)
+    "vec4u" => Some(Vec4u)
+    "vec2i" => Some(Vec2i)
+    "vec3i" => Some(Vec3i)
+    "vec4i" => Some(Vec4i)
+    "vec2h" => Some(Vec2h)
+    "vec3h" => Some(Vec3h)
+    "vec4h" => Some(Vec4h)
+    "vec2b" => Some(Vec2b)
+    "vec3b" => Some(Vec3b)
+    "vec4b" => Some(Vec4b)
+    _ => None
+  }
+}
+
+///|
+/// Element type produced by an `atomic*` call: the pointee type of
+/// the first argument (`AtomicU32`/`AtomicI32`, or a bare `U32`/
+/// `I32` pointer placeholder). `atomicStore` returns the `F32`
+/// void placeholder. `None` when `callee` is not an atomic builtin.
+fn atomic_ret_type(env : Env, callee : String, args : Array[Expr]) -> WgslType? {
+  let bare = bare_builtin_callee(callee)
+  let is_atomic = match bare {
+    "atomicLoad"
+    | "atomicStore"
+    | "atomicAdd"
+    | "atomicSub"
+    | "atomicMax"
+    | "atomicMin"
+    | "atomicAnd"
+    | "atomicOr"
+    | "atomicXor"
+    | "atomicExchange"
+    | "atomicCompareExchangeWeak" => true
+    _ => false
+  }
+  if !is_atomic {
+    return None
+  }
+  if bare == "atomicStore" {
+    return Some(F32)
+  }
+  match args {
+    [first, ..] =>
+      match type_of(env, first) {
+        AtomicU32 | U32 => Some(U32)
+        AtomicI32 | I32 => Some(I32)
+        _ =>
+          match builtin_sig(bare) {
+            Some(sig) => Some(sig.ret)
+            None => Some(U32)
+          }
+      }
+    [] =>
+      match builtin_sig(bare) {
+        Some(sig) => Some(sig.ret)
+        None => Some(U32)
+      }
+  }
+}
+
+///|
+/// Approximate result type of a `texture*` call (documented
+/// approximations: sampled textures return `Vec4f`, depth compares
+/// and depth loads return `F32`, dimensions return `Vec2u` except
+/// for 3d textures, and `textureStore` returns the `F32` void
+/// placeholder). `None` when `callee` is not a texture builtin.
+fn texture_ret_type(
+  env : Env,
+  callee : String,
+  args : Array[Expr],
+) -> WgslType? {
+  let bare = bare_builtin_callee(callee)
+  let first_ty = match args {
+    [first, ..] => type_of(env, first)
+    [] => F32
+  }
+  let depth_first = match first_ty {
+    TextureDepth2d => true
+    _ => false
+  }
+  match bare {
+    "textureSample"
+    | "textureSampleBias"
+    | "textureSampleLevel"
+    | "textureSampleGrad"
+    | "textureSampleBaseClampToEdge"
+    | "textureGather"
+    | "textureGatherCompare"
+    | "textureLoad" => if depth_first { Some(F32) } else { Some(Vec4f) }
+    "textureSampleCompare" | "textureSampleCompareLevel" => Some(F32)
+    "textureDimensions" =>
+      match first_ty {
+        Texture3d => Some(Vec3u)
+        _ => Some(Vec2u)
+      }
+    "textureNumLayers" | "textureNumLevels" | "textureNumSamples" => Some(U32)
+    "textureStore" => Some(F32)
+    _ => None
+  }
+}
+
+///|
+/// Result type of a method-style call (`"x.abs"`, `"v.clamp(..)"`):
+/// the registry signature's return for scalar receivers, the
+/// receiver type for shape-preserving component-wise/geometric
+/// methods on vector receivers, and the scalar component type for
+/// `length`/`dot`. `None` when `callee` is not a method call.
+fn method_ret_type(env : Env, callee : String) -> WgslType? {
+  let mname = match wgsl_method_name(callee) {
+    Some(m) => m
+    None => return None
+  }
+  let recv = match receiver_expr_of(callee) {
+    Some(e) => e
+    None => return None
+  }
+  let rt = type_of(env, recv)
+  let scalar_ret = match builtin_sig(mname) {
+    Some(sig) => sig.ret
+    None => F32
+  }
+  if mname == "length" || mname == "dot" {
+    if is_vec(rt) {
+      Some(component_ty(rt))
+    } else {
+      Some(scalar_ret)
+    }
+  } else if is_vec(rt) {
+    Some(rt)
+  } else {
+    Some(scalar_ret)
+  }
+}
+
+///|
 fn type_of(env : Env, expr : Expr) -> WgslType {
   match expr {
     Num(text) =>
@@ -450,7 +759,18 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
       let lt = type_of(env, l)
       let rt = type_of(env, r)
       match op {
-        Eq | NotEq | Lt | LtEq | Gt | GtEq => Bool
+        // Vector comparisons are component-wise in WGSL and yield
+        // a bool vector of the operand width; scalar comparisons
+        // yield plain `bool`.
+        Eq | NotEq | Lt | LtEq | Gt | GtEq =>
+          match bool_vec_of(lt) {
+            Some(b) => b
+            None =>
+              match bool_vec_of(rt) {
+                Some(b) => b
+                None => Bool
+              }
+          }
         _ =>
           if is_vec(lt) {
             lt
@@ -466,16 +786,47 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
     Log(_, l, _) => type_of(env, l)
     Un(op, e) =>
       match op {
-        Not => Bool
+        Not => {
+          let ot = type_of(env, e)
+          if is_bool_vec(ot) {
+            ot
+          } else {
+            Bool
+          }
+        }
         _ => type_of(env, e)
       }
     Ternary(_, a, _) => type_of(env, a)
-    Index(obj, _) =>
-      match type_of(env, obj) {
+    Index(obj, _) => {
+      let ot = type_of(env, obj)
+      match ot {
         ArrayOf(elem) => elem
-        _ => F32
+        _ => if is_vec(ot) { component_ty(ot) } else { F32 }
       }
+    }
     Member(obj, prop) => {
+      // Struct-returning calls: WGSL `frexp` yields
+      // `{ mantissa: T, exp: i32 }`; TypeGPU's composite `modf`
+      // yields `{ fract: T, whole: T }` (both fields keep the
+      // operand type, lowered separately in `lower_expr`).
+      let special : WgslType? = match obj {
+        Call("frexp", fargs) =>
+          match fargs {
+            [first, ..] =>
+              if prop == "exp" || prop == "exponent" {
+                Some(I32)
+              } else {
+                Some(type_of(env, first))
+              }
+            [] => Some(F32)
+          }
+        Call("modf", margs) =>
+          match margs {
+            [first, ..] => Some(type_of(env, first))
+            [] => Some(F32)
+          }
+        _ => None
+      }
       let full = match dotted_path_of(obj) {
         Some(base) => Some(base + "." + prop)
         None => None
@@ -495,29 +846,64 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
       }
       match projected {
         Some(t) => t
-        None => {
-          let ot = type_of(env, obj)
-          if is_vec(ot) {
-            swizzle_type(ot, prop)
-          } else {
-            F32
+        None =>
+          match special {
+            Some(t) => t
+            None => {
+              let ot = type_of(env, obj)
+              if is_vec(ot) {
+                swizzle_type(ot, prop)
+              } else {
+                F32
+              }
+            }
           }
-        }
       }
     }
-    Call(callee, _) =>
+    Call(callee, args) =>
       match callee {
         "d.vec2f" | "vec2f" => Vec2f
         "d.vec3f" | "vec3f" => Vec3f
         "d.vec4f" | "vec4f" => Vec4f
+        "d.vec2u" | "vec2u" => Vec2u
+        "d.vec3u" | "vec3u" => Vec3u
+        "d.vec4u" | "vec4u" => Vec4u
+        "d.vec2i" | "vec2i" => Vec2i
+        "d.vec3i" | "vec3i" => Vec3i
+        "d.vec4i" | "vec4i" => Vec4i
+        "d.vec2h" | "vec2h" => Vec2h
+        "d.vec3h" | "vec3h" => Vec3h
+        "d.vec4h" | "vec4h" => Vec4h
+        "d.vec2b" | "vec2b" => Vec2b
+        "d.vec3b" | "vec3b" => Vec3b
+        "d.vec4b" | "vec4b" => Vec4b
+        "d.mat2x2f" | "mat2x2f" => Mat2x2f
+        "d.mat3x3f" | "mat3x3f" => Mat3x3f
         "d.mat4f" | "mat4f" => Mat4f
         "d.u32" | "u32" => U32
         "d.i32" | "i32" => I32
         "d.f32" | "f32" => F32
+        "d.f16" | "f16" => F16
         name =>
-          match env.externals.get(name) {
-            Some(ext) => external_type(ext)
-            None => F32
+          match bitcast_target_type(name) {
+            Some(t) => t
+            None =>
+              match atomic_ret_type(env, name, args) {
+                Some(t) => t
+                None =>
+                  match texture_ret_type(env, name, args) {
+                    Some(t) => t
+                    None =>
+                      match method_ret_type(env, name) {
+                        Some(t) => t
+                        None =>
+                          match env.externals.get(name) {
+                            Some(ext) => external_type(ext)
+                            None => F32
+                          }
+                      }
+                  }
+              }
           }
       }
     ArrayLit(elems) =>
@@ -616,7 +1002,12 @@ fn lower_expr(env : Env, expr : Expr) -> String {
       }
     Ternary(c, a, b) => {
       let ct = type_of(env, c)
-      let cond = if is_vec(ct) {
+      // `select` accepts a `vecNb` condition directly (the
+      // component-wise comparison result); other vector conditions
+      // keep the historical splat-compare against zero.
+      let cond = if is_bool_vec(ct) {
+        lower_expr(env, c)
+      } else if is_vec(ct) {
         "(\{lower_expr(env, c)} != \{splat("0", I32, ct)})"
       } else if ct == Bool {
         lower_expr(env, c)
@@ -631,58 +1022,158 @@ fn lower_expr(env : Env, expr : Expr) -> String {
         _ => "\{lower_expr(env, obj)}[\{lower_expr(env, idx)}]"
       }
     Member(obj, prop) => {
-      let full = match dotted_path_of(obj) {
-        Some(base) => Some(base + "." + prop)
-        None => None
+      // Struct-returning calls first: WGSL `frexp(x)` returns a
+      // struct usable bare as `frexp(x).mantissa` / `frexp(x).exp`;
+      // TypeGPU's composite `modf` has no WGSL builtin, so its
+      // fields lower to `fract(x)` / `trunc(x)`.
+      let special_text : String? = match obj {
+        Call("frexp", _) => {
+          let field = match prop {
+            "exp" | "exponent" => "exp"
+            _ => "fract"
+          }
+          Some("\{lower_expr(env, obj)}.\{field}")
+        }
+        Call("modf", margs) =>
+          match margs {
+            [single] =>
+              if prop == "fract" {
+                Some("fract(\{lower_expr(env, single)})")
+              } else if prop == "whole" || prop == "int" || prop == "trunc" {
+                Some("trunc(\{lower_expr(env, single)})")
+              } else {
+                None
+              }
+            _ => None
+          }
+        _ => None
       }
-      match full {
-        Some(p) => {
-          // A shorter comptime prefix (e.g. a head vec external)
-          // keeps the historical `vec3f(...).z` WGSL; otherwise the
-          // longest dotted prefix in externals wins, inlining a
-          // projected comptime scalar or emitting the FnRef name.
-          let proper_source : String? = match
-            prefix_external(env, p, true, true) {
-            Some((prefix, ext)) =>
-              Some(external_literal(ext) + dotted_suffix(p, prefix))
+      match special_text {
+        Some(t) => t
+        None => {
+          let full = match dotted_path_of(obj) {
+            Some(base) => Some(base + "." + prop)
             None => None
           }
-          match proper_source {
-            Some(text) => text
-            None =>
-              match prefix_external(env, p, false, false) {
-                Some((prefix, ext)) => {
-                  let suffix = dotted_suffix(p, prefix)
-                  match ext {
-                    FnRef(name) => name + suffix
-                    _ => external_literal(ext) + suffix
-                  }
-                }
-                None => "\{lower_expr(env, obj)}.\{prop}"
+          match full {
+            Some(p) => {
+              // A shorter comptime prefix (e.g. a head vec external)
+              // keeps the historical `vec3f(...).z` WGSL; otherwise the
+              // longest dotted prefix in externals wins, inlining a
+              // projected comptime scalar or emitting the FnRef name.
+              let proper_source : String? = match
+                prefix_external(env, p, true, true) {
+                Some((prefix, ext)) =>
+                  Some(external_literal(ext) + dotted_suffix(p, prefix))
+                None => None
               }
+              match proper_source {
+                Some(text) => text
+                None =>
+                  match prefix_external(env, p, false, false) {
+                    Some((prefix, ext)) => {
+                      let suffix = dotted_suffix(p, prefix)
+                      match ext {
+                        FnRef(name) => name + suffix
+                        _ => external_literal(ext) + suffix
+                      }
+                    }
+                    None => "\{lower_expr(env, obj)}.\{prop}"
+                  }
+              }
+            }
+            None => "\{lower_expr(env, obj)}.\{prop}"
           }
         }
-        None => "\{lower_expr(env, obj)}.\{prop}"
       }
     }
     Call(callee, args) => {
-      let arg_strs = args.map(a => lower_expr(env, a)).join(", ")
-      match env.externals.get(callee) {
-        Some(FnRef(wgsl_name)) => "\{wgsl_name}(\{arg_strs})"
-        Some(ext) => external_literal(ext)
-        None => {
-          let parts : Array[String] = callee
-            .split(".")
-            .map(v => v.to_owned())
-            .collect()
-          let bare = if parts.length() > 1 &&
-            (parts[0] == "std" || parts[0] == "d") {
-            parts[1].to_string()
+      // Atomic calls take a pointer to the atomic location: emit
+      // the receiver as `&(<expr>)` (storage/workgroup variables).
+      let atomic_text : String? = match atomic_ret_type(env, callee, args) {
+        Some(_) =>
+          if args.length() > 0 {
+            let parts : Array[String] = callee
+              .split(".")
+              .map(v => v.to_owned())
+              .collect()
+            let bare = if parts.length() > 1 &&
+              (parts[0] == "std" || parts[0] == "d") {
+              parts[1].to_string()
+            } else {
+              callee
+            }
+            let first = lower_expr(env, args[0])
+            let rest_parts : Array[String] = []
+            for i in 1..<args.length() {
+              rest_parts.push(lower_expr(env, args[i]))
+            }
+            let rest = if rest_parts.is_empty() {
+              ""
+            } else {
+              ", " + rest_parts.join(", ")
+            }
+            Some("\{bare}(&(\{first})\{rest})")
           } else {
-            callee.replace_all(old=".", new="_")
+            None
           }
-          "\{bare}(\{arg_strs})"
-        }
+        None => None
+      }
+      let arg_strs = args.map(a => lower_expr(env, a)).join(", ")
+      // `bitcast_<target>(x)` (and the camelCase aliases) lower to
+      // the templated WGSL form; checked before externals because
+      // the generator registers such callees as `FnRef` externals.
+      // The generic `bitcast(x)` has no inferable target and keeps
+      // its historical pass-through emission.
+      match atomic_text {
+        Some(t) => t
+        None =>
+      match bitcast_target_type(callee) {
+        Some(target) => "bitcast<\{type_name(target)}>(\{arg_strs})"
+        None =>
+          match env.externals.get(callee) {
+            Some(FnRef(wgsl_name)) => "\{wgsl_name}(\{arg_strs})"
+            Some(ext) => external_literal(ext)
+            None => {
+              // Method-style calls (`x.abs()`, `v.clamp(a, b)`): the
+              // receiver is the dotted prefix rebuilt as a
+              // var/member chain and becomes the first argument.
+              // `std.`/`d.`-prefixed callees keep the historical
+              // prefix-stripping path below, byte-identically.
+              let method_text : String? = match wgsl_method_name(callee) {
+                Some(mname) =>
+                  match receiver_expr_of(callee) {
+                    Some(recv) => {
+                      let recv_text = lower_expr(env, recv)
+                      if arg_strs.is_empty() {
+                        Some("\{mname}(\{recv_text})")
+                      } else {
+                        Some("\{mname}(\{recv_text}, \{arg_strs})")
+                      }
+                    }
+                    None => None
+                  }
+                None => None
+              }
+              match method_text {
+                Some(t) => t
+                None => {
+                  let parts : Array[String] = callee
+                    .split(".")
+                    .map(v => v.to_owned())
+                    .collect()
+                  let bare = if parts.length() > 1 &&
+                    (parts[0] == "std" || parts[0] == "d") {
+                    parts[1].to_string()
+                  } else {
+                    callee.replace_all(old=".", new="_")
+                  }
+                  "\{bare}(\{arg_strs})"
+                }
+              }
+            }
+          }
+      }
       }
     }
     ArrayLit(elems) => {

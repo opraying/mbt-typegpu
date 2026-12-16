@@ -1,0 +1,134 @@
+Warning: [0096]
+    ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:18:1 ]
+    │
+ 18 │ ╭─▶ import {
+    ┆ ┆   
+ 22 │ ├─▶ }
+    │ │       
+    │ ╰─────── Warning (unfenced_import): Import declarations outside frontmatter are deprecated. Write imports in frontmatter at the beginning of the file, for example:
+
+----
+import {
+  "path/to/package1",
+  "path/to/package2",
+}
+----
+
+fn main {
+  ...
+}
+────╯
+Error: [4015]
+     ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:104:20 ]
+     │
+ 104 │           for m in open + 1..<close {
+     │                    ────────┬───────  
+     │                            ╰───────── Type Int has no method iter.
+─────╯
+Error: [4137]
+     ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:104:28 ]
+     │
+ 104 │           for m in open + 1..<close {
+     │                            ─┬─  
+     │                             ╰─── Range operators are currently only supported in `for .. in` loops.
+─────╯
+Warning: [0051]
+     ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:104:28 ]
+     │
+ 104 │           for m in open + 1..<close {
+     │                            ─┬─  
+     │                             ╰─── Warning (ambiguous_precedence): Operator `+` and `..<` are ambiguous, add parenthesis to disambiguate.
+─────╯
+Error: [4014]
+     ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:107:42 ]
+     │
+ 107 │           toks.push({ tok: AttrTok(kind, b.to_string().trim()), line, })
+     │                                          ──────────┬─────────  
+     │                                                    ╰─────────── Expr Type Mismatch
+        has type : StringView
+        wanted   : String
+─────╯
+Error: [0015]
+     ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:391:11 ]
+     │
+ 391 │   let mut res : ParamAttrJ = {
+     │           ─┬─  
+     │            ╰─── Error Warning (unused_mut): The mutability of 'res' is never used, try remove `mut`.
+─────╯
+Error: [4087]
+     ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:406:11 ]
+     │
+ 406 │           res.location = Some(inner)
+     │           ─────────────┬────────────  
+     │                        ╰────────────── The record field location is immutable.
+─────╯
+Error: [4087]
+     ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:408:11 ]
+     │
+ 408 │           res.builtin = Some(inner)
+     │           ────────────┬────────────  
+     │                       ╰────────────── The record field builtin is immutable.
+─────╯
+Error: [4087]
+     ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:410:11 ]
+     │
+ 410 │           res.interpolate = Some(inner)
+     │           ──────────────┬──────────────  
+     │                         ╰──────────────── The record field interpolate is immutable.
+─────╯
+Warning: [0027]
+     ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:777:4 ]
+     │
+ 777 │ fn skip_item(self : Parser) -> Unit {
+     │    ────┬────  
+     │        ╰────── Warning (deprecated_syntax): The syntax `fn meth(self : Type, ..)` for defining method is deprecated. Use `fn Type::meth(..)` instead.
+─────╯
+Warning: [0020]
+      ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:1089:58 ]
+      │
+ 1089 │   let lines : Array[String] = src.split("\n").map(v => v.to_string()).collect()
+      │                                                          ────┬────  
+      │                                                              ╰────── Warning (deprecated): Use `to_owned` to allocate an owned String from a StringView; use `Show::to_string` or format strings for display
+──────╯
+Error: [4015]
+      ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:1156:22 ]
+      │
+ 1156 │             for k in open + 1..<j {
+      │                      ──────┬─────  
+      │                            ╰─────── Type Int has no method iter.
+──────╯
+Error: [4137]
+      ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:1156:30 ]
+      │
+ 1156 │             for k in open + 1..<j {
+      │                              ─┬─  
+      │                               ╰─── Range operators are currently only supported in `for .. in` loops.
+──────╯
+Warning: [0051]
+      ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:1156:30 ]
+      │
+ 1156 │             for k in open + 1..<j {
+      │                              ─┬─  
+      │                               ╰─── Warning (ambiguous_precedence): Operator `+` and `..<` are ambiguous, add parenthesis to disambiguate.
+──────╯
+Error: [4014]
+      ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:1159:25 ]
+      │
+ 1159 │             return Some(b.to_string().trim())
+      │                         ──────────┬─────────  
+      │                                   ╰─────────── Expr Type Mismatch
+        has type : StringView
+        wanted   : String
+──────╯
+Warning: [0020]
+      ╭─[ /Users/kee/Workspace/github/mbt-typegpu/scripts/prebuild.mbtx:1176:58 ]
+      │
+ 1176 │   let lines : Array[String] = src.split("\n").map(v => v.to_string()).collect()
+      │                                                          ────┬────  
+      │                                                              ╰────── Warning (deprecated): Use `to_owned` to allocate an owned String from a StringView; use `Show::to_string` or format strings for display
+──────╯
+Error: failed to run test for target Native
+
+Caused by:
+    0: Failed to run prebuild script for module opraying/typegpu
+    1: failed to build run target; build exited with code 1

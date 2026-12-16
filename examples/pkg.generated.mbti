@@ -23,6 +23,10 @@ pub fn holt_warp_bulge(Double, Double, Double, Double, Double, Double, Double, D
 
 pub let holt_warp_bulge_holt_warp_bulge_gpu_fn : @TypeGpu.GpuFn
 
+pub fn holt_wave_step(Vec3u, Int32, Int32, Double, Double, Double, Double, Double, Double, Double) -> Unit
+
+pub let holt_wave_step_holt_wave_step_gpu_fn : @TypeGpu.GpuFn
+
 pub let mat_a : Array[Double]
 
 pub let mat_b : Array[Double]
@@ -33,6 +37,12 @@ pub let next_pos : Array[Double]
 
 pub let next_vel : Array[Double]
 
+pub let wave_curr : Array[Double]
+
+pub let wave_next : Array[Double]
+
+pub let wave_prev : Array[Double]
+
 pub fn workbench_boids_step(Vec3u, Int32, Int32, Double, Double, Double, Double, Double, Double, Double, Double) -> Unit
 
 pub let workbench_boids_step_workbench_boids_step_gpu_fn : @TypeGpu.GpuFn
@@ -40,6 +50,10 @@ pub let workbench_boids_step_workbench_boids_step_gpu_fn : @TypeGpu.GpuFn
 pub fn workbench_circles(Double, Double, Double, Double, Double, Double) -> Double
 
 pub let workbench_circles_workbench_circles_gpu_fn : @TypeGpu.GpuFn
+
+pub fn workbench_dials(Double, Double, Double, Double, Double, Double, Double) -> Double
+
+pub let workbench_dials_workbench_dials_gpu_fn : @TypeGpu.GpuFn
 
 pub fn workbench_disco(Double, Double, Double, Double) -> Double
 

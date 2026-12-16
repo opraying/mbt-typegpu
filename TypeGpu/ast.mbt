@@ -95,6 +95,31 @@ pub(all) enum WgslType {
   Vec2i
   Vec3i
   Vec4i
+  // f16 family (`enable f16` in WGSL): appended after the original
+  // variants so existing variant order (and any order-sensitive
+  // serialization) is undisturbed.
+  F16
+  Vec2h
+  Vec3h
+  Vec4h
+  Vec2b
+  Vec3b
+  Vec4b
+  Mat2x2f
+  Mat3x3f
+  AtomicU32
+  AtomicI32
+  Texture2d
+  Texture2dArray
+  Texture3d
+  TextureCube
+  TextureDepth2d
+  TextureMultisampled2d
+  /// `(format, access)` spelled as WGSL template arguments, e.g.
+  /// `("rgba8unorm", "write")` -> `texture_storage_2d<rgba8unorm, write>`.
+  StorageTexture2d(String, String)
+  SamplerT
+  ComparisonSamplerT
 }
 
 ///|

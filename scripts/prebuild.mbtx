@@ -28,6 +28,10 @@ enum Tok {
   Num(String)
   Str(String)
   Sym(String)
+  // `@location(...)` / `@builtin(...)` / `@interpolate(...)` found
+  // in a `//` (non-doc) trailing comment: kind name + trimmed inner
+  // text verbatim (e.g. `"0"`, `"vertex_index"`, `"flat"`).
+  AttrTok(String, String)
   Eof
 }
 
@@ -47,6 +51,75 @@ fn is_ident_char(c : Char) -> Bool {
   c.is_ascii_alphabetic() || c.is_numeric() || c == '_'
 }
 
+///|
+fn starts_at(chars : Array[Char], pos : Int, pat : String) -> Bool {
+  let pc : Array[Char] = pat.iter().collect()
+  if pos + pc.length() > chars.length() {
+    return false
+  }
+  for j in 0..<pc.length() {
+    if chars[pos + j] != pc[j] {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Extract `@location(...)` / `@builtin(...)` / `@interpolate(...)`
+/// tokens from a `//` comment body. The inner text is kept verbatim
+/// (trimmed), matching parens nesting; an unterminated attribute
+/// yields no token and ends the scan.
+fn parse_attr_comment(comment : String, line : Int32) -> Array[Token] {
+  let chars : Array[Char] = comment.iter().collect()
+  let toks : Array[Token] = []
+  let kinds : Array[(String, String)] = [
+    ("location", "@location("),
+    ("builtin", "@builtin("),
+    ("interpolate", "@interpolate("),
+  ]
+  let mut k = 0
+  while k < chars.length() {
+    let mut matched = false
+    for (kind, pat) in kinds {
+      if starts_at(chars, k, pat) {
+        let open = k + pat.length() - 1
+        let mut depth = 0
+        let mut j = open
+        let mut close = -1
+        while j < chars.length() {
+          if chars[j] == '(' {
+            depth += 1
+          } else if chars[j] == ')' {
+            depth -= 1
+            if depth == 0 {
+              close = j
+              break
+            }
+          }
+          j += 1
+        }
+        if close >= 0 {
+          let b = StringBuilder()
+          for m in (open + 1)..<close {
+            b.write_char(chars[m])
+          }
+          toks.push({ tok: AttrTok(kind, b.to_string().trim().to_owned()), line, })
+          k = close + 1
+        } else {
+          k = chars.length()
+        }
+        matched = true
+        break
+      }
+    }
+    if !matched {
+      k += 1
+    }
+  }
+  toks
+}
+
 fn tokenize(src : String) -> Array[Token] {
   let chars : Array[Char] = src.iter().collect()
   let toks : Array[Token] = []
@@ -64,8 +137,24 @@ fn tokenize(src : String) -> Array[Token] {
       continue
     }
     if c == '/' && i + 1 < chars.length() && chars[i + 1] == '/' {
+      // `///` doc comments keep the historical skip behavior; a
+      // `//` (exactly two slashes) trailing comment carrying
+      // `@location(`/`@builtin(`/`@interpolate(` surfaces as
+      // AttrTok(s) for the param-list parser, all other `//`
+      // comments are skipped as before.
+      let is_doc = i + 2 < chars.length() && chars[i + 2] == '/'
+      let comment_start = i
       while i < chars.length() && chars[i] != '\n' {
         i += 1
+      }
+      if !is_doc {
+        let cb = StringBuilder()
+        for j in comment_start..<i {
+          cb.write_char(chars[j])
+        }
+        for t in parse_attr_comment(cb.to_string(), line) {
+          toks.push(t)
+        }
       }
       continue
     }
@@ -245,6 +334,84 @@ struct MarkedFn {
   // "" for plain `/// @gpu` (no `entry=` emitted, byte-identical
   // legacy output), else "vertex" / "fragment" / "compute"
   entry_kind : String
+  // Parallel to `params`; `location` keeps the validated integer
+  // text (e.g. `"0"`) for verbatim emission.
+  param_attrs : Array[ParamAttrJ]
+  // Inner text of a `/// @ret(...)` doc line, e.g. `"location(0)"`.
+  ret_attr : String?
+}
+
+///|
+struct ParamAttrJ {
+  location : String?
+  builtin : String?
+  interpolate : String?
+}
+
+fn merge_param_attr(base : ParamAttrJ, over : ParamAttrJ) -> ParamAttrJ {
+  let loc = match over.location {
+    Some(v) => Some(v)
+    None => base.location
+  }
+  let bi = match over.builtin {
+    Some(v) => Some(v)
+    None => base.builtin
+  }
+  let ip = match over.interpolate {
+    Some(v) => Some(v)
+    None => base.interpolate
+  }
+  { location: loc, builtin: bi, interpolate: ip, }
+}
+
+fn valid_location_text(s : String) -> Bool {
+  if s.is_empty() {
+    return false
+  }
+  let chars : Array[Char] = s.iter().collect()
+  let mut i0 = 0
+  if chars[0] == '-' {
+    i0 = 1
+  }
+  if i0 >= chars.length() {
+    return false
+  }
+  for j in i0..<chars.length() {
+    if !chars[j].is_numeric() {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Consume any `AttrTok`s at the cursor (trailing-comment param
+/// attributes) into one `ParamAttrJ`; a repeated kind overwrites.
+fn Parser::parse_param_attrs(self : Parser) -> ParamAttrJ {
+  let mut loc : String? = None
+  let mut bi : String? = None
+  let mut ip : String? = None
+  for ;; {
+    match self.peek() {
+      AttrTok(kind, inner) => {
+        ignore(self.next())
+        if kind == "location" {
+          if !valid_location_text(inner) {
+            abort(
+              "gen_typegpu: @location(\{inner}) is not an integer at line \{self.line()}",
+            )
+          }
+          loc = Some(inner)
+        } else if kind == "builtin" {
+          bi = Some(inner)
+        } else if kind == "interpolate" {
+          ip = Some(inner)
+        }
+      }
+      _ => break
+    }
+  }
+  { location: loc, builtin: bi, interpolate: ip, }
 }
 
 ///|
@@ -308,6 +475,25 @@ fn wgsl_type_of(mbt_type : String) -> String {
     "Vec2i" => "@TypeGpu.WgslType::Vec2i"
     "Vec3i" => "@TypeGpu.WgslType::Vec3i"
     "Vec4i" => "@TypeGpu.WgslType::Vec4i"
+    "F16" => "@TypeGpu.WgslType::F16"
+    "Vec2h" => "@TypeGpu.WgslType::Vec2h"
+    "Vec3h" => "@TypeGpu.WgslType::Vec3h"
+    "Vec4h" => "@TypeGpu.WgslType::Vec4h"
+    "Vec2b" => "@TypeGpu.WgslType::Vec2b"
+    "Vec3b" => "@TypeGpu.WgslType::Vec3b"
+    "Vec4b" => "@TypeGpu.WgslType::Vec4b"
+    "Mat2x2f" => "@TypeGpu.WgslType::Mat2x2f"
+    "Mat3x3f" => "@TypeGpu.WgslType::Mat3x3f"
+    "AtomicU32" => "@TypeGpu.WgslType::AtomicU32"
+    "AtomicI32" => "@TypeGpu.WgslType::AtomicI32"
+    "Texture2d" => "@TypeGpu.WgslType::Texture2d"
+    "Texture2dArray" => "@TypeGpu.WgslType::Texture2dArray"
+    "Texture3d" => "@TypeGpu.WgslType::Texture3d"
+    "TextureCube" => "@TypeGpu.WgslType::TextureCube"
+    "TextureDepth2d" => "@TypeGpu.WgslType::TextureDepth2d"
+    "TextureMultisampled2d" => "@TypeGpu.WgslType::TextureMultisampled2d"
+    "SamplerT" => "@TypeGpu.WgslType::SamplerT"
+    "ComparisonSamplerT" => "@TypeGpu.WgslType::ComparisonSamplerT"
     "Array[Float]" => "@TypeGpu.WgslType::ArrayOf(@TypeGpu.WgslType::F32)"
     "Array[Int]" => "@TypeGpu.WgslType::ArrayOf(@TypeGpu.WgslType::I32)"
     _ => abort("gen_typegpu: unsupported param type \{mbt_type}")
@@ -634,6 +820,7 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
   // whole file, we tokenize once and walk items at the token level,
   // tracking doc comments from the raw source lines.
   let marked_entries = marked_fn_entries(src)
+  let ret_entries = ret_attr_entries(src)
   let toks = tokenize(src)
   let parser = Parser::{ toks, pos: 0, }
   let fns : Array[MarkedFn] = []
@@ -646,16 +833,31 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
     }
     if parser.at_ident("fn") {
       ignore(parser.next())
+      let fn_name_line = parser.line()
       let name = parser.expect_ident()
       parser.expect_sym("(")
       let params : Array[(String, String)] = []
+      let param_attrs : Array[ParamAttrJ] = []
       if !parser.at_sym(")") {
         for ;; {
           let pname = parser.expect_ident()
           parser.expect_sym(":")
           let ty = parser.parse_type()
           let _ = params.push((pname, wgsl_type_of(ty)))
+          // Attrs trailing the type (before the comma in token
+          // order) and attrs trailing the comma on the same line
+          // (`pos : Vec3f, // @location(0)`) both decorate this param.
+          param_attrs.push(parser.parse_param_attrs())
           if !parser.eat_sym(",") {
+            break
+          }
+          let after_comma = parser.parse_param_attrs()
+          let last_idx = param_attrs.length() - 1
+          param_attrs[last_idx] = merge_param_attr(
+            param_attrs[last_idx],
+            after_comma,
+          )
+          if parser.at_sym(")") {
             break
           }
         }
@@ -674,7 +876,22 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
           None => entry_at(marked_entries, parser.line())
         }
         match entry {
-          Some(e) => fns.push({ name, params, ret, body, entry: e.0, entry_kind: e.1, })
+          Some(e) => {
+            let ret_attr = match ret_attr_at(ret_entries, start_line) {
+              Some(v) => Some(v)
+              None => ret_attr_at(ret_entries, fn_name_line)
+            }
+            fns.push({
+              name,
+              params,
+              ret,
+              body,
+              entry: e.0,
+              entry_kind: e.1,
+              param_attrs,
+              ret_attr,
+            })
+          }
           None => ()
         }
       } else {
@@ -718,6 +935,7 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
       let saved_pos = parser.pos
       let mut is_arrow = false
       let arrow_params : Array[(String, String)] = []
+      let arrow_param_attrs : Array[ParamAttrJ] = []
       let mut arrow_ret : String? = None
       let mut arrow_body : Array[StmtJ] = []
       if parser.at_sym("(") {
@@ -731,6 +949,16 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
           }
           if !first {
             if parser.eat_sym(",") {
+              // Trailing-comment attrs after the comma decorate
+              // the previous param (same rule as plain fn params).
+              let after_comma = parser.parse_param_attrs()
+              if !arrow_param_attrs.is_empty() {
+                let last_idx = arrow_param_attrs.length() - 1
+                arrow_param_attrs[last_idx] = merge_param_attr(
+                  arrow_param_attrs[last_idx],
+                  after_comma,
+                )
+              }
               if parser.at_sym(")") {
                 ignore(parser.next())
                 break
@@ -754,6 +982,7 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
             pty = wgsl_type_of(parser.parse_type())
           }
           arrow_params.push((pname, pty))
+          arrow_param_attrs.push(parser.parse_param_attrs())
         }
         if shaped {
           if parser.eat_sym("->") {
@@ -787,7 +1016,11 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
             None => entry_at(marked_entries, name_line)
           }
           match entry {
-            Some(e) =>
+            Some(e) => {
+              let ret_attr = match ret_attr_at(ret_entries, start_line) {
+                Some(v) => Some(v)
+                None => ret_attr_at(ret_entries, name_line)
+              }
               fns.push({
                 name,
                 params: arrow_params,
@@ -795,7 +1028,10 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
                 body: arrow_body,
                 entry: e.0,
                 entry_kind: e.1,
+                param_attrs: arrow_param_attrs,
+                ret_attr,
               })
+            }
             None => ()
           }
         } else {
@@ -915,6 +1151,90 @@ fn marked_fn_entries(src : String) -> Array[(Int32, Array[Int32], String)] {
 }
 
 ///|
+///|
+/// Inner text of the first `@ret(...)` in a doc line (parens
+/// nesting respected, so `@ret(builtin(position))` yields
+/// `"builtin(position)"`), trimmed; `None` when absent/unterminated.
+fn parse_ret_inner(line : String) -> String? {
+  let chars : Array[Char] = line.iter().collect()
+  let mut i = 0
+  while i < chars.length() {
+    if starts_at(chars, i, "@ret(") {
+      let open = i + 4
+      let mut depth = 0
+      let mut j = open
+      while j < chars.length() {
+        if chars[j] == '(' {
+          depth += 1
+        } else if chars[j] == ')' {
+          depth -= 1
+          if depth == 0 {
+            let b = StringBuilder()
+            for k in (open + 1)..<j {
+              b.write_char(chars[k])
+            }
+            return Some(b.to_string().trim().to_owned())
+          }
+        }
+        j += 1
+      }
+      return None
+    }
+    i += 1
+  }
+  None
+}
+
+///|
+/// `(item line, ret_attr inner)` triples for `/// @ret(...)` doc
+/// lines directly above a fn / arrow-let item (same 4-line window
+/// as `marked_fn_entries`); the first `@ret(...)` for an item wins.
+fn ret_attr_entries(src : String) -> Array[(Int32, String)] {
+  let lines : Array[String] = src.split("\n").map(v => v.to_string()).collect()
+  let out : Array[(Int32, String)] = []
+  for i in 0..<lines.length() {
+    if lines[i].trim().has_prefix("///") {
+      match parse_ret_inner(lines[i]) {
+        Some(inner) => {
+          let mut j = i + 1
+          while j < i + 5 && j < lines.length() {
+            let t = lines[j].trim()
+            if t.has_prefix("pub fn ") || t.has_prefix("fn ") ||
+              t.has_prefix("pub let ") || t.has_prefix("let ") {
+              let target = j + 1
+              let mut exists = false
+              for (l, _) in out {
+                if l == target {
+                  exists = true
+                }
+              }
+              if !exists {
+                out.push((target, inner))
+              }
+              break
+            }
+            j += 1
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+fn ret_attr_at(
+  entries : Array[(Int32, String)],
+  line : Int32,
+) -> String? {
+  for (l, v) in entries {
+    if l == line {
+      return Some(v)
+    }
+  }
+  None
+}
+
 fn entry_at(
   entries : Array[(Int32, Array[Int32], String)],
   line : Int32,
@@ -1354,6 +1674,29 @@ fn storage_elem_of(name : String, lets : Array[TopLet]) -> String? {
   None
 }
 
+fn param_attr_code(a : ParamAttrJ) -> String {
+  let loc = match a.location {
+    Some(n) => "Some(\{n})"
+    None => "None"
+  }
+  let bi = match a.builtin {
+    Some(s) => "Some(\{esc_str(s)})"
+    None => "None"
+  }
+  let ip = match a.interpolate {
+    Some(s) => "Some(\{esc_str(s)})"
+    None => "None"
+  }
+  // Bare literal: the expected `Array[ParamAttr]` element type
+  // drives inference (a qualified `@TypeGpu.ParamAttr{...}` does
+  // not parse as a struct literal in MoonBit).
+  "{ location: \{loc}, builtin: \{bi}, interpolate: \{ip}, }"
+}
+
+fn param_attr_present_j(a : ParamAttrJ) -> Bool {
+  a.location is Some(_) || a.builtin is Some(_) || a.interpolate is Some(_)
+}
+
 async fn emit_for_file(src_path : String, out_mbt : String, out_wgsl : String) -> Unit {
   let src = @fs.read_text(src_path)
   let (fns, lets) = parse_file(src)
@@ -1474,8 +1817,25 @@ async fn emit_for_file(src_path : String, out_mbt : String, out_wgsl : String) -
     } else {
       ", storage=[\{storage_parts.join(", ")}]"
     }
+    // Param/return decorations are emitted only when present, so
+    // attribute-free registrations stay byte-identical.
+    let mut has_param_attrs = false
+    for a in f.param_attrs {
+      if param_attr_present_j(a) {
+        has_param_attrs = true
+      }
+    }
+    let param_attrs_part = if has_param_attrs {
+      ", param_attrs=[\{f.param_attrs.map(a => param_attr_code(a)).join(", ")}]"
+    } else {
+      ""
+    }
+    let ret_attr_part = match f.ret_attr {
+      Some(r) => ", ret_attr=Some(\{esc_str(r)})"
+      None => ""
+    }
     b.write_string(
-      "pub let \{stem_of(base_name(src_path))}_\{f.name}_gpu_fn : @TypeGpu.GpuFn = @TypeGpu.GpuFn::new(\{esc_str(f.name)}, params=[\{param_parts.join(", ")}], ret=\{ret_code}\{entry_part}, body=\{body_code}, externals={\{ext_parts.join(", ")}}\{storage_part})\n\n",
+      "pub let \{stem_of(base_name(src_path))}_\{f.name}_gpu_fn : @TypeGpu.GpuFn = @TypeGpu.GpuFn::new(\{esc_str(f.name)}, params=[\{param_parts.join(", ")}], ret=\{ret_code}\{entry_part}, body=\{body_code}, externals={\{ext_parts.join(", ")}}\{storage_part}\{param_attrs_part}\{ret_attr_part})\n\n",
     )
   }
   @fs.write_text(out_mbt, b.to_string())

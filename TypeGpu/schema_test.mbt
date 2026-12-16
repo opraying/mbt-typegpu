@@ -468,3 +468,283 @@ test "schema is_host_shareable matrix" {
     err => abort(err.to_string())
   }
 }
+
+///|
+test "schema runtime array: size/align/stride/wgsl pins" {
+  let rt_f32 = @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::F32)
+  // Fixed size is 0 in both spaces (elements sized at buffer
+  // creation as stride * count, not here).
+  assert_eq(@TypeGpu.size_of(rt_f32, Storage), 0) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(@TypeGpu.size_of(rt_f32, Uniform), 0) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(
+    @TypeGpu.size_of(
+      @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::Vec3f),
+      Storage,
+    ),
+    0,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  // Alignment is the element alignment in both spaces — no
+  // uniform bump (runtime arrays are illegal in uniform WGSL).
+  assert_eq(@TypeGpu.align_of(rt_f32, Storage), 4) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(@TypeGpu.align_of(rt_f32, Uniform), 4) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(
+    @TypeGpu.align_of(
+      @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::Vec3f),
+      Uniform,
+    ),
+    16,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  // Stride: element size rounded up to the (element-aligned)
+  // runtime-array alignment — scalar stride 4 in both spaces
+  // (a counted uniform array would stride 16), vec3f 12 -> 16.
+  assert_eq(@TypeGpu.stride_of(rt_f32, Storage), 4) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(@TypeGpu.stride_of(rt_f32, Uniform), 4) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(
+    @TypeGpu.stride_of(
+      @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::Vec3f),
+      Storage,
+    ),
+    16,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(
+    @TypeGpu.stride_of(
+      @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::Vec3f),
+      Uniform,
+    ),
+    16,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  // `Sized` around a runtime array reports the runtime stride.
+  assert_eq(@TypeGpu.stride_of(@TypeGpu.Layout::Sized(16, rt_f32), Storage), 4) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(@TypeGpu.wgsl_type(rt_f32), "array<f32>") catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(
+    @TypeGpu.wgsl_type(@TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::Vec3f)),
+    "array<vec3f>",
+  ) catch {
+    err => abort(err.to_string())
+  }
+}
+
+///|
+test "schema runtime array in struct: trailing offsets and wgsl" {
+  let fields : Array[(String, @TypeGpu.Layout)] = [
+    ("n", @TypeGpu.Layout::U32),
+    ("data", @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::F32)),
+  ]
+  let buf = @TypeGpu.StructOf("Buf", fields)
+  assert_eq(@TypeGpu.field_offsets(fields, Storage), [0, 4]) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(@TypeGpu.field_offsets(fields, Uniform), [0, 4]) catch {
+    err => abort(err.to_string())
+  }
+  // Fixed struct size excludes the runtime elements entirely.
+  assert_eq(@TypeGpu.size_of(buf, Storage), 4) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(
+    @TypeGpu.wgsl_struct(buf),
+    "struct Buf {\n  n: u32,\n  data: array<f32>,\n}",
+  ) catch {
+    err => abort(err.to_string())
+  }
+  // Alignment pad before the trailing member still applies:
+  // vec3f member occupies 12 fixed bytes, runtime member at 12.
+  let fields2 : Array[(String, @TypeGpu.Layout)] = [
+    ("v", @TypeGpu.Layout::Vec3f),
+    ("data", @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::F32)),
+  ]
+  assert_eq(@TypeGpu.field_offsets(fields2, Storage), [0, 12]) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(@TypeGpu.size_of(@TypeGpu.StructOf("Buf2", fields2), Storage), 16) catch {
+    err => abort(err.to_string())
+  }
+  // Non-trailing runtime array (WGSL-invalid, caller's problem):
+  // offsets stay deterministic — it contributes 0 fixed bytes,
+  // so the following field lands at offset 0.
+  let fields3 : Array[(String, @TypeGpu.Layout)] = [
+    ("data", @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::F32)),
+    ("b", @TypeGpu.Layout::F32),
+  ]
+  assert_eq(@TypeGpu.field_offsets(fields3, Storage), [0, 0]) catch {
+    err => abort(err.to_string())
+  }
+}
+
+///|
+test "schema runtime array pack: elems at stride offsets" {
+  let rt_f32 = @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::F32)
+  let bytes = @TypeGpu.pack(
+    rt_f32,
+    @TypeGpu.Value::ElemsOf([
+      @TypeGpu.Value::ScalarF(1.0),
+      @TypeGpu.Value::ScalarF(2.0),
+      @TypeGpu.Value::ScalarF(3.0),
+    ]),
+    space=Storage,
+  )
+  // 3 elements * stride 4; `pack` does not pad/truncate to the
+  // fixed size (0) — the items define the length.
+  assert_eq(bytes.length(), 12) catch {
+    err => abort(err.to_string())
+  }
+  // 1.0f32 LE at 0..3 -> byte 3 = 0x3F; 2.0 at 4..7 -> 0x40 at 7;
+  // 3.0f32 at 8..11 -> 00 00 40 40.
+  assert_eq(bytes[3], b'\x3f')
+  assert_eq(bytes[7], b'\x40')
+  assert_eq(bytes[10], b'\x40')
+  assert_eq(bytes[11], b'\x40')
+  // Empty runtime array packs to zero bytes.
+  let empty = @TypeGpu.pack(rt_f32, @TypeGpu.Value::ElemsOf([]), space=Storage)
+  assert_eq(empty.length(), 0) catch {
+    err => abort(err.to_string())
+  }
+  // Vec3f elements stride 16 (not the packed 12): second element
+  // starts at byte 16, stride pad bytes 12..15 zeroed.
+  let vbytes = @TypeGpu.pack(
+    @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::Vec3f),
+    @TypeGpu.Value::ElemsOf([
+      @TypeGpu.Value::VecOf([1.0, 0.0, 0.0]),
+      @TypeGpu.Value::VecOf([2.0, 0.0, 0.0]),
+    ]),
+    space=Storage,
+  )
+  assert_eq(vbytes.length(), 32) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(vbytes[12], b'\x00')
+  // 2.0f32 at 16..19 -> byte 19 = 0x40.
+  assert_eq(vbytes[19], b'\x40')
+}
+
+///|
+test "schema runtime array in struct pack and unpack round-trip" {
+  let fields : Array[(String, @TypeGpu.Layout)] = [
+    ("n", @TypeGpu.Layout::U32),
+    ("data", @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::F32)),
+  ]
+  let buf = @TypeGpu.StructOf("Buf", fields)
+  let value = @TypeGpu.Value::FieldsOf([
+    @TypeGpu.Value::ScalarU(2U),
+    @TypeGpu.Value::ElemsOf([
+      @TypeGpu.Value::ScalarF(7.0),
+      @TypeGpu.Value::ScalarF(8.0),
+    ]),
+  ])
+  let bytes = @TypeGpu.pack(buf, value, space=Storage)
+  // Fixed prefix (n at 0) + 2 runtime elements at stride 4 from
+  // offset 4 — past the fixed struct size (4), which `pack`
+  // never truncates to.
+  assert_eq(bytes.length(), 12) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(bytes[0], b'\x02')
+  // 7.0f32 at 4..7 -> 00 00 E0 40; 8.0f32 at 8..11 -> .. 41 at 11.
+  assert_eq(bytes[6], b'\xe0')
+  assert_eq(bytes[7], b'\x40')
+  assert_eq(bytes[11], b'\x41')
+  // `declare.unpack` is the exact inverse: elements at stride
+  // offsets from the field offset, count from remaining bytes.
+  assert_eq(@TypeGpu.unpack(buf, Storage, bytes), value) catch {
+    err => abort(err.to_string())
+  }
+  // Standalone runtime array round-trips the same way.
+  let rt = @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::F32)
+  let rt_value = @TypeGpu.Value::ElemsOf([
+    @TypeGpu.Value::ScalarF(5.0),
+    @TypeGpu.Value::ScalarF(6.0),
+  ])
+  let rt_bytes = @TypeGpu.pack(rt, rt_value, space=Storage)
+  assert_eq(rt_bytes.length(), 8) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(@TypeGpu.unpack(rt, Storage, rt_bytes), rt_value) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(
+    @TypeGpu.unpack(rt, Storage, @TypeGpu.pack(rt, @TypeGpu.Value::ElemsOf([]))),
+    @TypeGpu.Value::ElemsOf([]),
+  ) catch {
+    err => abort(err.to_string())
+  }
+}
+
+///|
+test "schema runtime array is_host_shareable matrix" {
+  let rt_f32 = @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::F32)
+  // Storage only: uniform runtime arrays are not WGSL-legal.
+  assert_eq(@TypeGpu.is_host_shareable(rt_f32, Storage), true) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(@TypeGpu.is_host_shareable(rt_f32, Uniform), false) catch {
+    err => abort(err.to_string())
+  }
+  // Inner shareability governs in storage.
+  assert_eq(
+    @TypeGpu.is_host_shareable(
+      @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::Bool),
+      Storage,
+    ),
+    false,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(
+    @TypeGpu.is_host_shareable(
+      @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::Vec3f),
+      Storage,
+    ),
+    true,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  // Nested in a (trailing) struct member: the struct inherits
+  // the space rule.
+  let buf = @TypeGpu.StructOf("BufShare", [
+    ("n", @TypeGpu.Layout::U32),
+    ("data", rt_f32),
+  ])
+  assert_eq(@TypeGpu.is_host_shareable(buf, Storage), true) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(@TypeGpu.is_host_shareable(buf, Uniform), false) catch {
+    err => abort(err.to_string())
+  }
+  // Wrappers defer to the runtime array.
+  assert_eq(
+    @TypeGpu.is_host_shareable(@TypeGpu.Layout::Sized(16, rt_f32), Storage),
+    true,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(
+    @TypeGpu.is_host_shareable(@TypeGpu.Layout::Aligned(16, rt_f32), Uniform),
+    false,
+  ) catch {
+    err => abort(err.to_string())
+  }
+}

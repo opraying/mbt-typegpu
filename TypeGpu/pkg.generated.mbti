@@ -33,6 +33,8 @@ pub fn buffer_size_for_usages(Layout, UInt32) -> Int32
 
 pub fn builtin_sig(String) -> BuiltinSig?
 
+pub fn check_vertex_attribs(GpuFn, Array[VertexLayoutInfo]) -> String?
+
 pub fn comptime_only_builtin(String) -> Bool
 
 pub fn create_bind_group_named(@WebGPU.GpuDevice, NamedLayout, Array[(String, DeclaredBinding)], label? : String) -> @WebGPU.GpuBindGroup raise @WebGPU.GpuError
@@ -40,6 +42,10 @@ pub fn create_bind_group_named(@WebGPU.GpuDevice, NamedLayout, Array[(String, De
 pub fn create_buffer2(@WebGPU.GpuDevice, Layout, Value, UInt32, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
 
 pub fn create_comparison_sampler2(@WebGPU.GpuDevice, SamplerProps) -> @WebGPU.GpuSampler raise @WebGPU.GpuError
+
+pub fn create_compute_pipeline2(@WebGPU.GpuDevice, GpuFn, Array[NamedLayout], label? : String) -> @WebGPU.GpuComputePipeline raise @WebGPU.GpuError
+
+pub fn create_render_pipeline2(@WebGPU.GpuDevice, PipelineDesc, label? : String) -> @WebGPU.GpuRenderPipeline raise @WebGPU.GpuError
 
 pub fn create_sampler2(@WebGPU.GpuDevice, SamplerProps) -> @WebGPU.GpuSampler raise @WebGPU.GpuError
 
@@ -76,6 +82,12 @@ pub fn normalize_number(String) -> String
 pub fn pack(Layout, Value, space? : AddressSpace) -> Bytes
 
 pub fn patch_bytes(Layout, AddressSpace, Array[(String, Value)]) -> Bytes
+
+pub fn pipeline_layout_of(@WebGPU.GpuDevice, Array[NamedLayout], label? : String) -> @WebGPU.GpuPipelineLayout? raise @WebGPU.GpuError
+
+pub fn resolve_color_targets(PipelineDesc) -> Array[@WebGPU.ColorTargetState]
+
+pub fn simulate(GpuFn, Array[SimValue], externals? : Map[String, SimValue], fuel? : Int32) -> SimValue
 
 pub fn size_of(Layout, AddressSpace) -> Int32
 
@@ -222,6 +234,7 @@ pub(all) enum Layout {
   UnstructOf(Array[(String, Layout)])
   Aligned(Int32, Layout)
   Sized(Int32, Layout)
+  RuntimeArrayOf(Layout)
 }
 
 #derive(Eq, @debug.Debug)
@@ -251,6 +264,19 @@ pub(all) struct ParamAttr {
   interpolate : String?
 }
 
+pub(all) struct PipelineDesc {
+  vertex : GpuFn
+  fragment : GpuFn?
+  bind_groups : Array[NamedLayout]
+  vertex_layouts : Array[VertexLayoutInfo]
+  targets : Array[@WebGPU.ColorTargetState]
+  format : @WebGPU.TextureFormat
+  primitive : @WebGPU.PrimitiveState
+  depth_stencil : @WebGPU.DepthStencilState?
+  multisample : @WebGPU.MultisampleState
+}
+pub fn PipelineDesc::new(GpuFn, fragment? : GpuFn, bind_groups? : Array[NamedLayout], vertex_layouts? : Array[VertexLayoutInfo], targets? : Array[@WebGPU.ColorTargetState], format? : @WebGPU.TextureFormat, primitive? : @WebGPU.PrimitiveState, depth_stencil? : @WebGPU.DepthStencilState, multisample? : @WebGPU.MultisampleState) -> Self
+
 pub(all) struct SamplerProps {
   address_mode_u : @WebGPU.AddressMode
   address_mode_v : @WebGPU.AddressMode
@@ -265,6 +291,17 @@ pub(all) struct SamplerProps {
   label : String
 }
 pub fn SamplerProps::new(address_mode_u? : @WebGPU.AddressMode, address_mode_v? : @WebGPU.AddressMode, address_mode_w? : @WebGPU.AddressMode, mag_filter? : @WebGPU.FilterMode, min_filter? : @WebGPU.FilterMode, mipmap_filter? : @WebGPU.MipmapFilterMode, lod_min_clamp? : Float, lod_max_clamp? : Float, compare? : @WebGPU.CompareFunction, max_anisotropy? : UInt32, label? : String) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SimValue {
+  Scalar(Double)
+  Int(Int32)
+  UInt(UInt32)
+  Bool(Bool)
+  VecF(Array[Double])
+  VecI(Array[Int32])
+  VecU(Array[UInt32])
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) enum Stmt {
@@ -332,6 +369,26 @@ pub(all) enum WgslType {
   Vec2i
   Vec3i
   Vec4i
+  F16
+  Vec2h
+  Vec3h
+  Vec4h
+  Vec2b
+  Vec3b
+  Vec4b
+  Mat2x2f
+  Mat3x3f
+  AtomicU32
+  AtomicI32
+  Texture2d
+  Texture2dArray
+  Texture3d
+  TextureCube
+  TextureDepth2d
+  TextureMultisampled2d
+  StorageTexture2d(String, String)
+  SamplerT
+  ComparisonSamplerT
 }
 
 // Type aliases
