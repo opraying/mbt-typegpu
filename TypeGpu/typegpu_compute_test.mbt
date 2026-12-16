@@ -5,7 +5,7 @@
 /// Fragment default that keeps every pre-compute golden unchanged.
 
 ///|
-fn count_occurrences(haystack : String, needle : String) -> Int {
+fn count_occurrences(haystack : String, needle : String) -> Int32 {
   let h : Array[Char] = haystack.iter().collect()
   let n : Array[Char] = needle.iter().collect()
   let mut count = 0
@@ -39,7 +39,7 @@ fn step_fn(entry : @TypeGpu.EntryKind) -> @TypeGpu.GpuFn {
   @TypeGpu.GpuFn::new(
     "step",
     params=[{ name: "x", ty: @TypeGpu.WgslType::I32, }],
-    entry=entry,
+    entry~,
     body=@TypeGpu.Stmt::Block([
       @TypeGpu.Stmt::Assign(
         @TypeGpu.Expr::Index(
@@ -85,8 +85,7 @@ test "compute entry: second storage buffer takes binding 1" {
   let wgsl = f.to_wgsl()
   assert_contains(wgsl, "@compute @workgroup_size(16, 1, 1)\n")
   assert_contains(
-    wgsl,
-    "@group(0) @binding(1) var<storage, read_write> next_cells: array<u32>;",
+    wgsl, "@group(0) @binding(1) var<storage, read_write> next_cells: array<u32>;",
   )
   assert_contains(wgsl, "next_cells[u32(u_params.x)];")
 }
@@ -125,10 +124,7 @@ test "lower_module declares shared storage once; single-fn module matches to_wgs
   let a = step_fn(@TypeGpu.EntryKind::Compute(8, 8, 1))
   let b = step_fn(@TypeGpu.EntryKind::Compute(8, 8, 1))
   let mod_text = @TypeGpu.lower_module([a, b])
-  assert_eq(
-    count_occurrences(mod_text, "var<storage, read_write> cells"),
-    1,
-  ) catch {
+  assert_eq(count_occurrences(mod_text, "var<storage, read_write> cells"), 1) catch {
     err => abort(err.to_string())
   }
   assert_eq(@TypeGpu.lower_module([a]), a.to_wgsl()) catch {

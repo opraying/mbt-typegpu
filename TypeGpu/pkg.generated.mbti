@@ -7,15 +7,45 @@ import {
 }
 
 // Values
+pub fn align_of(Layout, AddressSpace) -> Int32
+
+pub fn alignment_of(Layout, AddressSpace) -> Int32
+
 pub fn all_builtins() -> Array[BuiltinSig]
+
+pub fn as_readonly_storage_binding(@WebGPU.GpuBuffer, Layout) -> DeclaredBinding
+
+pub fn as_storage_binding(@WebGPU.GpuBuffer, Layout) -> DeclaredBinding
+
+pub fn as_uniform_binding(@WebGPU.GpuBuffer, Layout) -> DeclaredBinding
+
+pub fn barrier_builtin(String) -> Bool
+
+pub fn bind_group_layout_named(@WebGPU.GpuDevice, Array[(String, DeclaredBinding)], visibility? : UInt32, visibilities? : Array[UInt32], index? : UInt32, label? : String) -> NamedLayout raise @WebGPU.GpuError
+
+pub fn bitcast_wgsl(WgslType, WgslType) -> String?
 
 pub fn buffer_bytes(Layout, Value, space? : AddressSpace) -> Bytes
 
 pub fn buffer_size(Layout, space? : AddressSpace) -> Int32
 
+pub fn buffer_size_for_usages(Layout, UInt32) -> Int32
+
 pub fn builtin_sig(String) -> BuiltinSig?
 
+pub fn comptime_only_builtin(String) -> Bool
+
+pub fn create_bind_group_named(@WebGPU.GpuDevice, NamedLayout, Array[(String, DeclaredBinding)], label? : String) -> @WebGPU.GpuBindGroup raise @WebGPU.GpuError
+
+pub fn create_buffer2(@WebGPU.GpuDevice, Layout, Value, UInt32, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
+
+pub fn create_comparison_sampler2(@WebGPU.GpuDevice, SamplerProps) -> @WebGPU.GpuSampler raise @WebGPU.GpuError
+
+pub fn create_sampler2(@WebGPU.GpuDevice, SamplerProps) -> @WebGPU.GpuSampler raise @WebGPU.GpuError
+
 pub fn create_storage_buffer(@WebGPU.GpuDevice, Layout, Value, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
+
+pub fn create_texture2(@WebGPU.GpuDevice, Int32, Int32, @WebGPU.TextureFormat, usages? : UInt32, mip_level_count? : Int32, sample_count? : Int32, depth_or_array_layers? : Int32, dimension? : @WebGPU.TextureDimension, view_formats? : Array[@WebGPU.TextureFormat], label? : String) -> @WebGPU.GpuTexture raise @WebGPU.GpuError
 
 pub fn create_uniform_buffer(@WebGPU.GpuDevice, Layout, Value, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
 
@@ -23,11 +53,21 @@ pub fn declare_bind_group(@WebGPU.GpuDevice, Array[(UInt32, DeclaredBinding)], v
 
 pub fn declare_pipeline_layout(@WebGPU.GpuDevice, Array[@WebGPU.GpuBindGroupLayout], label? : String) -> @WebGPU.GpuPipelineLayout raise @WebGPU.GpuError
 
+pub fn default_sampler_props() -> SamplerProps
+
 pub fn f32_array_layout(Int32) -> Layout
 
 pub fn field_offsets(Array[(String, Layout)], AddressSpace) -> Array[Int32]
 
+pub fn full_screen_triangle() -> GpuFn
+
 pub fn is_constructor_name(String) -> Bool
+
+pub fn is_contiguous(Layout, AddressSpace) -> Bool
+
+pub fn is_host_shareable(Layout, AddressSpace) -> Bool
+
+pub fn longest_contiguous_prefix(Layout, AddressSpace) -> Int32
 
 pub fn lower_module(Array[GpuFn]) -> String
 
@@ -35,11 +75,23 @@ pub fn normalize_number(String) -> String
 
 pub fn pack(Layout, Value, space? : AddressSpace) -> Bytes
 
+pub fn patch_bytes(Layout, AddressSpace, Array[(String, Value)]) -> Bytes
+
 pub fn size_of(Layout, AddressSpace) -> Int32
+
+pub fn stride_of(Layout, AddressSpace) -> Int32
+
+pub fn struct_returning_builtin(String) -> Bool
 
 pub fn uniform_struct_wgsl(String, Layout) -> String
 
+pub fn unpack(Layout, AddressSpace, Bytes) -> Value
+
 pub fn update_buffer(@WebGPU.GpuBuffer, Layout, Value, space? : AddressSpace) -> Unit raise @WebGPU.GpuError
+
+pub fn vertex_buffer_layout(VertexLayoutInfo) -> @WebGPU.VertexBufferLayout
+
+pub fn vertex_layout_for(Layout, step_mode? : @WebGPU.VertexStepMode) -> VertexLayoutInfo
 
 pub fn wgsl_builtin_name(String) -> String?
 
@@ -84,8 +136,11 @@ pub(all) struct BuiltinSig {
 pub(all) enum DeclaredBinding {
   UniformBuffer(@WebGPU.GpuBuffer, Layout)
   StorageBuffer(@WebGPU.GpuBuffer, Layout)
+  ReadonlyStorageBuffer(@WebGPU.GpuBuffer, Layout)
   TextureView(@WebGPU.GpuTextureView)
+  StorageTextureView(@WebGPU.GpuTextureView, @WebGPU.TextureFormat)
   Sampler(@WebGPU.GpuSampler)
+  ComparisonSampler(@WebGPU.GpuSampler)
 }
 
 #derive(Eq, @debug.Debug)
@@ -132,8 +187,10 @@ pub struct GpuFn {
   body : Stmt
   externals : Map[String, External]
   storage : Array[(String, WgslType)]
+  param_attrs : Array[ParamAttr]
+  ret_attr : String?
 }
-pub fn GpuFn::new(String, params? : Array[Param], ret? : WgslType?, entry? : EntryKind, body~ : Stmt, externals? : Map[String, External], storage? : Array[(String, WgslType)]) -> Self
+pub fn GpuFn::new(String, params? : Array[Param], ret? : WgslType?, entry? : EntryKind, body~ : Stmt, externals? : Map[String, External], storage? : Array[(String, WgslType)], param_attrs? : Array[ParamAttr], ret_attr? : String?) -> Self
 pub fn GpuFn::to_tinyest(Self) -> String
 pub fn GpuFn::to_wgsl(Self) -> String
 
@@ -143,12 +200,28 @@ pub(all) enum Layout {
   I32
   U32
   Bool
+  F16
   Vec2f
   Vec3f
   Vec4f
+  Vec2i
+  Vec3i
+  Vec4i
+  Vec2u
+  Vec3u
+  Vec4u
+  Vec2h
+  Vec3h
+  Vec4h
+  Mat2f
+  Mat3f
   Mat4f
   ArrayOf(Layout, Int32)
+  DisarrayOf(Layout, Int32)
   StructOf(String, Array[(String, Layout)])
+  UnstructOf(Array[(String, Layout)])
+  Aligned(Int32, Layout)
+  Sized(Int32, Layout)
 }
 
 #derive(Eq, @debug.Debug)
@@ -158,11 +231,40 @@ pub(all) enum LogOp {
   Coalesce
 }
 
+pub(all) struct NamedLayout {
+  layout : @WebGPU.GpuBindGroupLayout
+  index : UInt32
+  names : Map[String, UInt32]
+}
+pub fn NamedLayout::binding_index(Self, String) -> UInt32?
+
 #derive(Eq, @debug.Debug)
 pub(all) struct Param {
   name : String
   ty : WgslType
 }
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ParamAttr {
+  location : Int32?
+  builtin : String?
+  interpolate : String?
+}
+
+pub(all) struct SamplerProps {
+  address_mode_u : @WebGPU.AddressMode
+  address_mode_v : @WebGPU.AddressMode
+  address_mode_w : @WebGPU.AddressMode
+  mag_filter : @WebGPU.FilterMode
+  min_filter : @WebGPU.FilterMode
+  mipmap_filter : @WebGPU.MipmapFilterMode
+  lod_min_clamp : Float
+  lod_max_clamp : Float
+  compare : @WebGPU.CompareFunction?
+  max_anisotropy : UInt32
+  label : String
+}
+pub fn SamplerProps::new(address_mode_u? : @WebGPU.AddressMode, address_mode_v? : @WebGPU.AddressMode, address_mode_w? : @WebGPU.AddressMode, mag_filter? : @WebGPU.FilterMode, min_filter? : @WebGPU.FilterMode, mipmap_filter? : @WebGPU.MipmapFilterMode, lod_min_clamp? : Float, lod_max_clamp? : Float, compare? : @WebGPU.CompareFunction, max_anisotropy? : UInt32, label? : String) -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) enum Stmt {
@@ -194,9 +296,23 @@ pub(all) enum Value {
   ScalarI(Int64)
   ScalarU(UInt32)
   ScalarB(Bool)
+  ScalarH(UInt16)
   VecOf(Array[Double])
   FieldsOf(Array[Value])
   ElemsOf(Array[Value])
+}
+
+pub(all) struct VertexAttrib {
+  buffer_slot : UInt32
+  format : @WebGPU.VertexFormat
+  offset : UInt32
+  shader_location : UInt32
+}
+
+pub(all) struct VertexLayoutInfo {
+  stride : UInt32
+  step_mode : @WebGPU.VertexStepMode
+  attribs : Array[VertexAttrib]
 }
 
 #derive(Eq, @debug.Debug)

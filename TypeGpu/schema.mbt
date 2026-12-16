@@ -3,6 +3,46 @@
 /// objects. One declaration drives three things — the WGSL type, the
 /// byte layout (uniform/storage rules), and CPU-side packing — so
 /// offsets are never hand-computed at call sites.
+///
+/// Extended wave: signed/unsigned integer vectors, square f32
+/// matrices (`mat2x2f`/`mat3x3f`; WGSL has no non-square host
+/// matrices in this schema set), f16 scalars/vectors, alignment and
+/// size overrides (`Aligned`/`Sized`, mirroring `d.align`/`d.size`),
+/// and the packed vertex-only forms (`UnstructOf`/`DisarrayOf`,
+/// mirroring `d.unstruct`/`d.disarrayOf`).
+///
+/// Layout semantics notes:
+/// - Matrices are arrays of column vectors: `Mat2f` = 2 columns of
+///   `vec2f` (stride 8, total 16, align 8), `Mat3f` = 3 columns of
+///   `vec3f` (stride 16, total 48, align 16), `Mat4f` = 64/16.
+///   `pack` writes matrices column-major (flattened `VecOf`
+///   components in column-major order), padding each `Mat3f` column
+///   to its 16-byte stride.
+/// - `vec3*` sizes exclude tail padding (`Vec3f`/`Vec3i`/`Vec3u`
+///   size 12, `Vec3h` size 6); alignment (16 / 8) supplies the tail
+///   pad through struct offsets and array strides in containers.
+///   `pack` therefore writes only the real components for `vec3*`
+///   (no per-element tail pad) so a following struct field lands at
+///   its `field_offsets` position; `buffer_bytes` still pads a
+///   standalone vec3 buffer to the space minimum.
+/// - `Aligned(n, inner)` (upstream `d.align(n, x)`): effective
+///   alignment is `max(n, align_of(inner))` — `n` below the inner
+///   alignment is clamped up, never down into an invalid layout.
+///   `size_of` is unchanged; the pad lives before the member.
+/// - `Sized(n, inner)` (upstream `d.size(n, x)`): total size is
+///   `max(n, size_of(inner))` — requesting fewer bytes than the
+///   inner layout needs is clamped up to the inner size (no error
+///   channel exists in this pure layer) and documented here; the
+///   surplus is trailing padding after the member.
+/// - `UnstructOf`/`DisarrayOf` are packed (fields/elements
+///   back-to-back at their raw sizes, no inter-field or inter-
+///   element padding beyond what the element type itself contains).
+///   They are vertex-buffer forms only: not host-shareable in
+///   uniform/storage (see `is_host_shareable`).
+/// - `ArrayOf` stride = element size rounded up to the array
+///   alignment; the array alignment is `max(elem_align, 16)` in
+///   uniform and `elem_align` in storage (WGSL uniform addressing
+///   rules), so uniform and storage strides can differ.
 
 ///|
 #derive(Eq, Debug)
@@ -11,12 +51,28 @@ pub(all) enum Layout {
   I32
   U32
   Bool
+  F16
   Vec2f
   Vec3f
   Vec4f
+  Vec2i
+  Vec3i
+  Vec4i
+  Vec2u
+  Vec3u
+  Vec4u
+  Vec2h
+  Vec3h
+  Vec4h
+  Mat2f
+  Mat3f
   Mat4f
   ArrayOf(Layout, Int32)
+  DisarrayOf(Layout, Int32)
   StructOf(String, Array[(String, Layout)])
+  UnstructOf(Array[(String, Layout)])
+  Aligned(Int32, Layout)
+  Sized(Int32, Layout)
 }
 
 ///|
@@ -33,11 +89,22 @@ fn round_up(v : Int32, align : Int32) -> Int32 {
 }
 
 ///|
-fn align_of(layout : Layout, space : AddressSpace) -> Int32 {
+/// WGSL alignment of a layout in an address space. `Aligned(n, x)`
+/// reports `max(n, align_of(x))`. `UnstructOf` reports the maximum
+/// field alignment (1 for an empty field list); `DisarrayOf`
+/// reports the element alignment with no uniform bump (packed,
+/// vertex-only form).
+pub fn align_of(layout : Layout, space : AddressSpace) -> Int32 {
   match layout {
     F32 | I32 | U32 | Bool => 4
-    Vec2f => 8
-    Vec3f | Vec4f | Mat4f => 16
+    F16 => 2
+    Vec2f | Vec2i | Vec2u => 8
+    Vec3f | Vec4f | Vec3i | Vec4i | Vec3u | Vec4u => 16
+    // WGSL half-float vectors: vec2<f16> align 4, vec3<f16>/vec4<f16> align 8.
+    Vec2h => 4
+    Vec3h | Vec4h => 8
+    Mat2f => 8
+    Mat3f | Mat4f => 16
     ArrayOf(elem, _) => {
       let ea = align_of(elem, space)
       match space {
@@ -45,6 +112,7 @@ fn align_of(layout : Layout, space : AddressSpace) -> Int32 {
         Storage => ea
       }
     }
+    DisarrayOf(elem, _) => align_of(elem, space)
     StructOf(_, fields) => {
       let mut m = 4
       for (_, f) in fields {
@@ -52,14 +120,63 @@ fn align_of(layout : Layout, space : AddressSpace) -> Int32 {
       }
       m
     }
+    UnstructOf(fields) => {
+      let mut m = 1
+      for (_, f) in fields {
+        m = m.max(align_of(f, space))
+      }
+      m
+    }
+    Aligned(n, inner) => n.max(align_of(inner, space))
+    Sized(_, inner) => align_of(inner, space)
   }
 }
 
 ///|
-fn stride_of(layout : Layout, space : AddressSpace) -> Int32 {
-  // Array element stride / struct member footprint in this space.
+/// Size of a layout's values packed back-to-back with no container
+/// padding (the `UnstructOf`/`DisarrayOf` element footprint).
+/// Regular structs contribute their unrounded end offset; regular
+/// arrays keep their strided size (packing applies between the
+/// packed containers' own members/elements, not inside an
+/// `ArrayOf`).
+fn packed_size_of(layout : Layout, space : AddressSpace) -> Int32 {
+  match layout {
+    StructOf(_, fields) => {
+      let (end, _) = struct_layout(fields, space)
+      end
+    }
+    UnstructOf(fields) => {
+      let mut total = 0
+      for (_, f) in fields {
+        total += packed_size_of(f, space)
+      }
+      total
+    }
+    DisarrayOf(elem, count) => packed_size_of(elem, space) * count.max(0)
+    Aligned(_, inner) =>
+      round_up(packed_size_of(inner, space), align_of(layout, space))
+    Sized(n, inner) => n.max(packed_size_of(inner, space))
+    _ => size_of(layout, space)
+  }
+}
+
+///|
+/// Element stride of an array-like layout in an address space:
+/// `ArrayOf` rounds the element size up to the array alignment
+/// (which differs between uniform and storage), `DisarrayOf` is
+/// packed (`stride = packed element size`). For non-array layouts
+/// this is the member footprint (`size_of`), except that
+/// `Aligned`/`Sized` delegating to an array report the array stride.
+pub fn stride_of(layout : Layout, space : AddressSpace) -> Int32 {
   match layout {
     ArrayOf(elem, _) => round_up(size_of(elem, space), align_of(layout, space))
+    DisarrayOf(elem, _) => packed_size_of(elem, space)
+    Aligned(_, inner) => stride_of(inner, space)
+    Sized(_, inner) =>
+      match inner {
+        ArrayOf(_, _) | DisarrayOf(_, _) => stride_of(inner, space)
+        _ => size_of(layout, space)
+      }
     StructOf(_, fields) => {
       let (size, _) = struct_layout(fields, space)
       round_up(size, align_of(layout, space))
@@ -70,19 +187,30 @@ fn stride_of(layout : Layout, space : AddressSpace) -> Int32 {
 
 ///|
 /// Byte size of a value of this layout (for structs: rounded up to the
-/// struct alignment, as WGSL requires).
+/// struct alignment, as WGSL requires; for `Sized(n, x)`:
+/// `max(n, size_of(x))`; for `Aligned`: the inner size).
 pub fn size_of(layout : Layout, space : AddressSpace) -> Int32 {
   match layout {
     F32 | I32 | U32 | Bool => 4
-    Vec2f => 8
-    Vec3f => 12
-    Vec4f => 16
+    F16 => 2
+    Vec2f | Vec2i | Vec2u => 8
+    Vec3f | Vec3i | Vec3u => 12
+    Vec4f | Vec4i | Vec4u => 16
+    Vec2h => 4
+    Vec3h => 6
+    Vec4h => 8
+    Mat2f => 16
+    Mat3f => 48
     Mat4f => 64
     ArrayOf(_, count) => stride_of(layout, space) * count.max(0)
+    DisarrayOf(elem, count) => packed_size_of(elem, space) * count.max(0)
     StructOf(_, fields) => {
       let (size, _) = struct_layout(fields, space)
       round_up(size, align_of(layout, space))
     }
+    UnstructOf(_) => packed_size_of(layout, space)
+    Aligned(_, inner) => size_of(inner, space)
+    Sized(n, inner) => n.max(size_of(inner, space))
   }
 }
 
@@ -97,9 +225,27 @@ fn struct_layout(
     let a = align_of(fty, space)
     cursor = round_up(cursor, a)
     offsets.push(cursor)
-    cursor += stride_of(fty, space)
+    // Member footprint is the field's full WGSL size (an `ArrayOf`
+    // member occupies stride * count, a `Sized` member its forced
+    // size); alignment padding before the next member comes from
+    // rounding `cursor` up to that member's alignment above.
+    cursor += size_of(fty, space)
   }
   (cursor, offsets)
+}
+
+///|
+fn packed_offsets(
+  fields : Array[(String, Layout)],
+  space : AddressSpace,
+) -> Array[Int32] {
+  let offsets : Array[Int32] = []
+  let mut cursor = 0
+  for (_, fty) in fields {
+    offsets.push(cursor)
+    cursor += packed_size_of(fty, space)
+  }
+  offsets
 }
 
 ///|
@@ -113,53 +259,226 @@ pub fn field_offsets(
 }
 
 ///|
-/// WGSL type expression for a layout.
+/// WGSL type expression for a layout. `Aligned`/`Sized` are
+/// layout-only overrides and report the inner type. `UnstructOf`
+/// has no name of its own in this schema layer; it reports the
+/// placeholder struct name `Unstruct` used by `wgsl_struct`.
+/// `DisarrayOf` shares `ArrayOf`'s WGSL spelling (its packing
+/// differs, its declaration does not).
 pub fn wgsl_type(layout : Layout) -> String {
   match layout {
     F32 => "f32"
     I32 => "i32"
     U32 => "u32"
     Bool => "bool"
+    F16 => "f16"
     Vec2f => "vec2f"
     Vec3f => "vec3f"
     Vec4f => "vec4f"
+    Vec2i => "vec2<i32>"
+    Vec3i => "vec3<i32>"
+    Vec4i => "vec4<i32>"
+    Vec2u => "vec2<u32>"
+    Vec3u => "vec3<u32>"
+    Vec4u => "vec4<u32>"
+    Vec2h => "vec2<f16>"
+    Vec3h => "vec3<f16>"
+    Vec4h => "vec4<f16>"
+    Mat2f => "mat2x2<f32>"
+    Mat3f => "mat3x3<f32>"
     Mat4f => "mat4x4f"
     ArrayOf(elem, count) => "array<\{wgsl_type(elem)}, \{count}>"
+    DisarrayOf(elem, count) => "array<\{wgsl_type(elem)}, \{count}>"
     StructOf(name, _) => name
+    UnstructOf(_) => "Unstruct"
+    Aligned(_, inner) => wgsl_type(inner)
+    Sized(_, inner) => wgsl_type(inner)
   }
 }
 
 ///|
+fn has_aligned_wrapper(layout : Layout) -> Bool {
+  match layout {
+    Aligned(_, _) => true
+    Sized(_, inner) => has_aligned_wrapper(inner)
+    _ => false
+  }
+}
+
+///|
+fn strip_sized(layout : Layout) -> Layout {
+  match layout {
+    Sized(_, inner) => strip_sized(inner)
+    Aligned(n, inner) => Aligned(n, strip_sized(inner))
+    other => other
+  }
+}
+
+///|
+/// WGSL struct body shared by `StructOf` and `UnstructOf` (the
+/// declaration syntax is identical; packing is a size/offset
+/// property). Normal members rely on WGSL's automatic struct
+/// padding. Members wrapped in `Aligned` additionally get an
+/// explicit `_pad<idx>: array<u8, N>` before them when the forced
+/// alignment inserts bytes WGSL would not, and `Sized` members get
+/// a trailing `_pad<idx>_end: array<u8, N>` so the emitted WGSL
+/// member offsets/sizes match `field_offsets`/`size_of` computed
+/// here (canonical space: uniform). Note `array<u8, N>` members
+/// are themselves subject to WGSL array-stride rules in uniform
+/// buffers; the byte-exact contract of this layer is `pack` +
+/// `field_offsets`, and pad emission mirrors upstream TypeGPU's
+/// padding-field approach for `d.align`/`d.size`.
+fn emit_struct_decl(name : String, fields : Array[(String, Layout)]) -> String {
+  let b = StringBuilder()
+  b.write_string("struct \{name} {\n")
+  let (_, offsets) = struct_layout(fields, Uniform)
+  let mut cursor = 0
+  for i in 0..<fields.length() {
+    let (fname, fty) = fields[i]
+    if has_aligned_wrapper(fty) {
+      let pad = offsets[i] - cursor
+      if pad > 0 {
+        b.write_string("  _pad\{i}: array<u8, \{pad}>,\n")
+      }
+      cursor = offsets[i]
+    }
+    b.write_string("  \{fname}: \{wgsl_type(fty)},\n")
+    cursor = offsets[i] + size_of(fty, Uniform)
+    let trailing = size_of(fty, Uniform) - size_of(strip_sized(fty), Uniform)
+    if trailing > 0 {
+      b.write_string("  _pad\{i}_end: array<u8, \{trailing}>,\n")
+    }
+  }
+  b.write_string("}")
+  b.to_string()
+}
+
+///|
 /// WGSL struct definition for a `StructOf` layout (other layouts
-/// produce the empty string).
+/// produce the empty string). `UnstructOf` emits the same syntax
+/// under the placeholder name `Unstruct` (it carries no name in
+/// this layer); its packed offsets are a `pack`/`size_of` property,
+/// not something WGSL struct layout would reproduce.
 pub fn wgsl_struct(layout : Layout) -> String {
   match layout {
-    StructOf(name, fields) => {
-      let b = StringBuilder()
-      b.write_string("struct \{name} {\n")
-      for (fname, fty) in fields {
-        b.write_string("  \{fname}: \{wgsl_type(fty)},\n")
-      }
-      b.write_string("}")
-      b.to_string()
-    }
+    StructOf(name, fields) => emit_struct_decl(name, fields)
+    UnstructOf(fields) => emit_struct_decl("Unstruct", fields)
     _ => ""
   }
 }
 
 ///|
+/// Whether WGSL allows this layout in a host-shareable buffer in
+/// the given space. `Bool` is not host-shareable (and there are no
+/// bool-vector layouts in this layer). `UnstructOf`/`DisarrayOf`
+/// are packed vertex-only forms, so they are not shareable in
+/// either uniform or storage; the space parameter is part of the
+/// signature for symmetry with `size_of`/`align_of` and future
+/// vertex-space modeling. `Aligned`/`Sized` defer to their inner
+/// layout. `f16` layouts report shareable (using them in WGSL
+/// additionally requires the `shader-f16` feature).
+pub fn is_host_shareable(layout : Layout, space : AddressSpace) -> Bool {
+  match layout {
+    Bool => false
+    ArrayOf(elem, _) => is_host_shareable(elem, space)
+    DisarrayOf(_, _) => false
+    StructOf(_, fields) => {
+      let mut ok = true
+      for (_, f) in fields {
+        if !is_host_shareable(f, space) {
+          ok = false
+        }
+      }
+      ok
+    }
+    UnstructOf(_) => false
+    Aligned(_, inner) => is_host_shareable(inner, space)
+    Sized(_, inner) => is_host_shareable(inner, space)
+    _ => true
+  }
+}
+
+///|
 /// A schema value to pack. Field-less scalars are the leaves;
-/// `Vec` carries flattened components (2/3/4, or 16 for matrices),
-/// `Fields` struct members in declaration order, `Elems` array items.
+/// `VecOf` carries flattened components (2/3/4, or 4/9/16 for
+/// matrices, column-major), `FieldsOf` struct members in
+/// declaration order, `ElemsOf` array items. Integer-vector
+/// components travel in `VecOf` as `Double`s and are truncated to
+/// i32/u32 on pack (exact for all i32/u32 values well within f64
+/// integer precision); `ScalarH` carries raw f16 bits, while
+/// `ScalarF`/`VecOf` doubles pack into f16 layouts via conversion.
 #derive(Eq, Debug)
 pub(all) enum Value {
   ScalarF(Double)
   ScalarI(Int64)
   ScalarU(UInt32)
   ScalarB(Bool)
+  ScalarH(UInt16)
   VecOf(Array[Double])
   FieldsOf(Array[Value])
   ElemsOf(Array[Value])
+}
+
+///|
+fn put_u16_le(writer : @gpu.ByteWriter, v : UInt16) -> Unit {
+  writer.put_u8(v.to_byte())
+  writer.put_u8((v >> 8).to_byte())
+}
+
+///|
+/// f32 bits -> f16 bits, round-to-nearest-even (including
+/// subnormal f16 results, overflow to infinity, and NaN payload
+/// collapse to a quiet NaN). f32 subnormals flush to signed zero
+/// in f16 (they are far below the smallest f16 subnormal).
+fn f32_bits_to_f16_bits(bits : UInt32) -> UInt16 {
+  let sign_bit : Int64 = if (bits & 0x8000_0000U) != 0U { 0x8000L } else { 0L }
+  let exp = ((bits >> 23) & 0xFFU).reinterpret_as_int()
+  let frac = (bits & 0x7F_FFFFU).to_int64()
+  if exp == 255 {
+    if frac == 0L {
+      (sign_bit | 0x7C00L).to_int().to_uint16()
+    } else {
+      (sign_bit | 0x7E00L).to_int().to_uint16()
+    }
+  } else if exp == 0 {
+    sign_bit.to_int().to_uint16()
+  } else {
+    let e = exp - 127 + 15
+    if e >= 31 {
+      (sign_bit | 0x7C00L).to_int().to_uint16()
+    } else if e <= 0 {
+      let shift = 14 - e
+      if shift > 30 {
+        sign_bit.to_int().to_uint16()
+      } else {
+        let m = frac | 0x800000L
+        let lsb = (m >> shift) & 1L
+        let bias = (1L << (shift - 1)) - 1L + lsb
+        let rounded = (m + bias) >> shift
+        (sign_bit | rounded).to_int().to_uint16()
+      }
+    } else {
+      let lsb = (frac >> 13) & 1L
+      let rounded_full = frac + 0xFFFL + lsb
+      if rounded_full > 0x7F_FFFFL {
+        let e2 = e + 1
+        if e2 >= 31 {
+          (sign_bit | 0x7C00L).to_int().to_uint16()
+        } else {
+          (sign_bit | (e2.to_int64() << 10)).to_int().to_uint16()
+        }
+      } else {
+        (sign_bit | (e.to_int64() << 10) | (rounded_full >> 13))
+        .to_int()
+        .to_uint16()
+      }
+    }
+  }
+}
+
+///|
+fn double_to_f16_bits(v : Double) -> UInt16 {
+  f32_bits_to_f16_bits(Float::from_double(v).reinterpret_as_uint())
 }
 
 ///|
@@ -183,19 +502,73 @@ fn pack_into(
     (I32, ScalarI(v)) => writer.put_i32(v.to_int())
     (U32, ScalarU(v)) => writer.put_u32(v)
     (Bool, ScalarB(b)) => writer.put_u32(if b { 1U } else { 0U })
+    (F16, ScalarF(v)) => put_u16_le(writer, double_to_f16_bits(v))
+    (F16, ScalarH(bits)) => put_u16_le(writer, bits)
     (Vec2f, VecOf(xs)) => {
       writer.put_f32_double(xs[0])
       writer.put_f32_double(xs[1])
     }
+    // No tail pad here: container offsets/strides supply it, so a
+    // following struct field lands at its computed offset.
     (Vec3f, VecOf(xs)) => {
       writer.put_f32_double(xs[0])
       writer.put_f32_double(xs[1])
       writer.put_f32_double(xs[2])
-      writer.put_f32_double(0.0) // vec3 tail padding to 16B alignment footprint
     }
     (Vec4f, VecOf(xs)) =>
       for x in xs {
         writer.put_f32_double(x)
+      }
+    (Vec2i, VecOf(xs)) => {
+      writer.put_i32(xs[0].to_int64().to_int())
+      writer.put_i32(xs[1].to_int64().to_int())
+    }
+    (Vec3i, VecOf(xs)) => {
+      writer.put_i32(xs[0].to_int64().to_int())
+      writer.put_i32(xs[1].to_int64().to_int())
+      writer.put_i32(xs[2].to_int64().to_int())
+    }
+    (Vec4i, VecOf(xs)) =>
+      for x in xs {
+        writer.put_i32(x.to_int64().to_int())
+      }
+    (Vec2u, VecOf(xs)) => {
+      writer.put_u32(xs[0].to_int64().to_uint())
+      writer.put_u32(xs[1].to_int64().to_uint())
+    }
+    (Vec3u, VecOf(xs)) => {
+      writer.put_u32(xs[0].to_int64().to_uint())
+      writer.put_u32(xs[1].to_int64().to_uint())
+      writer.put_u32(xs[2].to_int64().to_uint())
+    }
+    (Vec4u, VecOf(xs)) =>
+      for x in xs {
+        writer.put_u32(x.to_int64().to_uint())
+      }
+    (Vec2h, VecOf(xs)) => {
+      put_u16_le(writer, double_to_f16_bits(xs[0]))
+      put_u16_le(writer, double_to_f16_bits(xs[1]))
+    }
+    (Vec3h, VecOf(xs)) => {
+      put_u16_le(writer, double_to_f16_bits(xs[0]))
+      put_u16_le(writer, double_to_f16_bits(xs[1]))
+      put_u16_le(writer, double_to_f16_bits(xs[2]))
+    }
+    (Vec4h, VecOf(xs)) =>
+      for x in xs {
+        put_u16_le(writer, double_to_f16_bits(x))
+      }
+    (Mat2f, VecOf(xs)) =>
+      for x in xs {
+        writer.put_f32_double(x)
+      }
+    (Mat3f, VecOf(xs)) =>
+      // Column-major with each vec3f column padded to its 16B stride.
+      for c in 0..<3 {
+        writer.put_f32_double(xs[c * 3])
+        writer.put_f32_double(xs[c * 3 + 1])
+        writer.put_f32_double(xs[c * 3 + 2])
+        writer.put_f32_double(0.0)
       }
     (Mat4f, VecOf(xs)) =>
       for x in xs {
@@ -215,6 +588,14 @@ fn pack_into(
         }
       }
     }
+    (DisarrayOf(elem, count), ElemsOf(items)) =>
+      // Packed: elements back-to-back at their raw sizes.
+      for i in 0..<count {
+        match items.get(i) {
+          Some(item) => pack_into(writer, elem, item, space)
+          None => pad_to(writer, writer.length() + packed_size_of(elem, space))
+        }
+      }
     (StructOf(_, fields), FieldsOf(values)) => {
       let base = writer.length()
       let (_, offsets) = struct_layout(fields, space)
@@ -222,6 +603,20 @@ fn pack_into(
         pad_to(writer, base + offsets[i])
         pack_into(writer, fields[i].1, values[i], space)
       }
+    }
+    (UnstructOf(fields), FieldsOf(values)) => {
+      let base = writer.length()
+      let offsets = packed_offsets(fields, space)
+      for i in 0..<fields.length() {
+        pad_to(writer, base + offsets[i])
+        pack_into(writer, fields[i].1, values[i], space)
+      }
+    }
+    (Aligned(_, inner), value) => pack_into(writer, inner, value, space)
+    (Sized(n, inner), value) => {
+      let start = writer.length()
+      pack_into(writer, inner, value, space)
+      pad_to(writer, start + n.max(size_of(inner, space)))
     }
     _ => abort("TypeGpu schema pack: value/layout mismatch")
   }

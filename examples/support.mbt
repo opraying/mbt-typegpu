@@ -85,4 +85,32 @@ fn clamp(x : Double, lo : Double, hi : Double) -> Double {
 }
 
 ///|
+/// Host stub for compute kernels' `gid` builtin param (the generator
+/// maps the type name textually; device side is `vec3<u32>`).
+pub struct Vec3u {
+  x : UInt32
+  y : UInt32
+  z : UInt32
+}
+
+///|
+pub fn Vec3u::Vec3u(x : UInt32, y : UInt32, z : UInt32) -> Vec3u {
+  { x, y, z, }
+}
+
+///|
+/// Host stub for the generator's storage convention: the prebuild
+/// scans `StorageArray[T]` annotations textually; on the host it is
+/// simply an array alias.
+pub type StorageArray[T] = Array[T]
+
+///|
+/// Host scalar-conversion stubs for compute kernel bodies (device
+/// side resolves to WGSL `i32(...)`/`u32(...)` constructors).
+fn i32(x : UInt32) -> Int32 {
+  x.reinterpret_as_int()
+}
+
+
+///|
 /// (support: host types/helpers for the ported examples)

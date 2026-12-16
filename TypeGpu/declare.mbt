@@ -46,10 +46,7 @@ pub fn uniform_struct_wgsl(name : String, layout : Layout) -> String {
 /// Byte size of a declared buffer for `layout` in `space`: the WGSL
 /// `size_of`, raised to the WebGPU minimum for the space (16 bytes
 /// uniform, 4 bytes storage).
-pub fn buffer_size(
-  layout : Layout,
-  space~ : AddressSpace = Uniform,
-) -> Int32 {
+pub fn buffer_size(layout : Layout, space~ : AddressSpace = Uniform) -> Int32 {
   let n = size_of(layout, space)
   match space {
     Uniform => n.max(16)
@@ -65,15 +62,13 @@ pub fn buffer_bytes(
   value : Value,
   space~ : AddressSpace = Uniform,
 ) -> Bytes {
-  let packed = pack(layout, value, space=space)
-  let target = buffer_size(layout, space=space)
+  let packed = pack(layout, value, space~)
+  let target = buffer_size(layout, space~)
   let cur = packed.length()
   if cur >= target {
     packed
   } else {
-    Bytes::makei(target, fn(i) {
-      if i < cur { packed[i] } else { b'\x00' }
-    })
+    Bytes::makei(target, fn(i) { if i < cur { packed[i] } else { b'\x00' } })
   }
 }
 
@@ -97,7 +92,7 @@ pub fn create_uniform_buffer(
   let buf = device.create_buffer(
     size=bytes.length().to_uint64(),
     usage=@gpu.BUFFER_USAGE_UNIFORM | @gpu.BUFFER_USAGE_COPY_DST,
-    label=label,
+    label~,
   )
   buf.write(bytes[:])
   buf
@@ -116,7 +111,7 @@ pub fn create_storage_buffer(
   let buf = device.create_buffer(
     size=bytes.length().to_uint64(),
     usage=@gpu.BUFFER_USAGE_STORAGE | @gpu.BUFFER_USAGE_COPY_DST,
-    label=label,
+    label~,
   )
   buf.write(bytes[:])
   buf
@@ -132,19 +127,126 @@ pub fn update_buffer(
   value : Value,
   space~ : AddressSpace = Uniform,
 ) -> Unit raise @gpu.GpuError {
-  let bytes = buffer_bytes(layout, value, space=space)
+  let bytes = buffer_bytes(layout, value, space~)
   buffer.write(bytes[:])
 }
 
 ///|
 /// One declared bind-group entry: the resource to bind at a binding
 /// index, plus (for buffers) the layout its bind-group-layout entry
-/// is derived from.
+/// is derived from. `StorageBuffer` maps to the writable
+/// `BufferBindingType::Storage`; `ReadonlyStorageBuffer` maps to
+/// `ReadOnlyStorage` (`read` access in WGSL). `StorageTextureView`
+/// carries its format (the `@gpu` binding layout needs one; views
+/// expose no format getter) and maps to a write-only storage texture
+/// (`D2`). `ComparisonSampler` maps to `SamplerBindingType::Comparison`
+/// (samplers used with `textureSampleCompare*`).
 pub(all) enum DeclaredBinding {
   UniformBuffer(@gpu.GpuBuffer, Layout)
   StorageBuffer(@gpu.GpuBuffer, Layout)
+  ReadonlyStorageBuffer(@gpu.GpuBuffer, Layout)
   TextureView(@gpu.GpuTextureView)
+  StorageTextureView(@gpu.GpuTextureView, @gpu.TextureFormat)
   Sampler(@gpu.GpuSampler)
+  ComparisonSampler(@gpu.GpuSampler)
+}
+
+///|
+/// Bind-group-layout entry for one declared binding at `visibility`.
+/// Buffer entries require `min_binding_size = Some(buffer_size(layout))`;
+/// texture entries default to `Float`/`D2`/non-multisampled and
+/// sampler entries to `Filtering` (see module notes).
+fn layout_entry_for(
+  binding : UInt32,
+  decl : DeclaredBinding,
+  visibility : UInt32,
+) -> @gpu.BindGroupLayoutEntry {
+  match decl {
+    UniformBuffer(_, layout) =>
+      {
+        binding,
+        visibility,
+        layout: @gpu.BindingLayout::Buffer(@gpu.BufferBindingType::Uniform),
+        has_dynamic_offset: false,
+        min_binding_size: Some(buffer_size(layout, space=Uniform).to_uint64()),
+      }
+    StorageBuffer(_, layout) =>
+      {
+        binding,
+        visibility,
+        layout: @gpu.BindingLayout::Buffer(@gpu.BufferBindingType::Storage),
+        has_dynamic_offset: false,
+        min_binding_size: Some(buffer_size(layout, space=Storage).to_uint64()),
+      }
+    ReadonlyStorageBuffer(_, layout) =>
+      {
+        binding,
+        visibility,
+        layout: @gpu.BindingLayout::Buffer(
+          @gpu.BufferBindingType::ReadOnlyStorage,
+        ),
+        has_dynamic_offset: false,
+        min_binding_size: Some(buffer_size(layout, space=Storage).to_uint64()),
+      }
+    TextureView(_) =>
+      {
+        binding,
+        visibility,
+        layout: @gpu.BindingLayout::Texture(
+          sample_type=@gpu.TextureSampleType::Float,
+          view_dimension=@gpu.TextureViewDimension::D2,
+          multisampled=false,
+        ),
+        has_dynamic_offset: false,
+        min_binding_size: None,
+      }
+    StorageTextureView(_, format) =>
+      {
+        binding,
+        visibility,
+        layout: @gpu.BindingLayout::StorageTexture(
+          format~,
+          access=@gpu.StorageTextureAccess::WriteOnly,
+          view_dimension=@gpu.TextureViewDimension::D2,
+        ),
+        has_dynamic_offset: false,
+        min_binding_size: None,
+      }
+    Sampler(_) =>
+      {
+        binding,
+        visibility,
+        layout: @gpu.BindingLayout::Sampler(@gpu.SamplerBindingType::Filtering),
+        has_dynamic_offset: false,
+        min_binding_size: None,
+      }
+    ComparisonSampler(_) =>
+      {
+        binding,
+        visibility,
+        layout: @gpu.BindingLayout::Sampler(@gpu.SamplerBindingType::Comparison),
+        has_dynamic_offset: false,
+        min_binding_size: None,
+      }
+  }
+}
+
+///|
+/// Bind-group entry (resource side) for one declared binding.
+fn group_entry_for(
+  binding : UInt32,
+  decl : DeclaredBinding,
+) -> @gpu.BindGroupEntry {
+  match decl {
+    UniformBuffer(buf, _) => { binding, resource: buf.as_binding(), }
+    StorageBuffer(buf, _) => { binding, resource: buf.as_binding(), }
+    ReadonlyStorageBuffer(buf, _) => { binding, resource: buf.as_binding(), }
+    TextureView(view) => { binding, resource: view.as_binding(), }
+    StorageTextureView(view, _) =>
+      { binding, resource: view.as_storage_binding(), }
+    Sampler(sampler) => { binding, resource: sampler.as_binding(), }
+    ComparisonSampler(sampler) => { binding, resource: sampler.as_binding(), }
+  }
 }
 
 ///|
@@ -157,72 +259,17 @@ pub(all) enum DeclaredBinding {
 pub fn declare_bind_group(
   device : @gpu.GpuDevice,
   entries : Array[(UInt32, DeclaredBinding)],
-  visibility~ : UInt32 =
-    @gpu.SHADER_STAGE_VERTEX | @gpu.SHADER_STAGE_FRAGMENT,
+  visibility~ : UInt32 = @gpu.SHADER_STAGE_VERTEX | @gpu.SHADER_STAGE_FRAGMENT,
   label~ : String = "",
 ) -> (@gpu.GpuBindGroupLayout, @gpu.GpuBindGroup) raise @gpu.GpuError {
   let layout_entries : Array[@gpu.BindGroupLayoutEntry] = []
   let group_entries : Array[@gpu.BindGroupEntry] = []
   for (binding, decl) in entries {
-    match decl {
-      UniformBuffer(buf, layout) => {
-        layout_entries.push({
-          binding,
-          visibility,
-          layout: @gpu.BindingLayout::Buffer(
-            @gpu.BufferBindingType::Uniform,
-          ),
-          has_dynamic_offset: false,
-          min_binding_size: Some(
-            buffer_size(layout, space=Uniform).to_uint64(),
-          ),
-        })
-        group_entries.push({ binding, resource: buf.as_binding(), })
-      }
-      StorageBuffer(buf, layout) => {
-        layout_entries.push({
-          binding,
-          visibility,
-          layout: @gpu.BindingLayout::Buffer(
-            @gpu.BufferBindingType::Storage,
-          ),
-          has_dynamic_offset: false,
-          min_binding_size: Some(
-            buffer_size(layout, space=Storage).to_uint64(),
-          ),
-        })
-        group_entries.push({ binding, resource: buf.as_binding(), })
-      }
-      TextureView(view) => {
-        layout_entries.push({
-          binding,
-          visibility,
-          layout: @gpu.BindingLayout::Texture(
-            sample_type=@gpu.TextureSampleType::Float,
-            view_dimension=@gpu.TextureViewDimension::D2,
-            multisampled=false,
-          ),
-          has_dynamic_offset: false,
-          min_binding_size: None,
-        })
-        group_entries.push({ binding, resource: view.as_binding(), })
-      }
-      Sampler(sampler) => {
-        layout_entries.push({
-          binding,
-          visibility,
-          layout: @gpu.BindingLayout::Sampler(
-            @gpu.SamplerBindingType::Filtering,
-          ),
-          has_dynamic_offset: false,
-          min_binding_size: None,
-        })
-        group_entries.push({ binding, resource: sampler.as_binding(), })
-      }
-    }
+    layout_entries.push(layout_entry_for(binding, decl, visibility))
+    group_entries.push(group_entry_for(binding, decl))
   }
-  let bgl = device.create_bind_group_layout(layout_entries[:], label=label)
-  let bg = device.create_bind_group(bgl, group_entries[:], label=label)
+  let bgl = device.create_bind_group_layout(layout_entries[:], label~)
+  let bg = device.create_bind_group(bgl, group_entries[:], label~)
   (bgl, bg)
 }
 
@@ -233,5 +280,1085 @@ pub fn declare_pipeline_layout(
   layouts : Array[@gpu.GpuBindGroupLayout],
   label~ : String = "",
 ) -> @gpu.GpuPipelineLayout raise @gpu.GpuError {
-  device.create_pipeline_layout(layouts[:], label=label)
+  device.create_pipeline_layout(layouts[:], label~)
+}
+
+///|
+/// A bind group layout paired with the group `index` it is meant to
+/// occupy in a pipeline layout and the binding number recorded for
+/// each declared entry name (entry order: first entry is binding 0).
+/// Mirrors TypeGPU's named `bindGroupLayout({...})` object, whose
+/// `$idx` forces the group index when the layout is placed in a
+/// pipeline layout.
+pub(all) struct NamedLayout {
+  layout : @gpu.GpuBindGroupLayout
+  index : UInt32
+  names : Map[String, UInt32]
+}
+
+///|
+/// Binding number recorded for `name` in `named`, or `None` when the
+/// layout declares no such entry.
+pub fn NamedLayout::binding_index(self : NamedLayout, name : String) -> UInt32? {
+  self.names.get(name)
+}
+
+///|
+/// Create a named bind group layout: binding numbers are the entry
+/// order (0, 1, 2, ...), entry names are recorded in the returned
+/// `NamedLayout` for lookup by `create_bind_group_named`. Every
+/// entry uses `visibility` (default vertex|fragment) unless
+/// `visibilities` is non-empty, in which case it is a parallel array
+/// with one stage bitmask per entry. `index` records the group index
+/// this layout is intended for (default 0). Duplicate entry names
+/// abort (programmer error, like a schema `pack` mismatch).
+pub fn bind_group_layout_named(
+  device : @gpu.GpuDevice,
+  entries : Array[(String, DeclaredBinding)],
+  visibility~ : UInt32 = @gpu.SHADER_STAGE_VERTEX | @gpu.SHADER_STAGE_FRAGMENT,
+  visibilities~ : Array[UInt32] = [],
+  index~ : UInt32 = 0U,
+  label~ : String = "",
+) -> NamedLayout raise @gpu.GpuError {
+  if visibilities.length() > 0 && visibilities.length() != entries.length() {
+    abort(
+      "TypeGpu declare bind_group_layout_named: visibilities has " +
+      "\{visibilities.length()} entries for \{entries.length()} named entries",
+    )
+  }
+  let names : Map[String, UInt32] = Map([])
+  let layout_entries : Array[@gpu.BindGroupLayoutEntry] = []
+  for i, (name, decl) in entries {
+    match names.get(name) {
+      Some(_) =>
+        abort(
+          "TypeGpu declare bind_group_layout_named: duplicate entry " +
+          "name \"\{name}\"",
+        )
+      None => ()
+    }
+    let binding = i.reinterpret_as_uint()
+    names[name] = binding
+    let entry_visibility = if visibilities.length() > 0 {
+      visibilities[i]
+    } else {
+      visibility
+    }
+    layout_entries.push(layout_entry_for(binding, decl, entry_visibility))
+  }
+  let layout = device.create_bind_group_layout(layout_entries[:], label~)
+  { layout, index, names, }
+}
+
+///|
+/// Create a bind group for `named` from `values` (entry name,
+/// declared binding), resolving each name to the binding number the
+/// layout recorded for it — values may be given in any order and may
+/// omit entries (the backend validates completeness). An unknown or
+/// duplicated name aborts: a name the layout never declared is a
+/// programmer error, not a device failure (same style as a schema
+/// `pack` mismatch). The declared binding's kind is not cross-checked
+/// against the layout entry (the `@gpu` handles expose no getters to
+/// do so); the backend validates the assembled group.
+pub fn create_bind_group_named(
+  device : @gpu.GpuDevice,
+  named : NamedLayout,
+  values : Array[(String, DeclaredBinding)],
+  label~ : String = "",
+) -> @gpu.GpuBindGroup raise @gpu.GpuError {
+  let seen : Array[String] = []
+  let group_entries : Array[@gpu.BindGroupEntry] = []
+  for (name, decl) in values {
+    if seen.contains(name) {
+      abort(
+        "TypeGpu declare create_bind_group_named: duplicate value " +
+        "for entry \"\{name}\"",
+      )
+    }
+    seen.push(name)
+    match named.names.get(name) {
+      Some(binding) => group_entries.push(group_entry_for(binding, decl))
+      None =>
+        abort(
+          "TypeGpu declare create_bind_group_named: no entry named " +
+          "\"\{name}\" in this NamedLayout",
+        )
+    }
+  }
+  device.create_bind_group(named.layout, group_entries[:], label~)
+}
+
+///|
+/// Address space a raw buffer usage bitmask packs against: storage
+/// buffers use storage strides/minimums, everything else (uniform,
+/// vertex, ...) uses uniform strides/minimums.
+fn space_for_usages(usages : UInt32) -> AddressSpace {
+  if (usages & @gpu.BUFFER_USAGE_STORAGE) != 0U {
+    Storage
+  } else {
+    Uniform
+  }
+}
+
+///|
+/// `buffer_size` for a raw usage bitmask: the storage minimum (4)
+/// when the STORAGE bit is set, the uniform minimum (16) otherwise.
+pub fn buffer_size_for_usages(layout : Layout, usages : UInt32) -> Int32 {
+  buffer_size(layout, space=space_for_usages(usages))
+}
+
+///|
+/// Create a buffer holding `value` packed per `layout` with exactly
+/// the caller's `usages` bits — plus `COPY_DST`, which the initial
+/// upload (`write`) requires and is therefore always OR-ed in. The
+/// packing space (and thus the size) follows `buffer_size_for_usages`:
+/// STORAGE bit set packs as storage, otherwise as uniform. Prefer
+/// `create_uniform_buffer`/`create_storage_buffer` for the common
+/// cases; this is the escape hatch for vertex/index/indirect buffers
+/// and multi-usage buffers.
+pub fn create_buffer2(
+  device : @gpu.GpuDevice,
+  layout : Layout,
+  value : Value,
+  usages : UInt32,
+  label~ : String = "",
+) -> @gpu.GpuBuffer raise @gpu.GpuError {
+  let bytes = buffer_bytes(layout, value, space=space_for_usages(usages))
+  let buf = device.create_buffer(
+    size=bytes.length().to_uint64(),
+    usage=usages | @gpu.BUFFER_USAGE_COPY_DST,
+    label~,
+  )
+  buf.write(bytes[:])
+  buf
+}
+
+///|
+/// Wrap `buffer` as a uniform `DeclaredBinding` over `layout`.
+pub fn as_uniform_binding(
+  buffer : @gpu.GpuBuffer,
+  layout : Layout,
+) -> DeclaredBinding {
+  UniformBuffer(buffer, layout)
+}
+
+///|
+/// Wrap `buffer` as a writable-storage `DeclaredBinding` over `layout`.
+pub fn as_storage_binding(
+  buffer : @gpu.GpuBuffer,
+  layout : Layout,
+) -> DeclaredBinding {
+  StorageBuffer(buffer, layout)
+}
+
+///|
+/// Wrap `buffer` as a read-only-storage `DeclaredBinding` over
+/// `layout` (bind-group-layout entry `ReadOnlyStorage`).
+pub fn as_readonly_storage_binding(
+  buffer : @gpu.GpuBuffer,
+  layout : Layout,
+) -> DeclaredBinding {
+  ReadonlyStorageBuffer(buffer, layout)
+}
+
+///|
+/// Create a 2D texture (dimension/depth/view-formats overridable)
+/// with `Int` dimensions clamped to at least 1. Defaults mirror a
+/// sampled, uploadable texture: usage `TEXTURE_BINDING | COPY_DST`,
+/// one mip level, one sample. `usages` is the raw
+/// `GPUTextureUsage` bitmask (there is no `@gpu` usage enum; see the
+/// `TEXTURE_USAGE_*` constants). Mirrors TypeGPU's
+/// `root.createTexture({...})` + `texture.$usage('sampled')` subset
+/// expressible over `@gpu.GpuDevice::create_texture`.
+pub fn create_texture2(
+  device : @gpu.GpuDevice,
+  width : Int32,
+  height : Int32,
+  format : @gpu.TextureFormat,
+  usages~ : UInt32 = @gpu.TEXTURE_USAGE_TEXTURE_BINDING |
+    @gpu.TEXTURE_USAGE_COPY_DST,
+  mip_level_count~ : Int32 = 1,
+  sample_count~ : Int32 = 1,
+  depth_or_array_layers~ : Int32 = 1,
+  dimension~ : @gpu.TextureDimension = @gpu.TextureDimension::D2,
+  view_formats~ : Array[@gpu.TextureFormat] = [],
+  label~ : String = "",
+) -> @gpu.GpuTexture raise @gpu.GpuError {
+  device.create_texture(
+    width=width.max(1).reinterpret_as_uint(),
+    height=height.max(1).reinterpret_as_uint(),
+    format~,
+    usage=usages,
+    depth_or_array_layers=depth_or_array_layers.max(1).reinterpret_as_uint(),
+    dimension~,
+    mip_level_count=mip_level_count.max(1).reinterpret_as_uint(),
+    sample_count=sample_count.max(1).reinterpret_as_uint(),
+    view_formats=view_formats[:],
+    label~,
+  )
+}
+
+///|
+/// Sampler creation properties, mirroring the labeled parameters of
+/// `@gpu.GpuDevice::create_sampler` (whose defaults this type's
+/// `SamplerProps::new` repeats). `compare` is the typed
+/// `@gpu.CompareFunction?` (the `@gpu` parameter is already typed —
+/// no string parsing needed); `label` defaults to `""`.
+pub(all) struct SamplerProps {
+  address_mode_u : @gpu.AddressMode
+  address_mode_v : @gpu.AddressMode
+  address_mode_w : @gpu.AddressMode
+  mag_filter : @gpu.FilterMode
+  min_filter : @gpu.FilterMode
+  mipmap_filter : @gpu.MipmapFilterMode
+  lod_min_clamp : Float
+  lod_max_clamp : Float
+  compare : @gpu.CompareFunction?
+  max_anisotropy : UInt32
+  label : String
+}
+
+///|
+/// Sampler properties with `@gpu.create_sampler` defaults
+/// (clamp-to-edge, nearest everywhere, LOD clamp [0, 32], no
+/// comparison, anisotropy 1).
+pub fn SamplerProps::new(
+  address_mode_u~ : @gpu.AddressMode = @gpu.AddressMode::ClampToEdge,
+  address_mode_v~ : @gpu.AddressMode = @gpu.AddressMode::ClampToEdge,
+  address_mode_w~ : @gpu.AddressMode = @gpu.AddressMode::ClampToEdge,
+  mag_filter~ : @gpu.FilterMode = @gpu.FilterMode::Nearest,
+  min_filter~ : @gpu.FilterMode = @gpu.FilterMode::Nearest,
+  mipmap_filter~ : @gpu.MipmapFilterMode = @gpu.MipmapFilterMode::Nearest,
+  lod_min_clamp~ : Float = 0.0,
+  lod_max_clamp~ : Float = 32.0,
+  compare? : @gpu.CompareFunction,
+  max_anisotropy~ : UInt32 = 1U,
+  label~ : String = "",
+) -> SamplerProps {
+  {
+    address_mode_u,
+    address_mode_v,
+    address_mode_w,
+    mag_filter,
+    min_filter,
+    mipmap_filter,
+    lod_min_clamp,
+    lod_max_clamp,
+    compare,
+    max_anisotropy,
+    label,
+  }
+}
+
+///|
+/// Default sampler properties (see `SamplerProps::new`).
+pub fn default_sampler_props() -> SamplerProps {
+  SamplerProps::new()
+}
+
+///|
+/// Create a sampler from `props` via `@gpu.GpuDevice::create_sampler`.
+fn create_sampler_with_compare(
+  device : @gpu.GpuDevice,
+  props : SamplerProps,
+  compare : @gpu.CompareFunction?,
+) -> @gpu.GpuSampler raise @gpu.GpuError {
+  device.create_sampler(
+    address_mode_u=props.address_mode_u,
+    address_mode_v=props.address_mode_v,
+    address_mode_w=props.address_mode_w,
+    mag_filter=props.mag_filter,
+    min_filter=props.min_filter,
+    mipmap_filter=props.mipmap_filter,
+    lod_min_clamp=props.lod_min_clamp,
+    lod_max_clamp=props.lod_max_clamp,
+    compare?,
+    max_anisotropy=props.max_anisotropy,
+    label=props.label,
+  )
+}
+
+///|
+/// Create a (filtering) sampler from `props`; mirrors TypeGPU's
+/// `createSampler(props)`.
+pub fn create_sampler2(
+  device : @gpu.GpuDevice,
+  props : SamplerProps,
+) -> @gpu.GpuSampler raise @gpu.GpuError {
+  create_sampler_with_compare(device, props, props.compare)
+}
+
+///|
+/// Create a comparison sampler from `props` (for use with
+/// `DeclaredBinding::ComparisonSampler`): when `props.compare` is
+/// `None`, `LessEqual` is assumed. Mirrors TypeGPU's
+/// `createComparisonSampler(props)`.
+pub fn create_comparison_sampler2(
+  device : @gpu.GpuDevice,
+  props : SamplerProps,
+) -> @gpu.GpuSampler raise @gpu.GpuError {
+  let compare = match props.compare {
+    Some(c) => c
+    None => @gpu.CompareFunction::LessEqual
+  }
+  create_sampler_with_compare(device, props, Some(compare))
+}
+
+///|
+/// One vertex attribute derived from a schema layout: which buffer
+/// slot it lives in (always 0 here — one buffer per layout), its
+/// `@gpu` vertex format, its packed byte offset within a vertex,
+/// and its shader location (sequential from 0; matrices consume one
+/// location per column).
+pub(all) struct VertexAttrib {
+  buffer_slot : UInt32
+  format : @gpu.VertexFormat
+  offset : UInt32
+  shader_location : UInt32
+}
+
+///|
+/// A derived vertex buffer layout: packed `stride` (bytes per
+/// vertex, no alignment padding — vertex buffers are packed),
+/// `step_mode`, and the per-field attributes.
+pub(all) struct VertexLayoutInfo {
+  stride : UInt32
+  step_mode : @gpu.VertexStepMode
+  attribs : Array[VertexAttrib]
+}
+
+///|
+fn push_vertex_attrib(
+  attribs : Array[VertexAttrib],
+  format : @gpu.VertexFormat,
+  offset : Int32,
+  location : Int32,
+) -> Unit {
+  attribs.push({
+    buffer_slot: 0U,
+    format,
+    offset: offset.reinterpret_as_uint(),
+    shader_location: location.reinterpret_as_uint(),
+  })
+}
+
+///|
+/// Append the attribs for `fields` packed back-to-back starting at
+/// `offset`/`location`; returns the next free offset/location.
+fn append_vertex_fields(
+  fields : Array[(String, Layout)],
+  attribs : Array[VertexAttrib],
+  offset : Int32,
+  location : Int32,
+) -> (Int32, Int32) {
+  let mut cur_offset = offset
+  let mut cur_location = location
+  for (_, field_layout) in fields {
+    let (next_offset, next_location) = append_vertex_attribs(
+      field_layout, attribs, cur_offset, cur_location,
+    )
+    cur_offset = next_offset
+    cur_location = next_location
+  }
+  (cur_offset, cur_location)
+}
+
+///|
+/// Append attribs for one layout packed at `offset`/`location`;
+/// returns the next free offset/location. Matrices expand to one
+/// `vecN` attribute per column, packed back-to-back (for `Mat3f`
+/// that is stride-12 columns — *not* the 16-byte column stride
+/// `pack` uses in host-shareable buffers; vertex data is authored
+/// packed here). `Aligned` is ignored (vertex buffers are packed,
+/// no alignment padding); `Sized(n, x)` advances the offset by at
+/// least `n`. Array/disarray fields abort: vertex attributes are
+/// per-field scalars/vectors/matrices (a whole `ArrayOf(StructOf)`
+/// layout is handled by `vertex_layout_for`).
+fn append_vertex_attribs(
+  layout : Layout,
+  attribs : Array[VertexAttrib],
+  offset : Int32,
+  location : Int32,
+) -> (Int32, Int32) {
+  match layout {
+    F32 => {
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Float32, offset, location)
+      (offset + 4, location + 1)
+    }
+    I32 => {
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32, offset, location)
+      (offset + 4, location + 1)
+    }
+    U32 | Bool => {
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32, offset, location)
+      (offset + 4, location + 1)
+    }
+    F16 =>
+      abort(
+        "TypeGpu declare vertex_layout_for: scalar f16 has no " +
+        "@gpu.VertexFormat (only Float16x2/Float16x4 exist)",
+      )
+    Vec2f => {
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Float32x2,
+        offset,
+        location,
+      )
+      (offset + 8, location + 1)
+    }
+    Vec3f => {
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Float32x3,
+        offset,
+        location,
+      )
+      (offset + 12, location + 1)
+    }
+    Vec4f => {
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Float32x4,
+        offset,
+        location,
+      )
+      (offset + 16, location + 1)
+    }
+    Vec2i => {
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32x2, offset, location)
+      (offset + 8, location + 1)
+    }
+    Vec3i => {
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32x3, offset, location)
+      (offset + 12, location + 1)
+    }
+    Vec4i => {
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32x4, offset, location)
+      (offset + 16, location + 1)
+    }
+    Vec2u => {
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32x2, offset, location)
+      (offset + 8, location + 1)
+    }
+    Vec3u => {
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32x3, offset, location)
+      (offset + 12, location + 1)
+    }
+    Vec4u => {
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32x4, offset, location)
+      (offset + 16, location + 1)
+    }
+    Vec2h => {
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Float16x2,
+        offset,
+        location,
+      )
+      (offset + 4, location + 1)
+    }
+    Vec3h =>
+      abort(
+        "TypeGpu declare vertex_layout_for: vec3<f16> has no " +
+        "@gpu.VertexFormat (no Float16x3 variant)",
+      )
+    Vec4h => {
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Float16x4,
+        offset,
+        location,
+      )
+      (offset + 8, location + 1)
+    }
+    Mat2f => {
+      for i in 0..<2 {
+        push_vertex_attrib(
+          attribs,
+          @gpu.VertexFormat::Float32x2,
+          offset + i * 8,
+          location + i,
+        )
+      }
+      (offset + 16, location + 2)
+    }
+    Mat3f => {
+      for i in 0..<3 {
+        push_vertex_attrib(
+          attribs,
+          @gpu.VertexFormat::Float32x3,
+          offset + i * 12,
+          location + i,
+        )
+      }
+      (offset + 36, location + 3)
+    }
+    Mat4f => {
+      for i in 0..<4 {
+        push_vertex_attrib(
+          attribs,
+          @gpu.VertexFormat::Float32x4,
+          offset + i * 16,
+          location + i,
+        )
+      }
+      (offset + 64, location + 4)
+    }
+    StructOf(_, fields) =>
+      append_vertex_fields(fields, attribs, offset, location)
+    UnstructOf(fields) =>
+      append_vertex_fields(fields, attribs, offset, location)
+    Aligned(_, inner) => append_vertex_attribs(inner, attribs, offset, location)
+    Sized(n, inner) => {
+      let (end, next_location) = append_vertex_attribs(
+        inner, attribs, offset, location,
+      )
+      (end.max(offset + n.max(0)), next_location)
+    }
+    ArrayOf(_, _) =>
+      abort(
+        "TypeGpu declare vertex_layout_for: array fields are not " +
+        "supported (only a top-level ArrayOf(StructOf) layout is)",
+      )
+    DisarrayOf(_, _) =>
+      abort(
+        "TypeGpu declare vertex_layout_for: disarray fields are " +
+        "not supported (only a top-level DisarrayOf(StructOf) layout is)",
+      )
+  }
+}
+
+///|
+/// Assemble a `VertexLayoutInfo` from collected attribs.
+fn make_vertex_info(
+  attribs : Array[VertexAttrib],
+  stride_end : Int32,
+  step_mode : @gpu.VertexStepMode,
+) -> VertexLayoutInfo {
+  { stride: stride_end.reinterpret_as_uint(), step_mode, attribs, }
+}
+
+///|
+/// Derive a packed vertex layout for `layout` (pure, no device):
+/// struct fields (including nested structs/`UnstructOf`) become
+/// sequential attributes at packed offsets with sequential shader
+/// locations; a plain scalar/vector layout is a single attribute;
+/// a top-level `ArrayOf(StructOf)`/`DisarrayOf(StructOf)` treats
+/// the element fields as attributes with `stride` = packed element
+/// size (the upstream `schemaForCount` shape). `Aligned` wrappers
+/// are ignored (packed vertex data has no alignment padding).
+/// Unsupported shapes abort with a message (see
+/// `append_vertex_attribs`).
+pub fn vertex_layout_for(
+  layout : Layout,
+  step_mode~ : @gpu.VertexStepMode = @gpu.VertexStepMode::Vertex,
+) -> VertexLayoutInfo {
+  match layout {
+    Aligned(_, inner) => vertex_layout_for(inner, step_mode~)
+    Sized(_, inner) => vertex_layout_for(inner, step_mode~)
+    ArrayOf(StructOf(_, fields), _) => {
+      let attribs : Array[VertexAttrib] = []
+      let (end, _) = append_vertex_fields(fields, attribs, 0, 0)
+      make_vertex_info(attribs, end, step_mode)
+    }
+    DisarrayOf(StructOf(_, fields), _) => {
+      let attribs : Array[VertexAttrib] = []
+      let (end, _) = append_vertex_fields(fields, attribs, 0, 0)
+      make_vertex_info(attribs, end, step_mode)
+    }
+    ArrayOf(_, _) =>
+      abort(
+        "TypeGpu declare vertex_layout_for: ArrayOf is only " +
+        "supported with a StructOf element",
+      )
+    DisarrayOf(_, _) =>
+      abort(
+        "TypeGpu declare vertex_layout_for: DisarrayOf is only " +
+        "supported with a StructOf element",
+      )
+    _ => {
+      let attribs : Array[VertexAttrib] = []
+      let (end, _) = append_vertex_attribs(layout, attribs, 0, 0)
+      make_vertex_info(attribs, end, step_mode)
+    }
+  }
+}
+
+///|
+/// Convert a derived `VertexLayoutInfo` to the `@gpu` descriptor
+/// `create_render_pipeline(vertex_buffers=...)` consumes (single
+/// buffer slot 0).
+pub fn vertex_buffer_layout(info : VertexLayoutInfo) -> @gpu.VertexBufferLayout {
+  {
+    array_stride: info.stride.to_uint64(),
+    step_mode: info.step_mode,
+    attributes: info.attribs.map(fn(a) {
+      {
+        format: a.format,
+        offset: a.offset.to_uint64(),
+        shader_location: a.shader_location,
+      }
+    }),
+  }
+}
+
+///|
+/// Round `v` up to a multiple of `align` (align <= 0 means 1);
+/// local mirror of `schema.mbt`'s private `round_up`.
+fn decl_round_up(v : Int32, align : Int32) -> Int32 {
+  let a = if align <= 0 { 1 } else { align }
+  (v + a - 1) / a * a
+}
+
+///|
+/// WGSL alignment of `layout` in `space` (upstream `d.alignmentOf`
+/// equivalent), delegating to `schema.mbt`'s public `align_of`.
+pub fn alignment_of(layout : Layout, space : AddressSpace) -> Int32 {
+  align_of(layout, space)
+}
+
+///|
+/// Size of `layout` packed back-to-back with no container padding —
+/// a local mirror of `schema.mbt`'s private `packed_size_of`
+/// (regular structs contribute their unrounded end offset via
+/// `field_offsets` + last-field `size_of`; `Aligned` rounds up to
+/// its effective alignment; `Sized` is `max(n, packed(inner))`;
+/// everything else is `size_of`).
+fn decl_packed_size(layout : Layout, space : AddressSpace) -> Int32 {
+  match layout {
+    StructOf(_, fields) =>
+      if fields.length() == 0 {
+        0
+      } else {
+        let offsets = field_offsets(fields, space)
+        let last = fields.length() - 1
+        offsets[last] + size_of(fields[last].1, space)
+      }
+    UnstructOf(fields) => {
+      let mut total = 0
+      for (_, f) in fields {
+        total += decl_packed_size(f, space)
+      }
+      total
+    }
+    DisarrayOf(elem, count) => decl_packed_size(elem, space) * count.max(0)
+    Aligned(_, inner) =>
+      decl_round_up(decl_packed_size(inner, space), align_of(layout, space))
+    Sized(n, inner) => n.max(decl_packed_size(inner, space))
+    _ => size_of(layout, space)
+  }
+}
+
+///|
+/// Whether `layout` packs with no padding anywhere in `space`
+/// (upstream `d.isContiguous` equivalent, as defined here):
+/// - leaves are contiguous except the `vec3*` forms and `Mat3f`,
+///   whose WGSL slot is padded to their 16-byte alignment/column
+///   stride (packed component bytes < footprint);
+/// - `ArrayOf` is contiguous when its element is and the element
+///   stride (`stride_of`) equals the packed element size (uniform
+///   arrays of scalars fail this: 16-byte stride);
+/// - `DisarrayOf`/`UnstructOf` are packed by construction, so they
+///   are contiguous exactly when their elements/fields are;
+/// - `StructOf` is contiguous when every field is, each field sits
+///   at its packed prefix offset (`field_offsets` introduces no
+///   padding), and the packed total reaches `size_of` (no trailing
+///   round-up padding);
+/// - `Aligned`/`Sized` defer to the inner layout plus their own
+///   packed-vs-`size_of` agreement.
+pub fn is_contiguous(layout : Layout, space : AddressSpace) -> Bool {
+  match layout {
+    F32 | I32 | U32 | Bool | F16 => true
+    Vec2f | Vec4f | Vec2i | Vec4i | Vec2u | Vec4u | Vec2h | Vec4h => true
+    Vec3f | Vec3i | Vec3u | Vec3h => false
+    Mat2f | Mat4f => true
+    Mat3f => false
+    ArrayOf(elem, count) =>
+      if count <= 0 {
+        true
+      } else {
+        is_contiguous(elem, space) &&
+        stride_of(layout, space) == decl_packed_size(elem, space)
+      }
+    DisarrayOf(elem, count) =>
+      if count <= 0 {
+        true
+      } else {
+        is_contiguous(elem, space)
+      }
+    StructOf(_, fields) => {
+      let offsets = field_offsets(fields, space)
+      let mut expected = 0
+      let mut ok = true
+      for i in 0..<fields.length() {
+        if offsets[i] != expected || !is_contiguous(fields[i].1, space) {
+          ok = false
+        }
+        expected += decl_packed_size(fields[i].1, space)
+      }
+      ok && expected == size_of(layout, space)
+    }
+    UnstructOf(fields) => {
+      let mut ok = true
+      for (_, f) in fields {
+        if !is_contiguous(f, space) {
+          ok = false
+        }
+      }
+      ok
+    }
+    Aligned(_, inner) =>
+      is_contiguous(inner, space) &&
+      decl_packed_size(layout, space) == size_of(layout, space)
+    Sized(_, inner) =>
+      is_contiguous(inner, space) &&
+      decl_packed_size(layout, space) == size_of(layout, space)
+  }
+}
+
+///|
+/// Bytes from the start of `layout` until the first padding gap in
+/// depth-first field order (upstream
+/// `d.getLongestContiguousPrefix` equivalent, as defined here):
+/// leaves report their packed size (`Vec3*` their component bytes,
+/// `Mat3f` its first column's 12 bytes); arrays report the first
+/// element's prefix when the element is not fully packed or the
+/// element stride leaves a gap before the second element, else
+/// `count * packed(elem)`; structs walk `field_offsets` against
+/// packed prefixes and stop at the first offset gap or inner
+/// prefix end; `UnstructOf` walks packed prefixes likewise.
+pub fn longest_contiguous_prefix(
+  layout : Layout,
+  space : AddressSpace,
+) -> Int32 {
+  match layout {
+    Mat3f => 12
+    ArrayOf(elem, count) =>
+      if count <= 0 {
+        0
+      } else {
+        let packed_elem = decl_packed_size(elem, space)
+        let prefix = longest_contiguous_prefix(elem, space)
+        if prefix < packed_elem {
+          prefix
+        } else if stride_of(layout, space) != packed_elem {
+          packed_elem
+        } else {
+          packed_elem * count
+        }
+      }
+    DisarrayOf(elem, count) =>
+      if count <= 0 {
+        0
+      } else {
+        let packed_elem = decl_packed_size(elem, space)
+        let prefix = longest_contiguous_prefix(elem, space)
+        if prefix < packed_elem {
+          prefix
+        } else {
+          packed_elem * count
+        }
+      }
+    StructOf(_, fields) => {
+      let offsets = field_offsets(fields, space)
+      let mut expected = 0
+      for i in 0..<fields.length() {
+        if offsets[i] != expected {
+          return expected
+        }
+        let packed_field = decl_packed_size(fields[i].1, space)
+        let prefix = longest_contiguous_prefix(fields[i].1, space)
+        if prefix < packed_field {
+          return expected + prefix
+        }
+        expected += packed_field
+      }
+      expected
+    }
+    UnstructOf(fields) => {
+      let mut expected = 0
+      for (_, f) in fields {
+        let packed_field = decl_packed_size(f, space)
+        let prefix = longest_contiguous_prefix(f, space)
+        if prefix < packed_field {
+          return expected + prefix
+        }
+        expected += packed_field
+      }
+      expected
+    }
+    Aligned(_, inner) => longest_contiguous_prefix(inner, space)
+    Sized(_, inner) => longest_contiguous_prefix(inner, space)
+    _ => decl_packed_size(layout, space)
+  }
+}
+
+///|
+/// Read 4 little-endian bytes at `offset` as `UInt32`; aborts when
+/// the range falls outside `bytes`.
+fn decl_read_u32_at(bytes : Bytes, offset : Int32) -> UInt32 {
+  if offset < 0 || offset + 4 > bytes.length() {
+    abort(
+      "TypeGpu declare unpack: cannot read 4 bytes at offset " +
+      "\{offset} from a \{bytes.length()}-byte buffer",
+    )
+  }
+  bytes[offset].to_uint() |
+  (bytes[offset + 1].to_uint() << 8) |
+  (bytes[offset + 2].to_uint() << 16) |
+  (bytes[offset + 3].to_uint() << 24)
+}
+
+///|
+/// Signed counterpart of `decl_read_u32_at`.
+fn decl_read_i32_at(bytes : Bytes, offset : Int32) -> Int32 {
+  decl_read_u32_at(bytes, offset).reinterpret_as_int()
+}
+
+///|
+/// Read 2 little-endian bytes at `offset` as `UInt16` bits; aborts
+/// when the range falls outside `bytes`.
+fn decl_read_u16_at(bytes : Bytes, offset : Int32) -> UInt16 {
+  if offset < 0 || offset + 2 > bytes.length() {
+    abort(
+      "TypeGpu declare unpack: cannot read 2 bytes at offset " +
+      "\{offset} from a \{bytes.length()}-byte buffer",
+    )
+  }
+  (bytes[offset].to_uint() | (bytes[offset + 1].to_uint() << 8)).to_uint16()
+}
+
+///|
+/// `f32` at `offset` widened to `Double` (the `ScalarF`/`VecOf`
+/// component carrier) — exact for every f32 value.
+fn decl_read_f64_at(bytes : Bytes, offset : Int32) -> Double {
+  Float::reinterpret_from_uint(decl_read_u32_at(bytes, offset)).to_double()
+}
+
+///|
+/// Decode f16 bits to `Double` via exact f16->f32 widening
+/// (subnormals normalized, infinities/NaN payloads preserved in the
+/// widened f32 bit pattern).
+fn decl_f16_bits_to_double(bits : UInt16) -> Double {
+  let u = bits.to_uint()
+  let sign = (u >> 15) & 1U
+  let exp = ((u >> 10) & 0x1FU).reinterpret_as_int()
+  let frac = u & 0x3FFU
+  let bits32 : UInt32 = if exp == 31 {
+    (sign << 31) | (0xFFU << 23) | (frac << 13)
+  } else if exp == 0 {
+    if frac == 0U {
+      sign << 31
+    } else {
+      let mut e = -14
+      let mut f = frac
+      while (f & 0x400U) == 0U {
+        f = f << 1
+        e -= 1
+      }
+      (sign << 31) |
+      ((e + 127).reinterpret_as_uint() << 23) |
+      ((f & 0x3FFU) << 13)
+    }
+  } else {
+    (sign << 31) | ((exp + 112).reinterpret_as_uint() << 23) | (frac << 13)
+  }
+  Float::reinterpret_from_uint(bits32).to_double()
+}
+
+///|
+/// `n` consecutive f32 components at `offset` as a `VecOf`.
+fn decl_read_vec_f(bytes : Bytes, offset : Int32, n : Int32) -> Value {
+  let xs : Array[Double] = []
+  for i in 0..<n {
+    xs.push(decl_read_f64_at(bytes, offset + i * 4))
+  }
+  VecOf(xs)
+}
+
+///|
+/// `n` consecutive i32 components at `offset` as a `VecOf` of
+/// doubles (exact: f64 represents every i32).
+fn decl_read_vec_i(bytes : Bytes, offset : Int32, n : Int32) -> Value {
+  let xs : Array[Double] = []
+  for i in 0..<n {
+    xs.push(decl_read_i32_at(bytes, offset + i * 4).to_double())
+  }
+  VecOf(xs)
+}
+
+///|
+/// `n` consecutive u32 components at `offset` as a `VecOf` of
+/// doubles (exact: f64 represents every u32).
+fn decl_read_vec_u(bytes : Bytes, offset : Int32, n : Int32) -> Value {
+  let xs : Array[Double] = []
+  for i in 0..<n {
+    xs.push(decl_read_u32_at(bytes, offset + i * 4).to_double())
+  }
+  VecOf(xs)
+}
+
+///|
+/// `n` consecutive f16 components at `offset` as a `VecOf` of
+/// widened doubles.
+fn decl_read_vec_h(bytes : Bytes, offset : Int32, n : Int32) -> Value {
+  let xs : Array[Double] = []
+  for i in 0..<n {
+    xs.push(decl_f16_bits_to_double(decl_read_u16_at(bytes, offset + i * 2)))
+  }
+  VecOf(xs)
+}
+
+///|
+/// Read the value of `layout` at byte `offset` of `bytes` in
+/// `space` (the inverse of `schema.pack_into`): struct fields at
+/// `field_offsets`, array elements at `stride_of`, disarray elements
+/// at their packed size, `Mat3f` columns at their 16-byte stride,
+/// `Aligned`/`Sized` transparent to their inner layout. `F16`
+/// reads back as raw `ScalarH` bits (exact for any payload);
+/// `f16` vectors read back as widened `VecOf` doubles. Reading
+/// past the end of `bytes` aborts.
+fn decl_unpack_at(
+  layout : Layout,
+  space : AddressSpace,
+  bytes : Bytes,
+  offset : Int32,
+) -> Value {
+  match layout {
+    F32 => ScalarF(decl_read_f64_at(bytes, offset))
+    I32 => ScalarI(decl_read_i32_at(bytes, offset).to_int64())
+    U32 => ScalarU(decl_read_u32_at(bytes, offset))
+    Bool => ScalarB(decl_read_u32_at(bytes, offset) != 0U)
+    F16 => ScalarH(decl_read_u16_at(bytes, offset))
+    Vec2f => decl_read_vec_f(bytes, offset, 2)
+    Vec3f => decl_read_vec_f(bytes, offset, 3)
+    Vec4f => decl_read_vec_f(bytes, offset, 4)
+    Vec2i => decl_read_vec_i(bytes, offset, 2)
+    Vec3i => decl_read_vec_i(bytes, offset, 3)
+    Vec4i => decl_read_vec_i(bytes, offset, 4)
+    Vec2u => decl_read_vec_u(bytes, offset, 2)
+    Vec3u => decl_read_vec_u(bytes, offset, 3)
+    Vec4u => decl_read_vec_u(bytes, offset, 4)
+    Vec2h => decl_read_vec_h(bytes, offset, 2)
+    Vec3h => decl_read_vec_h(bytes, offset, 3)
+    Vec4h => decl_read_vec_h(bytes, offset, 4)
+    Mat2f => decl_read_vec_f(bytes, offset, 4)
+    Mat3f => {
+      let xs : Array[Double] = []
+      for c in 0..<3 {
+        let base = offset + c * 16
+        xs.push(decl_read_f64_at(bytes, base))
+        xs.push(decl_read_f64_at(bytes, base + 4))
+        xs.push(decl_read_f64_at(bytes, base + 8))
+      }
+      VecOf(xs)
+    }
+    Mat4f => decl_read_vec_f(bytes, offset, 16)
+    ArrayOf(elem, count) => {
+      let stride = stride_of(layout, space)
+      let items : Array[Value] = []
+      for i in 0..<count.max(0) {
+        items.push(decl_unpack_at(elem, space, bytes, offset + i * stride))
+      }
+      ElemsOf(items)
+    }
+    DisarrayOf(elem, count) => {
+      let stride = decl_packed_size(elem, space)
+      let items : Array[Value] = []
+      for i in 0..<count.max(0) {
+        items.push(decl_unpack_at(elem, space, bytes, offset + i * stride))
+      }
+      ElemsOf(items)
+    }
+    StructOf(_, fields) => {
+      let offsets = field_offsets(fields, space)
+      let values : Array[Value] = []
+      for i in 0..<fields.length() {
+        values.push(
+          decl_unpack_at(fields[i].1, space, bytes, offset + offsets[i]),
+        )
+      }
+      FieldsOf(values)
+    }
+    UnstructOf(fields) => {
+      let values : Array[Value] = []
+      let mut cur = offset
+      for (_, f) in fields {
+        values.push(decl_unpack_at(f, space, bytes, cur))
+        cur += decl_packed_size(f, space)
+      }
+      FieldsOf(values)
+    }
+    Aligned(_, inner) => decl_unpack_at(inner, space, bytes, offset)
+    Sized(_, inner) => decl_unpack_at(inner, space, bytes, offset)
+  }
+}
+
+///|
+/// Inverse of `pack`: read a `layout` value from `bytes` in `space`
+/// (upstream `readFromArrayBuffer` equivalent). Bytes beyond the
+/// layout's size are ignored; padding bytes are skipped via
+/// `field_offsets`/strides. Reading past the end of `bytes` aborts.
+pub fn unpack(layout : Layout, space : AddressSpace, bytes : Bytes) -> Value {
+  decl_unpack_at(layout, space, bytes, 0)
+}
+
+///|
+/// Produce a zero-filled buffer of `buffer_size(layout, space)` with
+/// the named top-level struct fields in `patch` written at their
+/// `field_offsets` (upstream `patchArrayBuffer` equivalent, flat
+/// form): only direct `StructOf` fields are addressable — nested
+/// paths are not supported — an unknown field name aborts, a field
+/// whose `size_of` footprint extends past the buffer aborts, and a
+/// repeated name overwrites the earlier value. Unpatched fields and
+/// all padding stay zero.
+pub fn patch_bytes(
+  layout : Layout,
+  space : AddressSpace,
+  patch : Array[(String, Value)],
+) -> Bytes {
+  match layout {
+    StructOf(_, fields) => {
+      let target = buffer_size(layout, space~)
+      let out = FixedArray::make(target, b'\x00')
+      let offsets = field_offsets(fields, space)
+      for (name, value) in patch {
+        let mut found = false
+        let mut found_offset = 0
+        let mut found_layout : Layout = F32
+        for i in 0..<fields.length() {
+          if fields[i].0 == name && !found {
+            found = true
+            found_offset = offsets[i]
+            found_layout = fields[i].1
+          }
+        }
+        if !found {
+          abort(
+            "TypeGpu declare patch_bytes: no field named \"\{name}\" " +
+            "in struct layout",
+          )
+        }
+        let packed = pack(found_layout, value, space~)
+        let footprint = size_of(found_layout, space).min(packed.length())
+        if found_offset + footprint > target {
+          abort(
+            "TypeGpu declare patch_bytes: field \"\{name}\" at " +
+            "offset \{found_offset} with footprint \{footprint} " +
+            "extends past the \{target}-byte buffer",
+          )
+        }
+        for j in 0..<footprint {
+          out[found_offset + j] = packed[j]
+        }
+      }
+      Bytes::makei(target, i => out[i])
+    }
+    _ =>
+      abort(
+        "TypeGpu declare patch_bytes: layout must be StructOf " +
+        "(named top-level fields only; nested paths are not supported)",
+      )
+  }
 }

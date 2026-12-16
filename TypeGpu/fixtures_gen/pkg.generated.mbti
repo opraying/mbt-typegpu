@@ -26,7 +26,17 @@ pub let tsrs_array_forof_f_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_array_forof_g_gpu_fn : @TypeGpu.GpuFn
 
+pub let tsrs_arrow_add_scaled_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_arrow_control_scale_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_arrow_halve_gpu_fn : @TypeGpu.GpuFn
+
 pub let tsrs_coalesce_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_entries_fs_main_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_entries_vs_main_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_externals_f_gpu_fn : @TypeGpu.GpuFn
 

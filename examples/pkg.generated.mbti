@@ -2,10 +2,15 @@
 package "opraying/typegpu/examples"
 
 import {
+  "moonbitlang/core/builtin",
   "opraying/typegpu/TypeGpu",
 }
 
 // Values
+pub let boid_pos : Array[Double]
+
+pub let boid_vel : Array[Double]
+
 pub fn holt_reveal_angular(Double, Double, Double, Double, Double, Double, Double) -> Double
 
 pub let holt_reveal_angular_holt_reveal_angular_gpu_fn : @TypeGpu.GpuFn
@@ -18,6 +23,20 @@ pub fn holt_warp_bulge(Double, Double, Double, Double, Double, Double, Double, D
 
 pub let holt_warp_bulge_holt_warp_bulge_gpu_fn : @TypeGpu.GpuFn
 
+pub let mat_a : Array[Double]
+
+pub let mat_b : Array[Double]
+
+pub let mat_out : Array[Double]
+
+pub let next_pos : Array[Double]
+
+pub let next_vel : Array[Double]
+
+pub fn workbench_boids_step(Vec3u, Int32, Int32, Double, Double, Double, Double, Double, Double, Double, Double) -> Unit
+
+pub let workbench_boids_step_workbench_boids_step_gpu_fn : @TypeGpu.GpuFn
+
 pub fn workbench_circles(Double, Double, Double, Double, Double, Double) -> Double
 
 pub let workbench_circles_workbench_circles_gpu_fn : @TypeGpu.GpuFn
@@ -26,9 +45,21 @@ pub fn workbench_disco(Double, Double, Double, Double) -> Double
 
 pub let workbench_disco_workbench_disco_gpu_fn : @TypeGpu.GpuFn
 
+pub fn workbench_matmul(Vec3u, Int32, Int32, Int32) -> Unit
+
+pub let workbench_matmul_workbench_matmul_gpu_fn : @TypeGpu.GpuFn
+
 pub fn workbench_noise(Double, Double, Double, Double) -> Double
 
 pub let workbench_noise_workbench_noise_gpu_fn : @TypeGpu.GpuFn
+
+pub fn workbench_raymarch(Double, Double, Double, Double) -> Double
+
+pub let workbench_raymarch_workbench_raymarch_gpu_fn : @TypeGpu.GpuFn
+
+pub fn workbench_sdf(Double, Double, Double, Double) -> Double
+
+pub let workbench_sdf_workbench_sdf_gpu_fn : @TypeGpu.GpuFn
 
 // Errors
 
@@ -39,6 +70,14 @@ pub struct Vec2f {
 }
 pub fn Vec2f::Vec2f(Double, Double) -> Self
 
+pub struct Vec3u {
+  x : UInt32
+  y : UInt32
+  z : UInt32
+}
+pub fn Vec3u::Vec3u(UInt32, UInt32, UInt32) -> Self
+
 // Type aliases
+pub using @builtin {type Array as StorageArray}
 
 // Traits

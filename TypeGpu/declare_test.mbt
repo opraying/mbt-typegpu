@@ -23,8 +23,7 @@ test "declare uniform struct WGSL renames the struct" {
   ) catch {
     err => abort(err.to_string())
   }
-  assert_eq(@TypeGpu.uniform_struct_wgsl("Ignored", @TypeGpu.Layout::F32), "")
-    catch {
+  assert_eq(@TypeGpu.uniform_struct_wgsl("Ignored", @TypeGpu.Layout::F32), "") catch {
     err => abort(err.to_string())
   }
 }
@@ -42,8 +41,7 @@ test "declare storage array WGSL and sizes" {
     err => abort(err.to_string())
   }
   // Negative counts clamp to an empty array.
-  assert_eq(@TypeGpu.size_of(@TypeGpu.f32_array_layout(-3), Storage), 0)
-    catch {
+  assert_eq(@TypeGpu.size_of(@TypeGpu.f32_array_layout(-3), Storage), 0) catch {
     err => abort(err.to_string())
   }
   // Struct wrapping an array field.
@@ -62,8 +60,7 @@ test "declare buffer_size applies the 16-byte uniform minimum" {
   assert_eq(@TypeGpu.buffer_size(@TypeGpu.Layout::F32), 16) catch {
     err => abort(err.to_string())
   }
-  assert_eq(@TypeGpu.buffer_size(@TypeGpu.Layout::F32, space=Storage), 4)
-    catch {
+  assert_eq(@TypeGpu.buffer_size(@TypeGpu.Layout::F32, space=Storage), 4) catch {
     err => abort(err.to_string())
   }
   // Small uniform struct (size_of 8) also pads to 16.

@@ -423,7 +423,9 @@ test "wgsl tail if-expression lowers to branch returns" {
           @TypeGpu.Expr::Var("n"),
           @TypeGpu.Expr::Var("phase"),
         ),
-        @TypeGpu.Stmt::Block([@TypeGpu.Stmt::ExprStmt(@TypeGpu.Expr::Num("0.0"))]),
+        @TypeGpu.Stmt::Block([
+          @TypeGpu.Stmt::ExprStmt(@TypeGpu.Expr::Num("0.0")),
+        ]),
         Some(
           @TypeGpu.Stmt::Block([
             @TypeGpu.Stmt::ExprStmt(@TypeGpu.Expr::Num("1.0")),
@@ -454,7 +456,9 @@ test "wgsl tail if-expression with multi-statement branch returns" {
           @TypeGpu.Expr::Var("x"),
           @TypeGpu.Expr::Num("0.5"),
         ),
-        @TypeGpu.Stmt::Block([@TypeGpu.Stmt::ExprStmt(@TypeGpu.Expr::Num("0.0"))]),
+        @TypeGpu.Stmt::Block([
+          @TypeGpu.Stmt::ExprStmt(@TypeGpu.Expr::Num("0.0")),
+        ]),
         Some(
           @TypeGpu.Stmt::Block([
             @TypeGpu.Stmt::Let("w", false, @TypeGpu.Expr::Num("1.0")),

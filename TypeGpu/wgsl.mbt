@@ -28,30 +28,122 @@ fn type_name(ty : WgslType) -> String {
 }
 
 ///|
+
 ///|
 /// Whether `name` is a WGSL reserved keyword and therefore cannot be
 /// emitted as aplain identifier (e.g. `smooth` is reserved for
 /// interpolation qualifiers — naga rejects `let smooth = ...`).
 fn is_wgsl_reserved(name : String) -> Bool {
   match name {
-    "and" | "or" | "xor" | "do" | "override" | "namespace" | "using" |
-    "opaque" | "require" | "typedef" | "inline" | "noinline" | "smooth" |
-    "flat" | "centroid" | "module" | "alias" | "alignas" | "self" |
-    "super" | "this" | "extends" | "trait" | "unsafe" | "async" |
-    "await" | "cast" | "comp" | "concept" | "const_assert" | "enum" |
-    "export" | "extern" | "fallthrough" | "filter" | "func" | "global" |
-    "goto" | "group" | "import" | "instance" | "interface" | "internal" |
-    "is" | "layout" | "local" | "match" | "mut" | "new" | "nil" | "not" |
-    "null" | "of" | "operator" | "out" | "package" | "patch" | "private" |
-    "protected" | "public" | "ref" | "requires" | "restrict" | "signed" |
-    "some" | "static" | "template" | "throws" | "typeof" | "union" |
-    "unsigned" | "use" | "virtual" | "volatile" | "where" | "yield" |
-    "be32" | "binding_array" | "block" | "case" | "class" | "data" |
-    "default" | "derive" | "final" | "forall" | "friend" | "packed" |
-    "packing" | "property" | "shared" | "type" | "var" | "let" | "fn" |
-    "struct" | "if" | "else" | "for" | "while" | "loop" | "switch" |
-    "return" | "break" | "continue" | "discard" | "true" | "false" |
-    "as" => true
+    "and"
+    | "or"
+    | "xor"
+    | "do"
+    | "override"
+    | "namespace"
+    | "using"
+    | "opaque"
+    | "require"
+    | "typedef"
+    | "inline"
+    | "noinline"
+    | "smooth"
+    | "flat"
+    | "centroid"
+    | "module"
+    | "alias"
+    | "alignas"
+    | "self"
+    | "super"
+    | "this"
+    | "extends"
+    | "trait"
+    | "unsafe"
+    | "async"
+    | "await"
+    | "cast"
+    | "comp"
+    | "concept"
+    | "const_assert"
+    | "enum"
+    | "export"
+    | "extern"
+    | "fallthrough"
+    | "filter"
+    | "func"
+    | "global"
+    | "goto"
+    | "group"
+    | "import"
+    | "instance"
+    | "interface"
+    | "internal"
+    | "is"
+    | "layout"
+    | "local"
+    | "match"
+    | "mut"
+    | "new"
+    | "nil"
+    | "not"
+    | "null"
+    | "of"
+    | "operator"
+    | "out"
+    | "package"
+    | "patch"
+    | "private"
+    | "protected"
+    | "public"
+    | "ref"
+    | "requires"
+    | "restrict"
+    | "signed"
+    | "some"
+    | "static"
+    | "template"
+    | "throws"
+    | "typeof"
+    | "union"
+    | "unsigned"
+    | "use"
+    | "virtual"
+    | "volatile"
+    | "where"
+    | "yield"
+    | "be32"
+    | "binding_array"
+    | "block"
+    | "case"
+    | "class"
+    | "data"
+    | "default"
+    | "derive"
+    | "final"
+    | "forall"
+    | "friend"
+    | "packed"
+    | "packing"
+    | "property"
+    | "shared"
+    | "type"
+    | "var"
+    | "let"
+    | "fn"
+    | "struct"
+    | "if"
+    | "else"
+    | "for"
+    | "while"
+    | "loop"
+    | "switch"
+    | "return"
+    | "break"
+    | "continue"
+    | "discard"
+    | "true"
+    | "false"
+    | "as" => true
     _ => false
   }
 }
@@ -389,7 +481,7 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
         None => None
       }
       let projected : WgslType? = match full {
-        Some(p) => {
+        Some(p) =>
           match prefix_external(env, p, false, false) {
             Some((prefix, ext)) =>
               if prefix == p {
@@ -399,7 +491,6 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
               }
             None => None
           }
-        }
         None => None
       }
       match projected {
@@ -455,16 +546,16 @@ fn lower_expr(env : Env, expr : Expr) -> String {
         Some(a) => a
         None =>
           match env.externals.get(name) {
-        Some(F64(v)) => format_float(v)
-        Some(I64(v)) => v.to_string()
-        Some(Bool(b)) => if b { "true" } else { "false" }
-        Some(Vec2F(x, y)) => "vec2f(\{format_float(x)}, \{format_float(y)})"
-        Some(Vec3F(x, y, z)) =>
-          "vec3f(\{format_float(x)}, \{format_float(y)}, \{format_float(z)})"
-        Some(Vec4F(x, y, z, w)) =>
-          "vec4f(\{format_float(x)}, \{format_float(y)}, \{format_float(z)}, \{format_float(w)})"
-        Some(FnRef(name)) => name
-        None => name
+            Some(F64(v)) => format_float(v)
+            Some(I64(v)) => v.to_string()
+            Some(Bool(b)) => if b { "true" } else { "false" }
+            Some(Vec2F(x, y)) => "vec2f(\{format_float(x)}, \{format_float(y)})"
+            Some(Vec3F(x, y, z)) =>
+              "vec3f(\{format_float(x)}, \{format_float(y)}, \{format_float(z)})"
+            Some(Vec4F(x, y, z, w)) =>
+              "vec4f(\{format_float(x)}, \{format_float(y)}, \{format_float(z)}, \{format_float(w)})"
+            Some(FnRef(name)) => name
+            None => name
           }
       }
     Bin(op, l, r) => {
@@ -506,15 +597,23 @@ fn lower_expr(env : Env, expr : Expr) -> String {
         "(\{lower_expr(env, l)} \{op_text} \{lower_expr(env, r)})"
       }
     }
-    Un(op, e) => {
-      let op_text = match op {
-        Neg => "-"
-        Not => "!"
-        BitNot => "~"
-        Plus => "+"
+    Un(op, e) =>
+      match op {
+        // WGSL has no unary-plus operator; `+e` lowers to just `e`.
+        Plus => "(\{lower_expr(env, e)})"
+        Neg => "-(\{lower_expr(env, e)})"
+        Not => "!(\{lower_expr(env, e)})"
+        BitNot =>
+          if is_float_ty(type_of(env, e)) {
+            // WGSL `~` is integer-only; float operands convert
+            // numerically to i32, negate bits, and convert back
+            // (mirrors the TS semantics of `~` on numbers).
+            let inner = lower_expr(env, e)
+            "f32(~(i32(\{inner})))"
+          } else {
+            "~(\{lower_expr(env, e)})"
+          }
       }
-      "\{op_text}(\{lower_expr(env, e)})"
-    }
     Ternary(c, a, b) => {
       let ct = type_of(env, c)
       let cond = if is_vec(ct) {
@@ -542,12 +641,12 @@ fn lower_expr(env : Env, expr : Expr) -> String {
           // keeps the historical `vec3f(...).z` WGSL; otherwise the
           // longest dotted prefix in externals wins, inlining a
           // projected comptime scalar or emitting the FnRef name.
-          let proper_source : String? =
-            match prefix_external(env, p, true, true) {
-              Some((prefix, ext)) =>
-                Some(external_literal(ext) + dotted_suffix(p, prefix))
-              None => None
-            }
+          let proper_source : String? = match
+            prefix_external(env, p, true, true) {
+            Some((prefix, ext)) =>
+              Some(external_literal(ext) + dotted_suffix(p, prefix))
+            None => None
+          }
           match proper_source {
             Some(text) => text
             None =>
@@ -644,6 +743,7 @@ fn lower_block(
 }
 
 ///|
+
 ///|
 /// Assignment targets are l-values: external names are never inlined.
 fn lower_target(env : Env, target : Expr) -> String {
@@ -654,8 +754,7 @@ fn lower_target(env : Env, target : Expr) -> String {
         None => name
       }
     Member(obj, prop) => "\{lower_target(env, obj)}.\{prop}"
-    Index(obj, idx) =>
-      "\{lower_target(env, obj)}[\{lower_expr(env, idx)}]"
+    Index(obj, idx) => "\{lower_target(env, obj)}[\{lower_expr(env, idx)}]"
     other => lower_expr(env, other)
   }
 }
@@ -833,7 +932,7 @@ fn storage_decl_block(storage : Array[(String, WgslType)]) -> String {
   for i in 0..<storage.length() {
     let (name, elem) = storage[i]
     lines.push(
-      "@group(0) @binding(\{i}) var<storage, read_write> \{name}: array<\{type_name(elem)}>",
+      "@group(0) @binding(\{i}) var<storage, read_write> \{wgsl_emit_name(name)}: array<\{type_name(elem)}>",
     )
   }
   let suffix = if lines.is_empty() { "" } else { ";" }
@@ -842,10 +941,23 @@ fn storage_decl_block(storage : Array[(String, WgslType)]) -> String {
 
 ///|
 /// Lower one `GpuFn` to WGSL: storage globals first (when
-/// `include_storage`), then the `@compute` entry line for compute
-/// entries, then the function itself. Storage names are seeded as
+/// `include_storage`), then the entry line (`@compute ...`, or
+/// `@vertex`/`@fragment` when entry decorations are present — see
+/// the `EntryKind` compat rule in `ast.mbt`), then the function
+/// itself. Per-parameter decorations from `param_attrs` prefix
+/// each vertex/fragment parameter; a compute parameter's explicit
+/// `ParamAttr.builtin` wins over the `gid`/`wgid`/`lid` convention
+/// (and keeps it out of the packed `u_params` uniform). `ret_attr`
+/// decorates a vertex/fragment return value (`-> @<attr> <type>`);
+/// it is ignored for compute entries. Struct IO — upstream's
+/// `vertexFn({in, out})` schema records lowering to a WGSL
+/// struct — is NOT supported yet: vertex/fragment IO stays flat
+/// `param_attrs`-decorated `Param` lists, and multiple vertex
+/// outputs are expressed as decorated parameters of successive
+/// pipeline stages by the host, not one struct return. Storage names are seeded as
 /// `ArrayOf(elem)` variables so `cells[i]` types as the element type
 /// through the existing `Index` path (reads and assignment targets).
+
 ///|
 /// WGSL `@builtin` attribute for a compute-entry param name, if it is
 /// one of the conventional invocation-id params.
@@ -859,10 +971,71 @@ fn compute_builtin_attr(name : String) -> String? {
 }
 
 ///|
+/// The `ParamAttr` decorating parameter `idx`, if `param_attrs`
+/// reaches it (a shorter array means trailing params undecorated).
+fn param_attr_for(attrs : Array[ParamAttr], idx : Int32) -> ParamAttr? {
+  if idx < attrs.length() {
+    Some(attrs[idx])
+  } else {
+    None
+  }
+}
+
+///|
+/// Whether a `ParamAttr` decorates its parameter at all.
+fn param_attr_present(attr : ParamAttr) -> Bool {
+  attr.location is Some(_) ||
+  attr.builtin is Some(_) ||
+  attr.interpolate is Some(_)
+}
+
+///|
+/// WGSL attribute prefix for a parameter: `@location(n)
+/// @builtin(name) @interpolate(content) ` — present parts only, in
+/// that order, each followed by a space — or `""` when
+/// undecorated. `interpolate` content is emitted verbatim.
+fn param_attr_prefix(attr : ParamAttr?) -> String {
+  match attr {
+    None => ""
+    Some(a) => {
+      let b = StringBuilder()
+      match a.location {
+        Some(n) => b.write_string("@location(\{n}) ")
+        None => ()
+      }
+      match a.builtin {
+        Some(name) => b.write_string("@builtin(\{name}) ")
+        None => ()
+      }
+      match a.interpolate {
+        Some(content) => b.write_string("@interpolate(\{content}) ")
+        None => ()
+      }
+      b.to_string()
+    }
+  }
+}
+
+///|
+/// The `@builtin` name for compute parameter `idx`: an explicit
+/// `ParamAttr.builtin` wins over the `gid`/`wgid`/`lid` name
+/// convention (`compute_builtin_attr`).
+fn compute_builtin_for_index(f : GpuFn, idx : Int32) -> String? {
+  match param_attr_for(f.param_attrs, idx) {
+    Some(attr) =>
+      match attr.builtin {
+        Some(name) => Some(name)
+        None => compute_builtin_attr(f.params[idx].name)
+      }
+    None => compute_builtin_attr(f.params[idx].name)
+  }
+}
+
+///|
 fn GpuFn::to_wgsl_inner(
   self : GpuFn,
   include_storage : Bool,
-  uniform_binding : Int,
+  uniform_binding : Int32,
 ) -> String {
   let env : Env = { vars: {}, externals: self.externals, aliases: {}, }
   for p in self.params {
@@ -874,42 +1047,58 @@ fn GpuFn::to_wgsl_inner(
   }
   for (name, elem) in self.storage {
     env.vars[name] = ArrayOf(elem)
+    let ename = wgsl_emit_name(name)
+    if ename != name {
+      env.aliases[name] = ename
+    }
   }
   let is_compute = match self.entry {
     Compute(_, _, _) => true
     _ => false
   }
-  let builtin_params : Array[Param] = []
+  let builtin_params : Array[(Int32, Param)] = []
   let uniform_params : Array[Param] = []
   if is_compute {
-    for p in self.params {
-      match compute_builtin_attr(p.name) {
-        Some(_) => builtin_params.push(p)
+    for i in 0..<self.params.length() {
+      let p = self.params[i]
+      match compute_builtin_for_index(self, i) {
+        Some(_) => builtin_params.push((i, p))
         None => uniform_params.push(p)
       }
     }
     for p in uniform_params {
-      env.aliases[p.name] = "u_params." + p.name
+      env.aliases[p.name] = "u_params." + wgsl_emit_name(p.name)
     }
   }
   let param_strs = if is_compute {
     builtin_params
-      .map(p => {
-        let attr = compute_builtin_attr(p.name).unwrap_or("")
-        "@builtin(\{attr}) \{wgsl_emit_name(p.name)}: \{type_name(p.ty)}"
-      })
-      .join(", ")
+    .map(pair => {
+      let (idx, p) = pair
+      let attr = compute_builtin_for_index(self, idx).unwrap_or("")
+      "@builtin(\{attr}) \{wgsl_emit_name(p.name)}: \{type_name(p.ty)}"
+    })
+    .join(", ")
   } else {
-    self.params
-      .map(p => "\{wgsl_emit_name(p.name)}: \{type_name(p.ty)}")
-      .join(", ")
+    let strs : Array[String] = []
+    for i in 0..<self.params.length() {
+      let p = self.params[i]
+      strs.push(
+        param_attr_prefix(param_attr_for(self.param_attrs, i)) +
+        "\{wgsl_emit_name(p.name)}: \{type_name(p.ty)}",
+      )
+    }
+    strs.join(", ")
   }
   let effective_ret = match self.ret {
     Some(ty) => Some(ty)
     None => first_return_type(env, self.body)
   }
   let ret_str = match effective_ret {
-    Some(ty) => " -> \{type_name(ty)}"
+    Some(ty) =>
+      match self.ret_attr {
+        Some(a) if !is_compute => " -> @\{a} \{type_name(ty)}"
+        _ => " -> \{type_name(ty)}"
+      }
     None => ""
   }
   let body = StringBuilder()
@@ -932,13 +1121,24 @@ fn GpuFn::to_wgsl_inner(
       }
   }
   let fn_text = "fn \{self.name}(\{param_strs})\{ret_str} {\n\{body.to_string()}}\n"
+  // Stage line only when entry decorations are present (compat
+  // rule: see `EntryKind` docs). An all-`None` `ParamAttr`
+  // decorates nothing and does not trigger the line.
+  let mut has_entry_attrs = self.ret_attr is Some(_)
+  for i in 0..<self.params.length() {
+    match param_attr_for(self.param_attrs, i) {
+      Some(attr) => if param_attr_present(attr) { has_entry_attrs = true }
+      None => ()
+    }
+  }
   let entry_line = match self.entry {
     Compute(x, y, z) => "@compute @workgroup_size(\{x}, \{y}, \{z})\n"
-    Vertex | Fragment => ""
+    Vertex => if has_entry_attrs { "@vertex\n" } else { "" }
+    Fragment => if has_entry_attrs { "@fragment\n" } else { "" }
   }
   let params_decl = if is_compute && uniform_params.length() > 0 {
     let fields = uniform_params
-      .map(p => "\{p.name}: \{type_name(p.ty)}")
+      .map(p => "\{wgsl_emit_name(p.name)}: \{type_name(p.ty)}")
       .join(", ")
     "struct \{self.name}_params { \{fields}, };\n@group(0) @binding(\{uniform_binding}) var<uniform> u_params: \{self.name}_params;\n"
   } else {
@@ -971,8 +1171,7 @@ fn lower_tail_stmt(
 ) -> Unit {
   let pad = indent_str(indent)
   match stmt {
-    ExprStmt(e) =>
-      out.write_string("\{pad}return \{lower_expr(env, e)};\n")
+    ExprStmt(e) => out.write_string("\{pad}return \{lower_expr(env, e)};\n")
     If(cond, then_block, else_block) => {
       out.write_string("\{pad}if (\{lower_expr(env, cond)}) ")
       lower_tail_block(env, then_block, indent, out)

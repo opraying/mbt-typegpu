@@ -35,6 +35,7 @@ fn assert_tinyest(f : @TypeGpu.GpuFn, expected : String) -> Unit {
   }
 }
 
+
 ///|
 test "snapshot logical: tinyest + wgsl" {
   assert_tinyest(
@@ -55,7 +56,7 @@ test "snapshot unary: tinyest + wgsl" {
   )
   assert_eq(
     @fixtures_gen.unary_f_gpu_fn.to_wgsl(),
-    "fn f(a: f32, b: bool) -> f32 {\n  let x = -(a);\n  let y = !(b);\n  let z = ~(a);\n  let w = +(a);\n  return (((x + select(0.0, 1.0, y)) + z) + w);\n}\n",
+    "fn f(a: f32, b: bool) -> f32 {\n  let x = -(a);\n  let y = !(b);\n  let z = f32(~(i32(a)));\n  let w = (a);\n  return (((x + select(0.0, 1.0, y)) + z) + w);\n}\n",
   )
 }
 
@@ -110,3 +111,20 @@ test "snapshot externals_calls: wgsl" {
     "fn f() -> f32 {\n  let a = vec4f(1.0, 2.0, 3.0, 4.0).x;\n  let b = ext_runtime().y;\n  return (a + b);\n}\n",
   )
 }
+
+///|
+test "snapshot break_continue: tinyest" {
+  assert_tinyest(
+    @fixtures_gen.break_continue_f_gpu_fn,
+    "{v:2,name:\"f\",ast:{params:[{type:\"i\",name:\"a\"}],body:[0,[[12,\"s\",[5,\"0\"]],[14,[12,\"i\",[5,\"0\"]],[1,\"i\",\"<\",\"a\"],[102,\"++\",\"i\"],[0,[[11,[1,\"i\",\"===\",[5,\"2\"]],[0,[[16]]]],[11,[1,\"i\",\"===\",[5,\"5\"]],[0,[[17]]]],[2,\"s\",\"+=\",\"i\"]]]],[10,\"s\"]]]},externals:{}}",
+  )
+}
+
+///|
+test "snapshot switch: tinyest" {
+  assert_tinyest(
+    @fixtures_gen.switch_f_gpu_fn,
+    "{v:2,name:\"f\",ast:{params:[{type:\"i\",name:\"a\"}],body:[0,[[19,\"a\",[[[5,\"1\"],[[10,[5,\"10\"]]]],[[5,\"2\"],[[10,[5,\"20\"]]]],[null,[[10,[5,\"0\"]]]]]]]]},externals:{}}",
+  )
+}
+

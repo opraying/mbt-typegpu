@@ -3,7 +3,9 @@
 ///
 /// Scans `TypeGpu/fixtures/*.mbt` for functions marked with a
 /// `/// @gpu` doc line (or `/// @compute(x, y, z)` for compute
-/// entries; top-level `StorageArray[T]` lets referenced by a marked
+/// entries, `/// @vertex` / `/// @fragment` for those entry kinds;
+/// top-level arrow lets `(a : T) => { ... }` marked the same way
+/// register under their binding name; `StorageArray[T]` lets referenced by a marked
 /// fn become storage-buffer externals), parses the MoonBit subset, and emits
 /// `TypeGpu/fixtures_gen/<base>.gpu.mbt` registration files
 /// (`@TypeGpu.GpuFn` values with tinyest ASTs) plus `<base>.wgsl`
@@ -240,6 +242,9 @@ struct MarkedFn {
   ret : String?
   body : Array[StmtJ]
   entry : Array[Int32] // [] for `/// @gpu`, [x, y, z] for `/// @compute(x, y, z)`
+  // "" for plain `/// @gpu` (no `entry=` emitted, byte-identical
+  // legacy output), else "vertex" / "fragment" / "compute"
+  entry_kind : String
 }
 
 ///|
@@ -669,7 +674,7 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
           None => entry_at(marked_entries, parser.line())
         }
         match entry {
-          Some(e) => fns.push({ name, params, ret, body, entry: e, })
+          Some(e) => fns.push({ name, params, ret, body, entry: e.0, entry_kind: e.1, })
           None => ()
         }
       } else {
@@ -685,6 +690,7 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
       }
     } else if parser.at_ident("let") {
       ignore(parser.next())
+      let name_line = parser.line()
       let name = parser.expect_ident()
       let mut storage_elem : String? = None
       if parser.eat_sym(":") {
@@ -703,9 +709,104 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
         }
       }
       parser.expect_sym("=")
-      let init = parser.parse_expr(0)
-      ignore(parser.eat_sym(";"))
-      lets.push({ name, init, storage_elem, })
+      // Arrow-let interception: `let name = (a : T, ...) (-> Ret)? => { ... }`
+      // (also `: Ret =>` spelling). Speculatively parse a parenthesized
+      // param list; when no `=>` follows, rewind and treat the init as a
+      // plain parenthesized expression via the normal path below. A
+      // marked arrow let registers exactly like a marked fn (name =
+      // binding name); an unmarked arrow let is consumed and dropped.
+      let saved_pos = parser.pos
+      let mut is_arrow = false
+      let arrow_params : Array[(String, String)] = []
+      let mut arrow_ret : String? = None
+      let mut arrow_body : Array[StmtJ] = []
+      if parser.at_sym("(") {
+        ignore(parser.next())
+        let mut shaped = true
+        let mut first = true
+        for ;; {
+          if parser.at_sym(")") {
+            ignore(parser.next())
+            break
+          }
+          if !first {
+            if parser.eat_sym(",") {
+              if parser.at_sym(")") {
+                ignore(parser.next())
+                break
+              }
+            } else {
+              shaped = false
+              break
+            }
+          }
+          first = false
+          match parser.peek() {
+            Ident(_) => ()
+            _ => {
+              shaped = false
+              break
+            }
+          }
+          let pname = parser.expect_ident()
+          let mut pty = ""
+          if parser.eat_sym(":") {
+            pty = wgsl_type_of(parser.parse_type())
+          }
+          arrow_params.push((pname, pty))
+        }
+        if shaped {
+          if parser.eat_sym("->") {
+            let rt = parser.parse_type()
+            arrow_ret = if rt == "Unit" { None } else { Some(wgsl_type_of(rt)) }
+          } else if parser.at_sym(":") {
+            ignore(parser.next())
+            let rt = parser.parse_type()
+            arrow_ret = if rt == "Unit" { None } else { Some(wgsl_type_of(rt)) }
+          }
+          if parser.eat_sym("=>") {
+            is_arrow = true
+          }
+        }
+        if is_arrow {
+          for (_, pty2) in arrow_params {
+            if pty2 == "" {
+              abort(
+                "gen_typegpu: arrow let '\{name}' params need type annotations at line \{parser.line()}",
+              )
+            }
+          }
+          if parser.at_sym("{") {
+            arrow_body = parser.parse_block()
+          } else {
+            arrow_body = [parser.parse_stmt()]
+          }
+          ignore(parser.eat_sym(";"))
+          let entry = match entry_at(marked_entries, start_line) {
+            Some(e) => Some(e)
+            None => entry_at(marked_entries, name_line)
+          }
+          match entry {
+            Some(e) =>
+              fns.push({
+                name,
+                params: arrow_params,
+                ret: arrow_ret,
+                body: arrow_body,
+                entry: e.0,
+                entry_kind: e.1,
+              })
+            None => ()
+          }
+        } else {
+          parser.pos = saved_pos
+        }
+      }
+      if !is_arrow {
+        let init = parser.parse_expr(0)
+        ignore(parser.eat_sym(";"))
+        lets.push({ name, init, storage_elem, })
+      }
     } else {
       parser.skip_item()
     }
@@ -755,28 +856,55 @@ fn parse_compute_size(line : String) -> Array[Int32] {
 }
 
 ///|
-/// `(fn line, entry)` pairs for `fn` items preceded by a doc marker:
-/// `/// @gpu` records an empty entry (fragment default) and
-/// `/// @compute(x, y, z)` records `[x, y, z]` (marker may be up to
-/// 3 doc lines above the fn, allowing `pub`).
-fn marked_fn_entries(src : String) -> Array[(Int32, Array[Int32])] {
+/// `(item line, entry, kind)` triples for `fn` / arrow-`let` items
+/// preceded by a doc marker: `/// @gpu` records an empty entry with
+/// kind `""` (legacy fragment default, no `entry=` emitted),
+/// `/// @compute(x, y, z)` records `[x, y, z]` with kind `"compute"`,
+/// and bare `/// @vertex` / `/// @fragment` record kind
+/// `"vertex"` / `"fragment"` (they imply marked on their own).
+/// Marker may be up to 3 doc lines above the item, allowing `pub`.
+/// When several markers precede one item, a specific kind
+/// (vertex/fragment/compute) wins over plain `@gpu`; among specifics
+/// the later line wins.
+fn marked_fn_entries(src : String) -> Array[(Int32, Array[Int32], String)] {
   let lines : Array[String] = src.split("\n").map(v => v.to_string()).collect()
-  let marked : Array[(Int32, Array[Int32])] = []
+  let marked : Array[(Int32, Array[Int32], String)] = []
   for i in 0..<lines.length() {
     let is_compute = lines[i].contains("@compute")
+    let is_vertex = lines[i].contains("@vertex")
+    let is_fragment = lines[i].contains("@fragment")
     let is_gpu = lines[i].contains("@gpu")
-    if (is_compute || is_gpu) && lines[i].trim().has_prefix("//") {
-      let entry = if is_compute {
-        parse_compute_size(lines[i])
+    if (is_compute || is_vertex || is_fragment || is_gpu) &&
+      lines[i].trim().has_prefix("//") {
+      let (entry, kind) = if is_compute {
+        (parse_compute_size(lines[i]), "compute")
+      } else if is_vertex {
+        ([], "vertex")
+      } else if is_fragment {
+        ([], "fragment")
       } else {
-        []
+        ([], "")
       }
-      // find next fn line within 4 lines
+      // find next fn / let line within 4 lines
       let mut j = i + 1
       while j < i + 5 && j < lines.length() {
         let t = lines[j].trim()
-        if t.has_prefix("pub fn ") || t.has_prefix("fn ") {
-          marked.push((j + 1, entry))
+        if t.has_prefix("pub fn ") || t.has_prefix("fn ") ||
+          t.has_prefix("pub let ") || t.has_prefix("let ") {
+          let target = j + 1
+          let mut replaced = false
+          for idx in 0..<marked.length() {
+            if marked[idx].0 == target {
+              if kind != "" || marked[idx].2 == "" {
+                marked[idx] = (target, entry, kind)
+              }
+              replaced = true
+              break
+            }
+          }
+          if !replaced {
+            marked.push((target, entry, kind))
+          }
           break
         }
         j += 1
@@ -788,12 +916,12 @@ fn marked_fn_entries(src : String) -> Array[(Int32, Array[Int32])] {
 
 ///|
 fn entry_at(
-  entries : Array[(Int32, Array[Int32])],
+  entries : Array[(Int32, Array[Int32], String)],
   line : Int32,
-) -> Array[Int32]? {
-  for (l, e) in entries {
+) -> (Array[Int32], String)? {
+  for (l, e, k) in entries {
     if l == line {
-      return Some(e)
+      return Some((e, k))
     }
   }
   None
@@ -1334,6 +1462,10 @@ async fn emit_for_file(src_path : String, out_mbt : String, out_wgsl : String) -
     // @gpu registrations stay byte-identical (ci.sh freshness).
     let entry_part = if f.entry.length() == 3 {
       ", entry=@TypeGpu.EntryKind::Compute(\{f.entry[0]}, \{f.entry[1]}, \{f.entry[2]})"
+    } else if f.entry_kind == "vertex" {
+      ", entry=@TypeGpu.EntryKind::Vertex"
+    } else if f.entry_kind == "fragment" {
+      ", entry=@TypeGpu.EntryKind::Fragment"
     } else {
       ""
     }

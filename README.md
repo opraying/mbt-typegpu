@@ -27,17 +27,26 @@ provides the rest:
 
 | Package | Role |
 |---|---|
-| `TypeGpu` | tinyest AST types + serialization, WGSL lowering, data schemas/layout/packing, `GpuFn` registration and pipeline glue over `opraying/webgpu` |
-| `TypeGpu/fixtures` | MoonBit translations of TSRS `ts_ext_typegpu` cases (generator inputs; the marked functions are also valid MoonBit) |
-| `TypeGpu/fixtures_gen` | Generator output (checked in): `GpuFn` registrations per fixture |
+| `TypeGpu` | tinyest AST types + serialization, WGSL lowering (vertex/fragment/compute entries, storage bindings, `@location`/`@builtin`/`@interpolate` param attrs), data schemas/layout/packing, the 189-entry WGSL builtins registry, runtime declaration layer (buffers/bind groups/textures/samplers, vertex-layout derivation, data IO) over `opraying/webgpu` |
+| `TypeGpu/fixtures` | MoonBit translations of TSRS `ts_ext_typegpu` cases (generator inputs; not compiled) |
+| `TypeGpu/fixtures_gen` | Generator output (checked in): `GpuFn` registrations per fixture + snapshot tests |
+| `examples` | Ported Holt-kit and example-gpu-workbench shader bodies (generator inputs + compiled support types) |
 
 ## Snapshot parity
 
-`scripts/check-snapshots.sh` regenerates WGSL for every fixture and
-diffs against `TypeGpu/fixtures/golden/*.wgsl`, which are derived from
-the TSRS `ts_ext_typegpu` cases (`input.ts`/`theirs.ts` in
-`~/Workspace/github/tsrs/crates/ts_ext_typegpu/cases`). AST
-serialization goldens live in `TypeGpu/typegpu_test.mbt`.
+Parity with upstream TypeGPU is pinned by MoonBit tests, not by
+checked-in WGSL files: `scripts/ci.sh` regenerates every fixture
+registration via the prebuild (`scripts/prebuild.mbtx`) and fails if
+`TypeGpu/fixtures_gen/` changes, then runs the test suites.
+Tinyest (AST serialization) goldens mirror TSRS `theirs.ts` output
+(`~/Workspace/github/tsrs/crates/ts_ext_typegpu/cases`: 59 pinned
+upstream rows + 9 local probes; JS-text-only transform behaviors —
+hoisting, auto-naming wrappers, `__tsover_*` rewrites — have no
+MoonBit counterpart by design). WGSL goldens pin the lowering of
+each covered path. Lowered modules are additionally validated with
+`naga` during acceptance (all self-contained modules pass; fixtures
+that reference host externals or runtime-sized array params are
+ast-semantics snapshots by design).
 
 ## Usage sketch
 
@@ -97,6 +106,10 @@ license, and any simplification made to fit the generator subset.
 | `examples/workbench_disco.mbt` | example-gpu-workbench `typegpu/disco.ts` | Iterative fract-warp radial field with cosine-palette intensity, scalarized |
 | `examples/workbench_circles.mbt` | example-gpu-workbench `typegpu/sdf.ts` (+ `circles.ts` edge fade) | Pulsing disc SDF soft coverage mask |
 | `examples/workbench_noise.mbt` | example-gpu-workbench `typegpu/noise.ts` | Animated 4-octave value-noise fbm field (perlin3d approximated) |
+| `examples/workbench_matmul.mbt` | example-gpu-workbench `typegpu/matrix-multiplication.ts` (`multiply` kernel) | Compute matmul: one invocation per output cell over flat storage arrays, dims as uniform params |
+| `examples/workbench_boids_step.mbt` | example-gpu-workbench `typegpu/boids.ts` (`simulate` kernel) | Compute boids step (reduced): bounded neighbour scan with separation/alignment/cohesion, ping-pong storage |
+| `examples/workbench_raymarch.mbt` | example-gpu-workbench `typegpu/ray-marching.ts` (`rayMarch` loop) | Fragment ray march: 64-step sphere tracing of smooth-unioned spheres + rotating box over a checker floor, scalarized |
+| `examples/workbench_sdf.mbt` | example-gpu-workbench `typegpu/sdf.ts` (+ `ray-marching.ts` smooth union/box) | Combined SDF field: pulsing disc smooth-unioned with a rotating box, raw signed distance |
 
 Compute entries use `EntryKind::Compute(wg_x, wg_y, wg_z)` (generator
 marker: `/// @compute(8, 8, 1)`). Params named `gid`/`wgid`/`lid`

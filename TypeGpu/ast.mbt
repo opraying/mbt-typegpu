@@ -105,6 +105,23 @@ pub(all) struct Param {
 }
 
 ///|
+/// Per-parameter entry-point decoration (TypeGPU's `d.location /
+/// d.builtin / d.interpolate` parameter attributes): all fields
+/// optional, an all-`None` value decorates nothing. `location` is
+/// the `@location(n)` slot, `builtin` the bare `@builtin(name)`
+/// name (e.g. `"vertex_index"`, `"position"`), and `interpolate`
+/// the RAW parenthesized content of `@interpolate(...)` — e.g.
+/// `"flat"` or `"perspective, center"` — emitted verbatim. WGSL
+/// attribute order at emission is `@location @builtin
+/// @interpolate`, skipping absent parts.
+#derive(Eq, Debug)
+pub(all) struct ParamAttr {
+  location : Int32?
+  builtin : String?
+  interpolate : String?
+}
+
+///|
 /// An external value captured by a `GpuFn` (comptime constants are
 /// inlined at lowering; `FnRef` names a WGSL function provided by the
 /// host).
@@ -122,14 +139,20 @@ pub(all) enum External {
 ///|
 /// Shader entry point kind. `Compute(x, y, z)` carries the WGSL
 /// `@workgroup_size(x, y, z)` dimensions. Vertex/Fragment entries
-/// keep the historical bare-`fn` WGSL lowering (hosts select the
-/// pipeline stage outside the function text), so existing goldens
-/// are unchanged; only compute entries gain an attribute line.
+/// emit their `@vertex`/`@fragment` stage line ONLY when the
+/// function carries entry decorations (any present `ParamAttr`
+/// field or a `ret_attr`); undecorated vertex/fragment functions
+/// keep the historical bare-`fn` lowering (hosts select the
+/// pipeline stage outside the function text), so every existing
+/// golden stays byte-identical. This presence rule is a deliberate
+/// compat deviation from upstream TypeGPU, which always emits the
+/// stage line for `vertexFn`/`fragmentFn` results. Compute entries
+/// always emit `@compute @workgroup_size(...)`.
 #derive(Eq, Debug)
 pub(all) enum EntryKind {
   Vertex
   Fragment
-  Compute(Int, Int, Int)
+  Compute(Int32, Int32, Int32)
 }
 
 ///|
@@ -149,11 +172,20 @@ pub(all) enum EntryKind {
 /// `tinyest.mbt`'s exhaustive `ser_external` match, which is outside
 /// this change's file ownership.
 ///
+/// `param_attrs` runs parallel to `params`: entry `i` decorates
+/// parameter `i` (an empty array, a shorter array, or an all-`None`
+/// entry all mean "no decoration" for the affected parameters).
+/// `ret_attr` decorates the return value with its full inner text
+/// (no `@`), e.g. `"location(0)"` or `"builtin(position)"`, emitted
+/// as `-> @<ret_attr> <type>`.
+///
 /// Entry kind is WGSL-lowering metadata: `GpuFn::to_tinyest`
 /// (in `tinyest.mbt`) deliberately omits it — the `{v:2, ...}`
 /// tinyest format has no entry-kind field and no compute precedent
 /// was found in the TSRS `theirs.ts` snapshots, so omitting it keeps
 /// every existing vertex/fragment tinyest golden byte-identical.
+/// `param_attrs`/`ret_attr` are likewise not serialized (the
+/// format has nowhere to put WGSL entry decorations).
 pub struct GpuFn {
   name : String
   params : Array[Param]
@@ -162,6 +194,8 @@ pub struct GpuFn {
   body : Stmt
   externals : Map[String, External]
   storage : Array[(String, WgslType)]
+  param_attrs : Array[ParamAttr]
+  ret_attr : String?
 }
 
 ///|
@@ -173,6 +207,8 @@ pub fn GpuFn::new(
   body~ : Stmt,
   externals~ : Map[String, External] = {},
   storage~ : Array[(String, WgslType)] = [],
+  param_attrs~ : Array[ParamAttr] = [],
+  ret_attr~ : String? = None,
 ) -> GpuFn {
-  { name, params, ret, entry, body, externals, storage, }
+  { name, params, ret, entry, body, externals, storage, param_attrs, ret_attr, }
 }
