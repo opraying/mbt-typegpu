@@ -3,6 +3,7 @@ package "opraying/typegpu/TypeGpu"
 
 import {
   "moonbitlang/core/debug",
+  "moonbitlang/core/ref",
   "opraying/webgpu/WebGPU",
 }
 
@@ -67,6 +68,8 @@ pub fn default_sampler_props() -> SamplerProps
 
 pub fn derive_compute_layout(@WebGPU.GpuDevice, GpuFn, label? : String) -> NamedLayout raise @WebGPU.GpuError
 
+pub fn deserialize_schema(String) -> Layout
+
 pub fn f32_array_layout(Int32) -> Layout
 
 pub fn field_offsets(Array[(String, Layout)], AddressSpace) -> Array[Int32]
@@ -99,7 +102,11 @@ pub fn pipeline_layout_of(@WebGPU.GpuDevice, Array[NamedLayout], label? : String
 
 pub fn resolve_color_targets(PipelineDesc) -> Array[@WebGPU.ColorTargetState]
 
+pub fn serialize_schema(Layout) -> String
+
 pub fn simulate(GpuFn, Array[SimValue], externals? : Map[String, SimValue], fuel? : Int32) -> SimValue
+
+pub fn simulate_module(Array[GpuFn], String, Array[SimValue], externals? : Map[String, SimValue], fuel? : Int32) -> SimValue
 
 pub fn size_of(Layout, AddressSpace) -> Int32
 
@@ -259,6 +266,13 @@ pub(all) enum Layout {
   RuntimeArrayOf(Layout)
 }
 
+pub(all) struct Lazy[T] {
+  thunk : () -> T
+  cache : @ref.Ref[T?]
+}
+pub fn[T] Lazy::get(Self[T]) -> T
+pub fn[T] Lazy::new(() -> T) -> Self[T]
+
 #derive(Eq, @debug.Debug)
 pub(all) enum LogOp {
   And
@@ -307,6 +321,40 @@ pub(all) struct RetField {
   attr : ParamAttr
 }
 
+pub(all) struct Root {
+  device : @WebGPU.GpuDevice
+  objects : Array[RootObject]
+  disposed : @ref.Ref[Bool]
+}
+pub fn Root::bind_group(Self, NamedLayout, Array[(String, @WebGPU.BindingResource)], label? : String) -> @WebGPU.GpuBindGroup raise @WebGPU.GpuError
+pub fn Root::buffer(Self, size~ : UInt64, usage~ : UInt32, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
+pub fn Root::compute_layout(Self, GpuFn, label? : String) -> NamedLayout raise @WebGPU.GpuError
+pub fn Root::compute_pipeline(Self, GpuFn, bind_groups? : Array[NamedLayout], label? : String) -> @WebGPU.GpuComputePipeline raise @WebGPU.GpuError
+pub fn Root::dispose(Self) -> Unit
+pub fn Root::fork(Self) -> Self
+pub fn Root::is_disposed(Self) -> Bool
+pub fn Root::named_layout(Self, Array[(String, DeclaredBinding)], visibility? : UInt32, index? : UInt32, label? : String) -> NamedLayout raise @WebGPU.GpuError
+pub fn Root::new(@WebGPU.GpuDevice) -> Self
+pub fn Root::render_pipeline(Self, PipelineDesc, label? : String) -> @WebGPU.GpuRenderPipeline raise @WebGPU.GpuError
+pub fn Root::sampler2(Self, SamplerProps) -> @WebGPU.GpuSampler raise @WebGPU.GpuError
+pub fn Root::shader_module(Self, String, label? : String) -> @WebGPU.GpuShaderModule raise @WebGPU.GpuError
+pub fn Root::storage_buffer(Self, Layout, Value, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
+pub fn Root::texture2(Self, Int32, Int32, @WebGPU.TextureFormat, label? : String) -> @WebGPU.GpuTexture raise @WebGPU.GpuError
+pub fn Root::texture_view(Self, @WebGPU.GpuTexture) -> @WebGPU.GpuTextureView raise @WebGPU.GpuError
+pub fn Root::uniform_buffer(Self, Layout, Value, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
+
+pub(all) enum RootObject {
+  Buffer(@WebGPU.GpuBuffer)
+  Texture(@WebGPU.GpuTexture)
+  TextureView(@WebGPU.GpuTextureView)
+  Sampler(@WebGPU.GpuSampler)
+  ShaderModule(@WebGPU.GpuShaderModule)
+  BindGroupLayout(@WebGPU.GpuBindGroupLayout)
+  BindGroup(@WebGPU.GpuBindGroup)
+  RenderPipeline(@WebGPU.GpuRenderPipeline)
+  ComputePipeline(@WebGPU.GpuComputePipeline)
+}
+
 pub(all) struct SamplerProps {
   address_mode_u : @WebGPU.AddressMode
   address_mode_v : @WebGPU.AddressMode
@@ -333,6 +381,13 @@ pub(all) enum SimValue {
   VecU(Array[UInt32])
   MatF(Int32, Int32, Array[Double])
 }
+
+pub(all) struct Slot[T] {
+  cell : @ref.Ref[T]
+}
+pub fn[T] Slot::get(Self[T]) -> T
+pub fn[T] Slot::new(T) -> Self[T]
+pub fn[T] Slot::set(Self[T], T) -> Unit
 
 #derive(Eq, @debug.Debug)
 pub(all) enum Stmt {

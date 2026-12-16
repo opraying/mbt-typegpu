@@ -71,17 +71,31 @@ fn abs(x : Double) -> Double {
 
 ///|
 fn min(x : Double, y : Double) -> Double {
-  if x < y { x } else { y }
+  if x < y {
+    x
+  } else {
+    y
+  }
 }
 
 ///|
 fn max(x : Double, y : Double) -> Double {
-  if x > y { x } else { y }
+  if x > y {
+    x
+  } else {
+    y
+  }
 }
 
 ///|
 fn clamp(x : Double, lo : Double, hi : Double) -> Double {
-  if x < lo { lo } else if x > hi { hi } else { x }
+  if x < lo {
+    lo
+  } else if x > hi {
+    hi
+  } else {
+    x
+  }
 }
 
 ///|
@@ -119,6 +133,52 @@ fn f32(x : Int32) -> Double {
   x.to_double()
 }
 
-
 ///|
 /// (support: host types/helpers for the ported examples)
+
+///|
+/// Host-side hex color parsing (upstream @typegpu/color comptime
+/// functions): `"#RRGGBB"` / `"RRGGBBAA"` strings or packed
+/// integers to sRGB components in [0, 1].
+pub fn parse_hex_color(hex : String) -> (Double, Double, Double, Double) {
+  let text = hex.trim()
+  let all_chars : Array[Char] = text.iter().collect()
+  let start = if all_chars.length() > 0 && all_chars[0] == '#' { 1 } else { 0 }
+  let cs : Array[Char] = []
+  for i in start..<all_chars.length() {
+    cs.push(all_chars[i])
+  }
+  if cs.length() != 6 && cs.length() != 8 {
+    abort("hex_to_rgb: expected a 6- or 8-digit hex string")
+  }
+  let byte_at = fn(i : Int32) -> Double {
+    let hi = hex_digit_val(cs[i])
+    let lo = hex_digit_val(cs[i + 1])
+    (hi * 16 + lo).to_double() / 255.0
+  }
+  let alpha = if cs.length() == 8 { byte_at(6) } else { 1.0 }
+  (byte_at(0), byte_at(2), byte_at(4), alpha)
+}
+
+///|
+fn hex_digit_val(c : Char) -> Int32 {
+  match c {
+    '0' => 0
+    '1' => 1
+    '2' => 2
+    '3' => 3
+    '4' => 4
+    '5' => 5
+    '6' => 6
+    '7' => 7
+    '8' => 8
+    '9' => 9
+    'a' | 'A' => 10
+    'b' | 'B' => 11
+    'c' | 'C' => 12
+    'd' | 'D' => 13
+    'e' | 'E' => 14
+    'f' | 'F' => 15
+    _ => abort("hex_to_rgb: invalid hex digit")
+  }
+}

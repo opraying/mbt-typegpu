@@ -605,9 +605,15 @@ fn dotted_path_of(expr : Expr) -> String? {
   match expr {
     Var(name) => Some(name)
     Member(obj, prop) =>
-      match dotted_path_of(obj) {
-        Some(base) => Some(base + "." + prop)
-        None => None
+      if prop == "$" {
+        // `counter.$.x` derefs transparently to `counter.x`
+        // (TypeGPU global-variable slot access).
+        dotted_path_of(obj)
+      } else {
+        match dotted_path_of(obj) {
+          Some(base) => Some(base + "." + prop)
+          None => None
+        }
       }
     _ => None
   }
@@ -1239,10 +1245,28 @@ fn fn_uses_f16(f : GpuFn) -> Bool {
 }
 
 ///|
+fn is_hex_literal(text : String) -> Bool {
+  let cs : Array[Char] = text.iter().collect()
+  let start = if cs.length() > 0 && (cs[0] == '-' || cs[0] == '+') {
+    1
+  } else {
+    0
+  }
+  cs.length() > start + 1 &&
+  cs[start] == '0' &&
+  (cs[start + 1] == 'x' || cs[start + 1] == 'X')
+}
+
+///|
 fn type_of(env : Env, expr : Expr) -> WgslType {
   match expr {
     Num(text) =>
-      if text.contains(".") || text.contains("e") || text.contains("E") {
+      if is_hex_literal(text) {
+        // Hex integers are integers even when they contain the
+        // letters e/E (e.g. 0xED5AD4BB hash multipliers must stay
+        // exact u32 values, never float-rounded).
+        I32
+      } else if text.contains(".") || text.contains("e") || text.contains("E") {
         F32
       } else {
         I32
@@ -1331,7 +1355,9 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
             Some(t) => t
             None => {
               let ot = type_of(env, obj)
-              if is_vec(ot) {
+              if prop == "$" {
+                ot
+              } else if is_vec(ot) {
                 swizzle_type(ot, prop)
               } else {
                 F32
@@ -1767,7 +1793,12 @@ fn lower_target(env : Env, target : Expr) -> String {
         Some(a) => a
         None => name
       }
-    Member(obj, prop) => "\{lower_target(env, obj)}.\{prop}"
+    Member(obj, prop) =>
+      if prop == "$" {
+        lower_target(env, obj)
+      } else {
+        "\{lower_target(env, obj)}.\{prop}"
+      }
     Index(obj, idx) => "\{lower_target(env, obj)}[\{lower_expr(env, idx)}]"
     other => lower_expr(env, other)
   }

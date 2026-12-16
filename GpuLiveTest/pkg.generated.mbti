@@ -8,6 +8,8 @@ import {
 }
 
 // Values
+pub fn boids_gpu_fn() -> @TypeGpu.GpuFn
+
 pub fn f32_bits_le(Bytes, Int32) -> Double
 
 pub fn f32_elems(Array[Double]) -> @TypeGpu.Value

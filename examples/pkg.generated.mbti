@@ -37,6 +37,8 @@ pub let next_pos : Array[Double]
 
 pub let next_vel : Array[Double]
 
+pub fn parse_hex_color(String) -> (Double, Double, Double, Double)
+
 pub let wave_curr : Array[Double]
 
 pub let wave_next : Array[Double]

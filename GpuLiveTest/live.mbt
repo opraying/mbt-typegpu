@@ -35,7 +35,7 @@ fn pow2i(n : Int32) -> Double {
       r *= 2.0
     }
   } else {
-    for _ in 0..<(-n) {
+    for _ in 0..<-n {
       r /= 2.0
     }
   }
@@ -44,7 +44,7 @@ fn pow2i(n : Int32) -> Double {
 
 ///|
 fn f32_of_bits(b : UInt32) -> Double {
-  let sign = if (b >> 31) == 1U { -1.0 } else { 1.0 }
+  let sign = if b >> 31 == 1U { -1.0 } else { 1.0 }
   let exp = ((b >> 23) & 0xFFU).reinterpret_as_int()
   let mant = (b & 0x7FFFFFU).to_int64().to_double()
   if exp == 0 {
@@ -95,4 +95,9 @@ pub fn storage_buf(
   )
   buf.write(bytes[:])
   buf
+}
+
+///|
+pub fn boids_gpu_fn() -> @TypeGpu.GpuFn {
+  @examples.workbench_boids_step_workbench_boids_step_gpu_fn
 }

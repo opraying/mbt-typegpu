@@ -273,7 +273,7 @@ fn tokenize(src : String) -> Array[Token] {
       i += 2
       continue
     }
-    if "(){}[],:.;=<>+-*/%!~?&|^".contains(c.to_string()) {
+    if "(){}[],:.;=<>+-*/%!~?&|^$".contains(c.to_string()) {
       toks.push({ tok: Sym(c.to_string()), line, })
       if c == '(' {
         depth += 1
@@ -294,6 +294,11 @@ fn tokenize(src : String) -> Array[Token] {
 struct Parser {
   toks : Array[Token]
   mut pos : Int32
+  // Marked fns declared inside other fn bodies, lifted to
+  // top-level registrations when parsed (see parse_nested_fn).
+  hoisted : Array[MarkedFn]
+  marked_entries : Array[(Int32, Array[Int32], String)]
+  ret_entries : Array[(Int32, String)]
 }
 
 ///|
@@ -483,6 +488,9 @@ enum StmtJ {
   ContinueJ
   SwitchJ(ExprJ, Array[(ExprJ?, Array[StmtJ])])
   PostfixJ(String, ExprJ)
+  // No-op statement emitted where a nested fn definition was
+  // lifted out during parsing (lowers to an empty block).
+  SkipJ
 }
 
 fn wgsl_type_of(mbt_type : String) -> String {
@@ -561,7 +569,92 @@ fn Parser::parse_block(self : Parser) -> Array[StmtJ] {
   stmts
 }
 
+///|
+/// Parse a nested `fn` statement inside a body. A nested fn
+/// carrying a `/// @gpu`-style marker is lifted to a top-level
+/// registration (MoonBit fixtures are scanned, not compiled, so
+/// source nesting/order has no registration semantics — this is
+/// the idiom replacing TS hoisting); unmarked nested fns are
+/// parsed and dropped. Either way the statement itself lowers
+/// to a no-op in the enclosing body; calls to the nested name
+/// resolve as sibling calls via `lower_module`.
+fn Parser::parse_nested_fn(self : Parser) -> StmtJ {
+  let start_line = self.line()
+  ignore(self.next())
+  if self.at_ident("pub") {
+    ignore(self.next())
+  }
+  let fn_name_line = self.line()
+  let name = self.expect_ident()
+  self.expect_sym("(")
+  let params : Array[(String, String)] = []
+  let param_attrs : Array[ParamAttrJ] = []
+  if !self.at_sym(")") {
+    for ;; {
+      let pname = self.expect_ident()
+      self.expect_sym(":")
+      let ty = self.parse_type()
+      let _ = params.push((pname, wgsl_type_of(ty)))
+      param_attrs.push(self.parse_param_attrs())
+      let comma_line = self.line()
+      if !self.eat_sym(",") {
+        break
+      }
+      let after_comma = self.parse_param_attrs(only_line=comma_line)
+      let last_idx = param_attrs.length() - 1
+      param_attrs[last_idx] = merge_param_attr(
+        param_attrs[last_idx],
+        after_comma,
+      )
+      if self.at_sym(")") {
+        break
+      }
+    }
+  }
+  self.expect_sym(")")
+  let ret = if self.eat_sym("->") {
+    let rt = self.parse_type()
+    if rt == "Unit" { None } else { Some(wgsl_type_of(rt)) }
+  } else {
+    None
+  }
+  if !self.at_sym("{") {
+    abort(
+      "gen_typegpu: nested fn '" + name +
+      "' without a body at line \{start_line} is not supported",
+    )
+  }
+  let body = self.parse_block()
+  let entry = match entry_at(self.marked_entries, start_line) {
+    Some(e) => Some(e)
+    None => entry_at(self.marked_entries, fn_name_line)
+  }
+  match entry {
+    Some(e) => {
+      let ret_attr = match ret_attr_at(self.ret_entries, start_line) {
+        Some(v) => Some(v)
+        None => ret_attr_at(self.ret_entries, fn_name_line)
+      }
+      self.hoisted.push({
+        name,
+        params,
+        ret,
+        body,
+        entry: e.0,
+        entry_kind: e.1,
+        param_attrs,
+        ret_attr,
+      })
+    }
+    None => ()
+  }
+  SkipJ
+}
+
 fn Parser::parse_stmt(self : Parser) -> StmtJ {
+  if self.at_ident("fn") {
+    return self.parse_nested_fn()
+  }
   if self.at_ident("let") {
     ignore(self.next())
     let mutable = self.at_ident("mut")
@@ -746,8 +839,13 @@ fn Parser::parse_postfix(self : Parser) -> ExprJ {
       expr = IndexJ(expr, idx)
     } else if self.at_sym(".") {
       ignore(self.next())
-      let name = self.expect_ident()
-      expr = MemberJ(expr, name)
+      if self.at_sym("$") {
+        ignore(self.next())
+        expr = MemberJ(expr, "$")
+      } else {
+        let name = self.expect_ident()
+        expr = MemberJ(expr, name)
+      }
     } else {
       break
     }
@@ -878,7 +976,7 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
   let marked_entries = marked_fn_entries(src)
   let ret_entries = ret_attr_entries(src)
   let toks = tokenize(src)
-  let parser = Parser::{ toks, pos: 0, }
+  let parser = Parser::{ toks, pos: 0, hoisted: [], marked_entries, ret_entries, }
   let fns : Array[MarkedFn] = []
   let lets : Array[TopLet] = []
   while parser.peek() != Eof {
@@ -1145,6 +1243,11 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
     } else {
       parser.skip_item()
     }
+  }
+  // Lifted nested marked fns register after the top-level items
+  // that contained them (discovered during their bodies' parses).
+  for hf in parser.hoisted {
+    fns.push(hf)
   }
   (fns, lets)
 }
@@ -1560,6 +1663,7 @@ fn stmt_code(s : StmtJ) -> String {
     }
     PostfixJ(op, target) =>
       "@TypeGpu.Stmt::Postfix(\{esc_str(op)}, \{expr_code(target)})"
+    SkipJ => "@TypeGpu.Stmt::Block([])"
   }
 }
 
@@ -1571,7 +1675,14 @@ fn dotted_chain(e : ExprJ) -> (String, String)? {
     VarJ(name) => Some((name, name))
     MemberJ(obj, prop) =>
       match dotted_chain(obj) {
-        Some((path, root)) => Some((path + "." + prop, root))
+        // `$` is a transparent deref segment: externals register
+        // under the $-free path (`counter.x`), matching lowering.
+        Some((path, root)) =>
+          if prop == "$" {
+            Some((path, root))
+          } else {
+            Some((path + "." + prop, root))
+          }
         None => None
       }
     _ => None

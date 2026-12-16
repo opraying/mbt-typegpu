@@ -137,6 +137,7 @@ priv struct Sim {
   func : GpuFn
   env : Map[String, SimValue]
   externals : Map[String, SimValue]
+  siblings : Map[String, GpuFn]
   fuel : Ref[Int32]
 }
 
@@ -152,6 +153,40 @@ pub fn simulate(
   externals~ : Map[String, SimValue] = Map([]),
   fuel~ : Int32 = 100000,
 ) -> SimValue {
+  run_simulate(f, args, externals, Map([]), Ref(fuel))
+}
+
+///|
+/// Execute one entry fn of a multi-fn module on the CPU: calls
+/// to sibling fns (by bare name) resolve to those fns (sharing
+/// the host `externals~` map and the `fuel~` budget), mirroring
+/// `lower_module`'s sibling visibility. `entry` selects the fn
+/// by its declared name.
+pub fn simulate_module(
+  fns : Array[GpuFn],
+  entry : String,
+  args : Array[SimValue],
+  externals~ : Map[String, SimValue] = Map([]),
+  fuel~ : Int32 = 100000,
+) -> SimValue {
+  let siblings : Map[String, GpuFn] = Map([])
+  for sib in fns {
+    siblings[sib.name] = sib
+  }
+  match siblings.get(entry) {
+    Some(f) => run_simulate(f, args, externals, siblings, Ref(fuel))
+    None => abort("simulate_module: no fn named '" + entry + "' in module")
+  }
+}
+
+///|
+fn run_simulate(
+  f : GpuFn,
+  args : Array[SimValue],
+  externals : Map[String, SimValue],
+  siblings : Map[String, GpuFn],
+  fuel : Ref[Int32],
+) -> SimValue {
   if args.length() != f.params.length() {
     abort(
       "simulate: '\{f.name}' expects \{f.params.length()} args, got \{args.length()}",
@@ -162,7 +197,7 @@ pub fn simulate(
     let p = f.params[i]
     env[p.name] = coerce_to_type(args[i], p.ty, "param '" + p.name + "'")
   }
-  let sim = { func: f, env, externals, fuel: Ref(fuel), }
+  let sim = { func: f, env, externals, siblings, fuel, }
   // Mirror wgsl.mbt's effective-return logic: tail-evaluate when
   // `ret` is annotated, or when `ret` is `None` but the body
   // effectively returns a value (contains a `return <expr>`).
@@ -811,12 +846,20 @@ fn shift_op(a : SimValue, b : SimValue, left : Bool) -> SimValue {
     b,
     kind,
     fn(x, y) {
-      let raw = y.to_int() % 32
-      let n = if raw < 0 { raw + 32 } else { raw }
-      if left {
-        x << n
+      // WGSL shift semantics: the count is a u32; counts >= 32
+      // (including negative i32 lanes reinterpreted as huge u32)
+      // yield 0 for `<<` and logical `>>`, sign-fill for
+      // arithmetic `>>` of negative values.
+      if y < 0L || y >= 32L {
+        if !left && kind == I32K && x < 0L {
+          -1L
+        } else {
+          0L
+        }
+      } else if left {
+        x << y.to_int()
       } else {
-        x >> n
+        x >> y.to_int()
       }
     },
     "shift",
@@ -1003,11 +1046,25 @@ fn dotted_path(expr : Expr) -> String? {
   match expr {
     Var(name) => Some(name)
     Member(obj, prop) =>
-      match dotted_path(obj) {
-        Some(base) => Some(base + "." + prop)
-        None => None
+      if prop == "$" {
+        dotted_path(obj)
+      } else {
+        match dotted_path(obj) {
+          Some(base) => Some(base + "." + prop)
+          None => None
+        }
       }
     _ => None
+  }
+}
+
+///|
+/// Unwrap transparent `$` deref segments (`counter.$.x` -> the
+/// `counter.x` target chain) for assignment resolution.
+fn strip_dollar(expr : Expr) -> Expr {
+  match expr {
+    Member(obj, "$") => strip_dollar(obj)
+    other => other
   }
 }
 
@@ -1094,6 +1151,9 @@ fn pick_components(
 
 ///|
 fn eval_member(sim : Sim, obj : Expr, prop : String) -> SimValue {
+  if prop == "$" {
+    return eval_expr(sim, obj)
+  }
   // Whole dotted-path external wins first (covers `ext.$` and
   // nested host values), mirroring WGSL lowering's prefix rule
   // for full paths.
@@ -1382,7 +1442,7 @@ fn set_target_value(sim : Sim, target : Expr, v : SimValue) -> Unit {
   match target {
     Var(name) => write_var(sim, name, v)
     Member(obj, prop) =>
-      match obj {
+      match strip_dollar(obj) {
         Var(name) =>
           if prop == "$" {
             match sim.externals.get(name) {
@@ -1768,6 +1828,13 @@ fn eval_call(sim : Sim, callee : String, arg_exprs : Array[Expr]) -> SimValue {
   }
   for a in arg_exprs {
     args.push(eval_expr(sim, a))
+  }
+  match sim.siblings.get(name) {
+    Some(sf) =>
+      if receiver is None {
+        return run_simulate(sf, args, sim.externals, sim.siblings, sim.fuel)
+      }
+    None => ()
   }
   dispatch_call(sim, name, args, callee)
 }

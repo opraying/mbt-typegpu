@@ -152,3 +152,28 @@ test "tsrs externals calls tinyest externals map (externals-calls)" {
     @fixtures_gen.externals_calls_f_gpu_fn, "{v:2,name:\"f\",ast:{params:[],body:[0,[[13,\"a\",[7,\"ext_comptime\",\"x\"]],[13,\"b\",[7,[6,\"ext_runtime\",[]],\"y\"]],[10,[1,\"a\",\"+\",\"b\"]]]]},externals:{\"ext_comptime.x\":() => 1,\"ext_comptime\":() => 1,2,3,4,\"ext_runtime\":() => ext_runtime}}",
   )
 }
+
+///|
+test "tsrs deref member (externals-dereference / shells-wraps-globalt shapes)" {
+  assert_tinyest(
+    @fixtures_gen.tsrs_deref_deref_gpu_fn, "{v:2,name:\"deref\",ast:{params:[],body:[0,[[13,\"a\",[7,[7,\"counter\",\"$\"],\"x\"]],[2,[7,[7,\"counter\",\"$\"],\"y\"],\"+=\",\"a\"],\"a\"]]},externals:{\"counter.x\":() => counter.x,\"counter.y\":() => counter.y}}",
+  )
+  assert_eq(
+    @fixtures_gen.tsrs_deref_deref_gpu_fn.to_wgsl(),
+    "fn deref() -> f32 {\n  let a = counter.x;\n  counter.y += a;\n  return a;\n}\n",
+  )
+}
+
+///|
+test "tsrs nested marked fns lift to top-level registrations" {
+  assert_eq(
+    @fixtures_gen.tsrs_nested_outer_gpu_fn.to_wgsl(),
+    "fn outer(x: f32) -> f32 {\n  {\n  }\n  return (inner(x) + 1.0);\n}\n",
+  )
+  assert_eq(
+    @TypeGpu.lower_module([
+      @fixtures_gen.tsrs_nested_outer_gpu_fn, @fixtures_gen.tsrs_nested_inner_gpu_fn,
+    ]),
+    "fn outer(x: f32) -> f32 {\n  {\n  }\n  return (inner(x) + 1.0);\n}\n\nfn inner(a: f32) -> f32 {\n  return (a * 3.0);\n}\n",
+  )
+}
