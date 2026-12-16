@@ -1,0 +1,9 @@
+import {
+  "opraying/typegpu/TypeGpu" @TypeGpu,
+  "opraying/typegpu/TypeGpu/fixtures_gen" @fixtures_gen,
+  "opraying/typegpu/examples" @examples,
+  "opraying/webgpu/WebGPU" @gpu,
+  "opraying/webgpu/WebGPUNative" @WebGPUNative,
+}
+
+supported_targets = "native"

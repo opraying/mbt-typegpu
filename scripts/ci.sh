@@ -31,4 +31,8 @@ echo "==> 4. Tests native + js"
 moon test --target native TypeGpu TypeGpu/fixtures_gen
 moon test --target js TypeGpu TypeGpu/fixtures_gen
 
+echo "==> 5. Real-GPU validation (native only, wgpu-native/Metal)"
+moon check --deny-warn --target native GpuLiveTest
+moon test --target native GpuLiveTest
+
 echo "CI passed!"

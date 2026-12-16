@@ -1,0 +1,33 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/typegpu/GpuLiveTest"
+
+import {
+  "opraying/typegpu/TypeGpu",
+  "opraying/webgpu/WebGPU",
+  "opraying/webgpu/WebGPUNative",
+}
+
+// Values
+pub fn f32_bits_le(Bytes, Int32) -> Double
+
+pub fn f32_elems(Array[Double]) -> @TypeGpu.Value
+
+pub fn gol_gpu_fn() -> @TypeGpu.GpuFn
+
+pub fn matmul_gpu_fn() -> @TypeGpu.GpuFn
+
+pub fn new_executor() -> @WebGPUNative.WgpuExecutor raise @WebGPU.GpuError
+
+pub fn storage_buf(@WebGPU.GpuDevice, @TypeGpu.Layout, @TypeGpu.Value, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
+
+pub fn u32_elems(Array[UInt32]) -> @TypeGpu.Value
+
+pub fn u32_le(Bytes, Int32) -> UInt32
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

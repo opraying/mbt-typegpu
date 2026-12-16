@@ -2312,6 +2312,10 @@ fn GpuFn::to_wgsl_inner(
     Compute(_, _, _) => true
     _ => false
   }
+  let is_stage_entry = match self.entry {
+    Vertex | Fragment => true
+    _ => false
+  }
   let uname = wgsl_emit_name(self.name) + "_u_params"
   let builtin_params : Array[(Int32, Param)] = []
   let uniform_params : Array[Param] = []
@@ -2357,7 +2361,17 @@ fn GpuFn::to_wgsl_inner(
         Some(ty) =>
           match self.ret_attr {
             Some(a) if !is_compute => " -> @\{a} \{type_name(ty)}"
-            _ => " -> \{type_name(ty)}"
+            _ =>
+              // Designated vertex/fragment entry outputs must
+              // carry a location (or builtin) decoration;
+              // default to `@location(0)` when the author gave
+              // no `@ret`. Standalone (non-entry) lowerings keep
+              // the bare return type for golden compatibility.
+              if is_stage_entry && self.as_entry {
+                " -> @location(0) \{type_name(ty)}"
+              } else {
+                " -> \{type_name(ty)}"
+              }
           }
         None => ""
       }
