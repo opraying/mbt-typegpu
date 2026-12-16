@@ -26,6 +26,8 @@ pub let tsrs_array_forof_f_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_array_forof_g_gpu_fn : @TypeGpu.GpuFn
 
+pub let tsrs_coalesce_f_gpu_fn : @TypeGpu.GpuFn
+
 pub let tsrs_externals_f_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_externals_g_gpu_fn : @TypeGpu.GpuFn
@@ -33,6 +35,10 @@ pub let tsrs_externals_g_gpu_fn : @TypeGpu.GpuFn
 pub let tsrs_index_chain_f_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_literals_edge_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_object_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_object_g_gpu_fn : @TypeGpu.GpuFn
 
 pub let unary_f_gpu_fn : @TypeGpu.GpuFn
 

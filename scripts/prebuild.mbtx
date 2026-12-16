@@ -151,7 +151,7 @@ fn tokenize(src : String) -> Array[Token] {
     } else {
       ""
     }
-    if ["..", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "++", "--", "->", "=>"].contains(two) {
+    if ["..", "==", "!=", "<=", ">=", "&&", "||", "??", "+=", "-=", "*=", "/=", "%=", "++", "--", "->", "=>"].contains(two) {
       toks.push({ tok: Sym(two), line, })
       i += 2
       continue
@@ -257,6 +257,7 @@ enum ExprJ {
   MemberJ(ExprJ, String)
   CallJ(ExprJ, Array[ExprJ])
   ArrayJ(Array[ExprJ])
+  ObjectJ(Array[(String, ExprJ)])
 }
 
 ///|
@@ -562,6 +563,28 @@ fn Parser::parse_primary(self : Parser) -> ExprJ {
       self.expect_sym("]")
       ArrayJ(elems)
     }
+    Sym("{") => {
+      let fields : Array[(String, ExprJ)] = []
+      if !self.at_sym("}") {
+        for ;; {
+          if self.at_sym("}") {
+            break
+          }
+          let fname = self.expect_ident()
+          let fval = if self.eat_sym(":") {
+            self.parse_expr(0)
+          } else {
+            VarJ(fname)
+          }
+          fields.push((fname, fval))
+          if !self.eat_sym(",") {
+            break
+          }
+        }
+      }
+      self.expect_sym("}")
+      ObjectJ(fields)
+    }
     _ => abort("gen_typegpu: unexpected token at line \{self.line()}")
   }
 }
@@ -807,6 +830,12 @@ fn expr_code(e : ExprJ) -> String {
       "@TypeGpu.Expr::Call(\{esc_str(callee_name(callee))}, [\{args.map(a => expr_code(a)).join(", ")}])"
     ArrayJ(elems) =>
       "@TypeGpu.Expr::ArrayLit([\{elems.map(e => expr_code(e)).join(", ")}])"
+    ObjectJ(fields) => {
+      let field_strs = fields.map(f =>
+        "(\{esc_str(f.0)}, \{expr_code(f.1)})"
+      )
+      "@TypeGpu.Expr::ObjectLit([\{field_strs.join(", ")}])"
+    }
   }
 }
 
@@ -902,6 +931,21 @@ fn stmt_code(s : StmtJ) -> String {
   }
 }
 
+///|
+/// `(full dotted path, root name)` for a pure Var/Member chain,
+/// else `None` (chains rooted at calls/index keep old recursion).
+fn dotted_chain(e : ExprJ) -> (String, String)? {
+  match e {
+    VarJ(name) => Some((name, name))
+    MemberJ(obj, prop) =>
+      match dotted_chain(obj) {
+        Some((path, root)) => Some((path + "." + prop, root))
+        None => None
+      }
+    _ => None
+  }
+}
+
 fn collect_free(e : ExprJ, bound : Map[String, Bool], out : Map[String, Bool]) -> Unit {
   match e {
     VarJ(name) => {
@@ -927,9 +971,25 @@ fn collect_free(e : ExprJ, bound : Map[String, Bool], out : Map[String, Bool]) -
       collect_free(obj, bound, out)
       collect_free(idx, bound, out)
     }
-    MemberJ(obj, _) => collect_free(obj, bound, out)
+    MemberJ(obj, prop) => {
+      match dotted_chain(obj) {
+        Some((base, root)) => {
+          if !bound.contains(root) {
+            out[base + "." + prop] = true
+          }
+        }
+        None => collect_free(obj, bound, out)
+      }
+    }
     CallJ(callee, args) => {
-      collect_free(callee, bound, out)
+      match dotted_chain(callee) {
+        Some((_, root)) => {
+          if !bound.contains(root) {
+            out[root] = true
+          }
+        }
+        None => collect_free(callee, bound, out)
+      }
       for a in args {
         collect_free(a, bound, out)
       }
@@ -937,6 +997,11 @@ fn collect_free(e : ExprJ, bound : Map[String, Bool], out : Map[String, Bool]) -
     ArrayJ(elems) => {
       for a in elems {
         collect_free(a, bound, out)
+      }
+    }
+    ObjectJ(fields) => {
+      for (_, v) in fields {
+        collect_free(v, bound, out)
       }
     }
     _ => ()
@@ -1010,7 +1075,7 @@ fn collect_free_stmt(s : StmtJ, bound : Map[String, Bool], out : Map[String, Boo
   }
 }
 
-fn external_of(name : String, lets : Array[TopLet]) -> String {
+fn head_comptime_code(name : String, lets : Array[TopLet]) -> String? {
   for l in lets {
     if l.name == name {
       match l.init {
@@ -1025,7 +1090,7 @@ fn external_of(name : String, lets : Array[TopLet]) -> String {
               }
             }
             if okd.val {
-              return "@TypeGpu.External::F64(\{dv.to_string()})"
+              return Some("@TypeGpu.External::F64(\{dv.to_string()})")
             }
           }
           let oki = Ref(true)
@@ -1036,10 +1101,10 @@ fn external_of(name : String, lets : Array[TopLet]) -> String {
             }
           }
           if oki.val {
-            return "@TypeGpu.External::I64(\{iv})"
+            return Some("@TypeGpu.External::I64(\{iv})")
           }
         }
-        BoolJ(b) => return "@TypeGpu.External::Bool(\{b.to_string()})"
+        BoolJ(b) => return Some("@TypeGpu.External::Bool(\{b.to_string()})")
         CallJ(VarJ("vec4f"), args) if args.length() == 4 => {
           let parts = args.map(a =>
             match a {
@@ -1047,7 +1112,7 @@ fn external_of(name : String, lets : Array[TopLet]) -> String {
               _ => abort("gen_typegpu: non-literal vec4f component")
             }
           )
-          return "@TypeGpu.External::Vec4F(\{parts.join(", ")})"
+          return Some("@TypeGpu.External::Vec4F(\{parts.join(", ")})")
         }
         CallJ(VarJ("vec2f"), args) if args.length() == 2 => {
           let parts = args.map(a =>
@@ -1056,7 +1121,7 @@ fn external_of(name : String, lets : Array[TopLet]) -> String {
               _ => abort("gen_typegpu: non-literal vec2f component")
             }
           )
-          return "@TypeGpu.External::Vec2F(\{parts.join(", ")})"
+          return Some("@TypeGpu.External::Vec2F(\{parts.join(", ")})")
         }
         CallJ(VarJ("vec3f"), args) if args.length() == 3 => {
           let parts = args.map(a =>
@@ -1065,13 +1130,91 @@ fn external_of(name : String, lets : Array[TopLet]) -> String {
               _ => abort("gen_typegpu: non-literal vec3f component")
             }
           )
-          return "@TypeGpu.External::Vec3F(\{parts.join(", ")})"
+          return Some("@TypeGpu.External::Vec3F(\{parts.join(", ")})")
         }
         _ => ()
       }
     }
   }
-  "@TypeGpu.External::FnRef(\{esc_str(name)})"
+  None
+}
+
+fn external_of(name : String, lets : Array[TopLet]) -> String {
+  match head_comptime_code(name, lets) {
+    Some(code) => code
+    None => "@TypeGpu.External::FnRef(\{esc_str(name)})"
+  }
+}
+
+fn split_dotted(s : String) -> Array[String] {
+  s.split(".").map(v => v.to_owned()).collect()
+}
+
+///|
+/// Numeric components of a comptime `vec2f`/`vec3f`/`vec4f` head let.
+fn head_vec_components(name : String, lets : Array[TopLet]) -> Array[Double]? {
+  for l in lets {
+    if l.name == name {
+      match l.init {
+        CallJ(VarJ(fname), args) if fname == "vec2f" || fname == "vec3f" || fname == "vec4f" => {
+          let comps : Array[Double] = []
+          for a in args {
+            match a {
+              NumJ(t) => {
+                let ok = Ref(true)
+                let v = @string.parse_double(t.trim()) catch {
+                  _ => {
+                    ok.val = false
+                    0.0
+                  }
+                }
+                if !ok.val {
+                  return None
+                }
+                comps.push(v)
+              }
+              _ => return None
+            }
+          }
+          return Some(comps)
+        }
+        _ => ()
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Projected comptime external code for a vec swizzle/member segment
+/// (`x`/`y`/`z`/`w`, also `r`/`g`/`b`/`a` aliases, length 1-4).
+fn project_vec_code(comps : Array[Double], seg : String) -> String? {
+  let chars : Array[Char] = seg.iter().collect()
+  if chars.is_empty() {
+    return None
+  }
+  let idxs : Array[Int32] = []
+  for c in chars {
+    let idx = match c {
+      'x' | 'r' => 0
+      'y' | 'g' => 1
+      'z' | 'b' => 2
+      'w' | 'a' => 3
+      _ => return None
+    }
+    if idx >= comps.length() {
+      return None
+    }
+    idxs.push(idx)
+  }
+  let parts = idxs.map(i => comps[i].to_string())
+  match idxs.length() {
+    1 => Some("@TypeGpu.External::F64(\{parts[0]})")
+    2 => Some("@TypeGpu.External::Vec2F(\{parts.join(", ")})")
+    3 => Some("@TypeGpu.External::Vec3F(\{parts.join(", ")})")
+    4 => Some("@TypeGpu.External::Vec4F(\{parts.join(", ")})")
+    _ => None
+  }
 }
 
 fn storage_elem_of(name : String, lets : Array[TopLet]) -> String? {
@@ -1114,12 +1257,69 @@ async fn emit_for_file(src_path : String, out_mbt : String, out_wgsl : String) -
       }
     }
     let ext_parts : Array[String] = []
-    for name in free.keys() {
+    let emitted_ext : Map[String, Bool] = Map([])
+    for key in free.keys() {
+      let segs = split_dotted(key)
+      let head = segs[0]
+      let is_storage = match storage_elem_of(head, lets) {
+        Some(_) => true
+        None => false
+      }
       // Scalar conversion callees (u32(...), i32(...), f32(...)) are
       // WGSL builtins handled by lowering, not captured externals.
-      if !bound.contains(name) && storage_elem_of(name, lets) is None &&
-        name != "u32" && name != "i32" && name != "f32" {
-        ext_parts.push("\{esc_str(name)}: \{external_of(name, lets)}")
+      let skip = bound.contains(head) || is_storage
+      if !skip {
+        if segs.length() == 1 {
+          if key != "u32" && key != "i32" && key != "f32" &&
+            !emitted_ext.contains(key) {
+            ext_parts.push("\{esc_str(key)}: \{external_of(key, lets)}")
+            emitted_ext[key] = true
+          }
+        } else {
+          match head_vec_components(head, lets) {
+            Some(comps) =>
+              match project_vec_code(comps, segs[1]) {
+                Some(code) if segs.length() == 2 => {
+                  // Projected per-path comptime entry; the head vec
+                  // entry is retained alongside it so WGSL lowering
+                  // keeps emitting vec(...).component byte-identically.
+                  if !emitted_ext.contains(key) {
+                    ext_parts.push("\{esc_str(key)}: \{code}")
+                    emitted_ext[key] = true
+                  }
+                  if !emitted_ext.contains(head) {
+                    ext_parts.push("\{esc_str(head)}: \{external_of(head, lets)}")
+                    emitted_ext[head] = true
+                  }
+                }
+                _ => {
+                  // Non-projectable member of a comptime head:
+                  // fall back to head-name registration (as before).
+                  if !emitted_ext.contains(head) {
+                    ext_parts.push("\{esc_str(head)}: \{external_of(head, lets)}")
+                    emitted_ext[head] = true
+                  }
+                }
+              }
+            None =>
+              match head_comptime_code(head, lets) {
+                Some(_) => {
+                  if !emitted_ext.contains(head) {
+                    ext_parts.push("\{esc_str(head)}: \{external_of(head, lets)}")
+                    emitted_ext[head] = true
+                  }
+                }
+                None => {
+                  if !emitted_ext.contains(key) {
+                    ext_parts.push(
+                      "\{esc_str(key)}: @TypeGpu.External::FnRef(\{esc_str(key)})",
+                    )
+                    emitted_ext[key] = true
+                  }
+                }
+              }
+          }
+        }
       }
     }
     let param_parts = f.params.map(fn(p) {

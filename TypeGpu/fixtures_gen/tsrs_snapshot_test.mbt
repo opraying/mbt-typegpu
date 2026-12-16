@@ -22,7 +22,7 @@ test "tsrs externals f: calls with args + comptime inlining (wgsl)" {
 test "tsrs externals g: repeated nested member usages + computed access" {
   assert_tinyest(
     @fixtures_gen.tsrs_externals_g_gpu_fn,
-    "{v:2,name:\"g\",ast:{params:[{type:\"i\",name:\"o\"}],body:[0,[[13,\"a\",[7,\"cfg\",\"multiplier\"]],[13,\"b\",[7,\"cfg\",\"zero\"]],[13,\"c\",[7,\"cfg\",\"multiplier\"]],[13,\"d\",[8,\"o\",[103,\"k\"]]],[10,[1,[1,[1,\"a\",\"+\",\"b\"],\"+\",\"c\"],\"+\",\"d\"]]]]},externals:{\"cfg\":() => cfg}}",
+    "{v:2,name:\"g\",ast:{params:[{type:\"i\",name:\"o\"}],body:[0,[[13,\"a\",[7,\"cfg\",\"multiplier\"]],[13,\"b\",[7,\"cfg\",\"zero\"]],[13,\"c\",[7,\"cfg\",\"multiplier\"]],[13,\"d\",[8,\"o\",[103,\"k\"]]],[10,[1,[1,[1,\"a\",\"+\",\"b\"],\"+\",\"c\"],\"+\",\"d\"]]]]},externals:{\"cfg.multiplier\":() => cfg.multiplier,\"cfg.zero\":() => cfg.zero}}",
   )
   assert_eq(
     @fixtures_gen.tsrs_externals_g_gpu_fn.to_wgsl(),

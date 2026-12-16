@@ -472,3 +472,42 @@ test "wgsl tail if-expression with multi-statement branch returns" {
     err => abort(err.to_string())
   }
 }
+
+///|
+test "reserved WGSL names are renamed on emit (smooth keyword, _ loop var)" {
+  let f = @TypeGpu.GpuFn::new(
+    "k",
+    params=[fp("a")],
+    ret=Some(@TypeGpu.WgslType::F32),
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Let("smooth", false, @TypeGpu.Expr::Var("a")),
+      @TypeGpu.Stmt::For(
+        @TypeGpu.Stmt::Let("_", true, @TypeGpu.Expr::Num("0")),
+        @TypeGpu.Expr::Bin(
+          @TypeGpu.BinOp::Lt,
+          @TypeGpu.Expr::Var("_"),
+          @TypeGpu.Expr::Num("5"),
+        ),
+        @TypeGpu.Stmt::Postfix("++", @TypeGpu.Expr::Var("_")),
+        @TypeGpu.Stmt::Block([
+          @TypeGpu.Stmt::Assign(
+            @TypeGpu.Expr::Var("smooth"),
+            "=",
+            @TypeGpu.Expr::Var("smooth"),
+          ),
+        ]),
+      ),
+      @TypeGpu.Stmt::Return(Some(@TypeGpu.Expr::Var("smooth"))),
+    ]),
+  )
+  let wgsl = f.to_wgsl()
+  assert_eq(wgsl.contains("let smooth_ ="), true) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(wgsl.contains("for (var _i = 0; (_i < 5); _i++)"), true) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(wgsl.contains("return smooth_;"), true) catch {
+    err => abort(err.to_string())
+  }
+}

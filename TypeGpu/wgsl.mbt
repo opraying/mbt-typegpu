@@ -28,6 +28,52 @@ fn type_name(ty : WgslType) -> String {
 }
 
 ///|
+///|
+/// Whether `name` is a WGSL reserved keyword and therefore cannot be
+/// emitted as aplain identifier (e.g. `smooth` is reserved for
+/// interpolation qualifiers — naga rejects `let smooth = ...`).
+fn is_wgsl_reserved(name : String) -> Bool {
+  match name {
+    "and" | "or" | "xor" | "do" | "override" | "namespace" | "using" |
+    "opaque" | "require" | "typedef" | "inline" | "noinline" | "smooth" |
+    "flat" | "centroid" | "module" | "alias" | "alignas" | "self" |
+    "super" | "this" | "extends" | "trait" | "unsafe" | "async" |
+    "await" | "cast" | "comp" | "concept" | "const_assert" | "enum" |
+    "export" | "extern" | "fallthrough" | "filter" | "func" | "global" |
+    "goto" | "group" | "import" | "instance" | "interface" | "internal" |
+    "is" | "layout" | "local" | "match" | "mut" | "new" | "nil" | "not" |
+    "null" | "of" | "operator" | "out" | "package" | "patch" | "private" |
+    "protected" | "public" | "ref" | "requires" | "restrict" | "signed" |
+    "some" | "static" | "template" | "throws" | "typeof" | "union" |
+    "unsigned" | "use" | "virtual" | "volatile" | "where" | "yield" |
+    "be32" | "binding_array" | "block" | "case" | "class" | "data" |
+    "default" | "derive" | "final" | "forall" | "friend" | "packed" |
+    "packing" | "property" | "shared" | "type" | "var" | "let" | "fn" |
+    "struct" | "if" | "else" | "for" | "while" | "loop" | "switch" |
+    "return" | "break" | "continue" | "discard" | "true" | "false" |
+    "as" => true
+    _ => false
+  }
+}
+
+///|
+/// The identifier to emit for a source name: reserved WGSL keywords
+/// and the lone `_` (not a valid WGSL identifier) gain a trailing
+/// underscore. Callers record the rename in `Env.aliases` so later
+/// reads/writes emit the same spelling.
+fn wgsl_emit_name(name : String) -> String {
+  if name == "_" {
+    // A lone `_` is not a valid WGSL identifier (and neither is the
+    // `__` prefix), so loop variables named `_` become `_i`.
+    "_i"
+  } else if is_wgsl_reserved(name) {
+    name + "_"
+  } else {
+    name
+  }
+}
+
+///|
 fn is_vec(ty : WgslType) -> Bool {
   match ty {
     Vec2f | Vec3f | Vec4f | Vec2u | Vec3u | Vec4u | Vec2i | Vec3i | Vec4i =>
@@ -218,6 +264,84 @@ fn promote_pair(
 ///|
 
 ///|
+/// Dotted path for a pure Var/Member chain (`cfg.multiplier`), else
+/// `None` (chains rooted at calls/index keep recursive lowering).
+fn dotted_path_of(expr : Expr) -> String? {
+  match expr {
+    Var(name) => Some(name)
+    Member(obj, prop) =>
+      match dotted_path_of(obj) {
+        Some(base) => Some(base + "." + prop)
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn dotted_suffix(path : String, prefix : String) -> String {
+  if path == prefix {
+    return ""
+  }
+  let parts = path.split(".").map(v => v.to_owned()).collect()
+  let nprefix = prefix.split(".").map(v => v.to_owned()).collect()
+  let rest : Array[String] = []
+  let mut i = nprefix.length()
+  while i < parts.length() {
+    rest.push(parts[i])
+    i += 1
+  }
+  if rest.is_empty() {
+    ""
+  } else {
+    "." + rest.join(".")
+  }
+}
+
+///|
+/// Longest dotted prefix of `path` present in `externals`. With
+/// `proper_only` the full path itself is skipped; with
+/// `comptime_only`, `FnRef` entries are skipped.
+fn prefix_external(
+  env : Env,
+  path : String,
+  proper_only : Bool,
+  comptime_only : Bool,
+) -> (String, External)? {
+  let parts = path.split(".").map(v => v.to_owned()).collect()
+  let mut i = parts.length() - 1
+  if proper_only {
+    i -= 1
+  }
+  while i >= 0 {
+    let b = StringBuilder()
+    let mut j = 0
+    while j <= i {
+      if j > 0 {
+        b.write_string(".")
+      }
+      b.write_string(parts[j])
+      j += 1
+    }
+    let prefix = b.to_string()
+    match env.externals.get(prefix) {
+      Some(ext) => {
+        let is_fnref = match ext {
+          FnRef(_) => true
+          _ => false
+        }
+        if !(comptime_only && is_fnref) {
+          return Some((prefix, ext))
+        }
+      }
+      None => ()
+    }
+    i -= 1
+  }
+  None
+}
+
+///|
 fn type_of(env : Env, expr : Expr) -> WgslType {
   match expr {
     Num(text) =>
@@ -260,11 +384,34 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
         _ => F32
       }
     Member(obj, prop) => {
-      let ot = type_of(env, obj)
-      if is_vec(ot) {
-        swizzle_type(ot, prop)
-      } else {
-        F32
+      let full = match dotted_path_of(obj) {
+        Some(base) => Some(base + "." + prop)
+        None => None
+      }
+      let projected : WgslType? = match full {
+        Some(p) => {
+          match prefix_external(env, p, false, false) {
+            Some((prefix, ext)) =>
+              if prefix == p {
+                Some(external_type(ext))
+              } else {
+                None
+              }
+            None => None
+          }
+        }
+        None => None
+      }
+      match projected {
+        Some(t) => t
+        None => {
+          let ot = type_of(env, obj)
+          if is_vec(ot) {
+            swizzle_type(ot, prop)
+          } else {
+            F32
+          }
+        }
       }
     }
     Call(callee, _) =>
@@ -384,7 +531,41 @@ fn lower_expr(env : Env, expr : Expr) -> String {
         Str(prop) => "\{lower_expr(env, obj)}.\{prop}"
         _ => "\{lower_expr(env, obj)}[\{lower_expr(env, idx)}]"
       }
-    Member(obj, prop) => "\{lower_expr(env, obj)}.\{prop}"
+    Member(obj, prop) => {
+      let full = match dotted_path_of(obj) {
+        Some(base) => Some(base + "." + prop)
+        None => None
+      }
+      match full {
+        Some(p) => {
+          // A shorter comptime prefix (e.g. a head vec external)
+          // keeps the historical `vec3f(...).z` WGSL; otherwise the
+          // longest dotted prefix in externals wins, inlining a
+          // projected comptime scalar or emitting the FnRef name.
+          let proper_source : String? =
+            match prefix_external(env, p, true, true) {
+              Some((prefix, ext)) =>
+                Some(external_literal(ext) + dotted_suffix(p, prefix))
+              None => None
+            }
+          match proper_source {
+            Some(text) => text
+            None =>
+              match prefix_external(env, p, false, false) {
+                Some((prefix, ext)) => {
+                  let suffix = dotted_suffix(p, prefix)
+                  match ext {
+                    FnRef(name) => name + suffix
+                    _ => external_literal(ext) + suffix
+                  }
+                }
+                None => "\{lower_expr(env, obj)}.\{prop}"
+              }
+          }
+        }
+        None => "\{lower_expr(env, obj)}.\{prop}"
+      }
+    }
     Call(callee, args) => {
       let arg_strs = args.map(a => lower_expr(env, a)).join(", ")
       match env.externals.get(callee) {
@@ -498,8 +679,12 @@ fn lower_stmt(
     Let(name, mutable, init) => {
       let ty = type_of(env, init)
       env.vars[name] = ty
+      let ename = wgsl_emit_name(name)
+      if ename != name {
+        env.aliases[name] = ename
+      }
       let kw = if mutable { "var" } else { "let" }
-      out.write_string("\{pad}\{kw} \{name} = \{lower_expr(env, init)};\n")
+      out.write_string("\{pad}\{kw} \{ename} = \{lower_expr(env, init)};\n")
     }
     Assign(target, op, value) => {
       let tt = type_of(env, target)
@@ -536,12 +721,16 @@ fn lower_stmt(
         _ => F32
       }
       env.vars[name] = elem_ty
+      let ename = wgsl_emit_name(name)
+      if ename != name {
+        env.aliases[name] = ename
+      }
       let kw = if mutable { "var" } else { "let" }
       out.write_string(
         "\{pad}for (var _idx = 0u; _idx < arrayLength(\{lower_expr(env, iter)}); _idx++) {\n",
       )
       out.write_string(
-        "\{indent_str(indent + 1)}\{kw} \{name} = \{lower_expr(env, iter)}[_idx];\n",
+        "\{indent_str(indent + 1)}\{kw} \{ename} = \{lower_expr(env, iter)}[_idx];\n",
       )
       // Re-emit body statements at the deeper indent.
       match body {
@@ -678,6 +867,10 @@ fn GpuFn::to_wgsl_inner(
   let env : Env = { vars: {}, externals: self.externals, aliases: {}, }
   for p in self.params {
     env.vars[p.name] = p.ty
+    let ename = wgsl_emit_name(p.name)
+    if ename != p.name {
+      env.aliases[p.name] = ename
+    }
   }
   for (name, elem) in self.storage {
     env.vars[name] = ArrayOf(elem)
@@ -703,11 +896,13 @@ fn GpuFn::to_wgsl_inner(
     builtin_params
       .map(p => {
         let attr = compute_builtin_attr(p.name).unwrap_or("")
-        "@builtin(\{attr}) \{p.name}: \{type_name(p.ty)}"
+        "@builtin(\{attr}) \{wgsl_emit_name(p.name)}: \{type_name(p.ty)}"
       })
       .join(", ")
   } else {
-    self.params.map(p => "\{p.name}: \{type_name(p.ty)}").join(", ")
+    self.params
+      .map(p => "\{wgsl_emit_name(p.name)}: \{type_name(p.ty)}")
+      .join(", ")
   }
   let effective_ret = match self.ret {
     Some(ty) => Some(ty)
