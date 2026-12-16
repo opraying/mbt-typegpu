@@ -160,7 +160,11 @@ pub fn simulate(
     env[p.name] = coerce_to_type(args[i], p.ty, "param '" + p.name + "'")
   }
   let sim = { func: f, env, externals, fuel: Ref(fuel), }
-  let flow = exec_stmt(sim, f.body)
+  let flow = if f.ret is Some(_) {
+    eval_tail_block(sim, f.body)
+  } else {
+    exec_stmt(sim, f.body)
+  }
   match flow {
     Return(v) =>
       match f.ret {
@@ -381,6 +385,41 @@ fn map3(
 }
 
 ///|
+///|
+/// Reinterpret signed integer components as their u32 bit patterns
+/// (WGSL promotion of i32 to u32 is a bit reinterpretation, not a
+/// numeric conversion: -1 becomes 4294967295).
+fn to_u32_value(v : SimValue) -> SimValue {
+  match v {
+    Int(x) => UInt(x.reinterpret_as_uint())
+    VecI(a) => VecU(a.map(x => x.reinterpret_as_uint()))
+    other => other
+  }
+}
+
+///|
+/// Rebuild an integer SimValue from Int64 lanes without passing
+/// through Double (which loses low bits above 2^53, corrupting
+/// u32 products like 0xFFFFFFFF * 0xFFFFFFFF).
+fn rebuild_i64(kind : SimKind, vec : Bool, comps : Array[Int64]) -> SimValue {
+  match kind {
+    U32K =>
+      if vec {
+        VecU(comps.map(c => c.to_uint()))
+      } else {
+        UInt(comps[0].to_uint())
+      }
+    I32K =>
+      if vec {
+        VecI(comps.map(c => c.to_int()))
+      } else {
+        Int(comps[0].to_int())
+      }
+    F32K => abort("simulate: rebuild_i64 with float kind")
+  }
+}
+
+///|
 fn map2_i64(
   a : SimValue,
   b : SimValue,
@@ -388,14 +427,19 @@ fn map2_i64(
   f : (Int64, Int64) -> Int64,
   ctx : String,
 ) -> SimValue {
-  let ca = comps_i64(a, ctx)
-  let cb = comps_i64(b, ctx)
-  let n = broadcast_len(ca.length(), cb.length(), ctx)
-  let out : Array[Double] = []
-  for i in 0..<n {
-    out.push(f(ca[i % ca.length()], cb[i % cb.length()]).to_double())
+  let (a2, b2) = if kind == U32K {
+    (to_u32_value(a), to_u32_value(b))
+  } else {
+    (a, b)
   }
-  rebuild(kind, sim_is_vec(a) || sim_is_vec(b), out)
+  let ca = comps_i64(a2, ctx)
+  let cb = comps_i64(b2, ctx)
+  let n = broadcast_len(ca.length(), cb.length(), ctx)
+  let out : Array[Int64] = []
+  for i in 0..<n {
+    out.push(f(ca[i % ca.length()], cb[i % cb.length()]))
+  }
+  rebuild_i64(kind, sim_is_vec(a) || sim_is_vec(b), out)
 }
 
 ///|
@@ -729,6 +773,57 @@ fn bitwise_op(a : SimValue, b : SimValue, mode : String) -> SimValue {
 }
 
 ///|
+///|
+fn comps_u32(v : SimValue, ctx : String) -> Array[UInt32] {
+  match v {
+    UInt(x) => [x]
+    VecU(a) => a.copy()
+    Int(x) => [x.reinterpret_as_uint()]
+    VecI(a) => a.map(x => x.reinterpret_as_uint())
+    Scalar(x) => [x.to_int64().to_uint()]
+    VecF(a) => a.map(x => x.to_int64().to_uint())
+    _ => abort("simulate: integer components expected (" + ctx + ")")
+  }
+}
+
+///|
+fn compare_u32(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
+  let ca = comps_u32(a, "comparison")
+  let cb = comps_u32(b, "comparison")
+  match op {
+    Eq | NotEq => {
+      let mut eq = ca.length() == cb.length()
+      if eq {
+        let mut i = 0
+        while i < ca.length() {
+          if ca[i] != cb[i] {
+            eq = false
+          }
+          i += 1
+        }
+      }
+      Bool(if op == Eq { eq } else { !eq })
+    }
+    _ => {
+      if ca.length() == 1 && cb.length() == 1 {
+        let (x, y) = (ca[0], cb[0])
+        Bool(
+          match op {
+            Lt => x < y
+            LtEq => x <= y
+            Gt => x > y
+            GtEq => x >= y
+            _ => abort("simulate: bad comparison")
+          },
+        )
+      } else {
+        abort("simulate: vec ordered comparison unsupported in simulate v1")
+      }
+    }
+  }
+}
+
+///|
 fn compare(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
   match (a, b) {
     (Bool(x), Bool(y)) =>
@@ -740,7 +835,10 @@ fn compare(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
         },
       )
     _ =>
-      if sim_is_vec(a) || sim_is_vec(b) {
+      if promote_kind(kind_of(a, "comparison"), kind_of(b, "comparison")) ==
+        U32K {
+        compare_u32(op, a, b)
+      } else if sim_is_vec(a) || sim_is_vec(b) {
         match op {
           Eq | NotEq => {
             let ca = comps_of(a, "comparison")
@@ -1055,6 +1153,11 @@ fn eval_expr(sim : Sim, expr : Expr) -> SimValue {
       } else {
         match op {
           Eq | NotEq | Lt | LtEq | Gt | GtEq => compare(op, lv, rv)
+          Shl => shift_op(lv, rv, true)
+          Shr => shift_op(lv, rv, false)
+          BitAnd => bitwise_op(lv, rv, "&")
+          BitOr => bitwise_op(lv, rv, "|")
+          BitXor => bitwise_op(lv, rv, "^")
           _ => arith(op, lv, rv)
         }
       }
@@ -1320,6 +1423,71 @@ fn exec_block(sim : Sim, stmts : Array[Stmt]) -> SimFlow {
     }
   }
   Normal
+}
+
+///|
+///|
+/// Execute a statement in tail position of a value-returning fn,
+/// mirroring `wgsl.mbt`'s `lower_tail_stmt`: a trailing expression
+/// statement becomes the return value, and tail `if`/`switch`
+/// branches recurse into their final statements.
+fn eval_tail_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
+  match stmt {
+    ExprStmt(e) => Return(eval_expr(sim, e))
+    If(cond, a, b) =>
+      if truthy(eval_expr(sim, cond)) {
+        eval_tail_block(sim, a)
+      } else {
+        match b {
+          Some(bb) => eval_tail_block(sim, bb)
+          None => Normal
+        }
+      }
+    Switch(disc, cases) => {
+      let dv = eval_expr(sim, disc)
+      let mut chosen : Stmt? = None
+      let mut default_body : Stmt? = None
+      for (cexpr, cbody) in cases {
+        match cexpr {
+          Some(ce) =>
+            if chosen is None && sim_equal(eval_expr(sim, ce), dv) {
+              chosen = Some(cbody)
+            }
+          None => default_body = Some(cbody)
+        }
+      }
+      match chosen {
+        Some(body) => eval_tail_block(sim, body)
+        None =>
+          match default_body {
+            Some(body) => eval_tail_block(sim, body)
+            None => Normal
+          }
+      }
+    }
+    Block(_) => eval_tail_block(sim, stmt)
+    _ => exec_stmt(sim, stmt)
+  }
+}
+
+///|
+fn eval_tail_block(sim : Sim, stmt : Stmt) -> SimFlow {
+  match stmt {
+    Block(ss) => {
+      let n = ss.length()
+      if n == 0 {
+        return Normal
+      }
+      for i in 0..<(n - 1) {
+        match exec_stmt(sim, ss[i]) {
+          Normal => ()
+          flow => return flow
+        }
+      }
+      eval_tail_stmt(sim, ss[n - 1])
+    }
+    other => eval_tail_stmt(sim, other)
+  }
 }
 
 ///|
@@ -1725,7 +1893,7 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
       map3(x, y, z, (xx, yy, zz) => xx * yy + zz, name)
     }
     "quantizeToF16" =>
-      map1(a1(name, args), x => Float::from_double(x).to_double(), name)
+      map1(a1(name, args), x => quantize_f16(x), name)
     "saturate" => map1(a1(name, args), x => clamp01(x), name)
     "radians" => map1(a1(name, args), x => x * (sim_pi() / 180.0), name)
     "degrees" => map1(a1(name, args), x => x * (180.0 / sim_pi()), name)
@@ -1734,7 +1902,7 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
     "ceil" => map1(a1(name, args), x => x.ceil(), name)
     "floor" => map1(a1(name, args), x => x.floor(), name)
     "trunc" => map1(a1(name, args), x => x.trunc(), name)
-    "round" => map1(a1(name, args), x => round_half_away(x), name)
+    "round" => map1(a1(name, args), x => round_ties_even(x), name)
     "fract" => map1(a1(name, args), x => x - x.floor(), name)
     "sign" =>
       map1(
@@ -1976,25 +2144,16 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
     "countTrailingZeros" =>
       uint_map1(a1(name, args), x => count_trailing_zeros(x), name)
     "countOneBits" => uint_map1(a1(name, args), x => count_one_bits(x), name)
-    "firstLeadingBit" =>
-      uint_map1(a1(name, args), x => first_leading_bit(x), name)
-    "firstTrailingBit" =>
-      uint_map1(a1(name, args), x => first_trailing_bit(x), name)
+    "firstLeadingBit" => first_leading_bit_value(a1(name, args), name)
+    "firstTrailingBit" => first_trailing_bit_value(a1(name, args), name)
     "reverseBits" => uint_map1(a1(name, args), x => reverse_bits(x), name)
     "extractBits" => {
       let (e, off_v, cnt_v) = a3(name, args)
-      uint_map3(e, off_v, cnt_v, (ee, oo, cc) => extract_bits(ee, oo, cc), name)
+      extract_bits_value(e, off_v, cnt_v, name)
     }
     "insertBits" => {
       need_args(name, args, 4)
-      uint_map4(
-        args[0],
-        args[1],
-        args[2],
-        args[3],
-        (ee, ins, oo, cc) => insert_bits(ee, ins, oo, cc),
-        name,
-      )
+      insert_bits_value(args[0], args[1], args[2], args[3], name)
     }
     "dot4U8Packed" => {
       let (x, y) = a2(name, args)
@@ -2280,20 +2439,18 @@ fn count_one_bits(x : UInt32) -> UInt32 {
 ///|
 fn first_leading_bit(x : UInt32) -> UInt32 {
   if x == 0U {
-    0U
+    0xFFFFFFFFU
   } else {
-    let clz = count_leading_zeros(x).reinterpret_as_int()
-    1U << (31 - clz)
+    (31 - count_leading_zeros(x).reinterpret_as_int()).to_int64().to_uint()
   }
 }
 
 ///|
 fn first_trailing_bit(x : UInt32) -> UInt32 {
   if x == 0U {
-    0U
+    0xFFFFFFFFU
   } else {
-    let ctz = count_trailing_zeros(x).reinterpret_as_int()
-    1U << ctz
+    count_trailing_zeros(x)
   }
 }
 
@@ -2321,9 +2478,32 @@ fn bit_mask(count : UInt32) -> UInt32 {
 }
 
 ///|
+fn umin32(a : UInt32, b : UInt32) -> UInt32 {
+  if a < b { a } else { b }
+}
+
+///|
 fn extract_bits(e : UInt32, offset : UInt32, count : UInt32) -> UInt32 {
-  let off = offset.reinterpret_as_int() & 31
-  ush(e, off) & bit_mask(count)
+  let off = umin32(offset, 32U)
+  let c = umin32(count, 32U - off)
+  ush(e, off.reinterpret_as_int()) & bit_mask(c)
+}
+
+///|
+fn extract_bits_i32(x : Int32, offset : UInt32, count : UInt32) -> Int32 {
+  let o = umin32(offset, 32U)
+  let c = umin32(count, 32U - o)
+  if c == 0U {
+    return 0
+  }
+  let ux = x.reinterpret_as_uint()
+  let shifted = ush(ux, o.reinterpret_as_int()) & bit_mask(c)
+  let sign_bit = shifted & (1U << (c.reinterpret_as_int() - 1))
+  if sign_bit != 0U {
+    (shifted | (0xFFFFFFFFU << c.reinterpret_as_int())).reinterpret_as_int()
+  } else {
+    shifted.reinterpret_as_int()
+  }
 }
 
 ///|
@@ -2333,9 +2513,10 @@ fn insert_bits(
   offset : UInt32,
   count : UInt32,
 ) -> UInt32 {
-  let off = offset.reinterpret_as_int() & 31
-  let shifted_mask = bit_mask(count) << off
-  (base & bit_not_u32(shifted_mask)) | ((ins << off) & shifted_mask)
+  let off = umin32(offset, 32U)
+  let c = umin32(count, 32U - off)
+  let shifted_mask = bit_mask(c) << off.reinterpret_as_int()
+  (base & bit_not_u32(shifted_mask)) | ((ins << off.reinterpret_as_int()) & shifted_mask)
 }
 
 ///|
@@ -2389,7 +2570,10 @@ priv enum PackMode {
 fn pack_byte(c : Double, mode : PackMode) -> UInt32 {
   match mode {
     PackU8 => c.to_int64().to_uint() & 0xFFU
-    PackU8Clamp => round_half_away(c).to_int64().to_uint() & 0xFFU
+    PackU8Clamp => {
+      let clamped = if c < 0.0 { 0.0 } else if c > 255.0 { 255.0 } else { c }
+      round_half_away(clamped).to_int64().to_uint() & 0xFFU
+    }
     PackI8 => c.to_int64().to_uint() & 0xFFU
     PackI8Clamp => {
       let r = round_half_away(c)
@@ -2917,7 +3101,155 @@ fn frexp_value(name : String, args : Array[SimValue]) -> SimValue {
 fn modf_value(name : String, args : Array[SimValue]) -> SimValue {
   need_args(name, args, 1)
   let x = to_double(args[0], name)
-  let fl = @libm.floor(x)
-  let whole = if x >= 0.0 { fl } else { -@libm.floor(-x) }
-  VecF([x - fl, whole])
+  let whole = if x >= 0.0 {
+    @libm.floor(x)
+  } else {
+    -@libm.floor(-x)
+  }
+  VecF([x - whole, whole])
+}
+
+///|
+/// WGSL `quantizeToF16`: round-to-nearest-even to f16 precision via
+/// the schema layer's exact bit conversion, flushing f16
+/// subnormals to signed zero.
+fn quantize_f16(x : Double) -> Double {
+  let bits = double_to_f16_bits(x)
+  let exp = (bits >> 10) & 0x1F
+  let mant = bits & 0x03FF
+  if exp == 0 && mant != 0 {
+    if (bits >> 15) == 1 { -0.0 } else { 0.0 }
+  } else {
+    decl_f16_bits_to_double(bits)
+  }
+}
+
+///|
+/// WGSL `round`: round to nearest, ties to even.
+fn round_ties_even(x : Double) -> Double {
+  if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 {
+    return x
+  }
+  if x >= 4503599627370496.0 || x <= -4503599627370496.0 {
+    return x
+  }
+  let f = @libm.floor(x)
+  let d = x - f
+  if d < 0.5 {
+    f
+  } else if d > 0.5 {
+    f + 1.0
+  } else if f.to_int64() % 2L == 0L {
+    f
+  } else {
+    f + 1.0
+  }
+}
+
+///|
+fn first_leading_bit_value(v : SimValue, ctx : String) -> SimValue {
+  match v {
+    Int(x) => Int(first_leading_bit_i32(x))
+    VecI(a) => VecI(a.map(x => first_leading_bit_i32(x)))
+    UInt(x) => UInt(first_leading_bit(x))
+    VecU(a) => VecU(a.map(x => first_leading_bit(x)))
+    Scalar(x) => UInt(first_leading_bit(x.to_int64().to_uint()))
+    VecF(a) => VecU(a.map(x => first_leading_bit(x.to_int64().to_uint())))
+    _ => abort("simulate: firstLeadingBit operand unsupported (" + ctx + ")")
+  }
+}
+
+///|
+fn first_leading_bit_i32(x : Int32) -> Int32 {
+  let ux = x.reinterpret_as_uint()
+  let smask = 0U - (ux >> 31)
+  let d = ux ^ smask
+  if d == 0U {
+    -1
+  } else {
+    31 - count_leading_zeros(d).reinterpret_as_int()
+  }
+}
+
+///|
+fn first_trailing_bit_value(v : SimValue, ctx : String) -> SimValue {
+  match v {
+    Int(x) => Int(first_trailing_bit_i32(x))
+    VecI(a) => VecI(a.map(x => first_trailing_bit_i32(x)))
+    UInt(x) => UInt(first_trailing_bit(x))
+    VecU(a) => VecU(a.map(x => first_trailing_bit(x)))
+    Scalar(x) => UInt(first_trailing_bit(x.to_int64().to_uint()))
+    VecF(a) => VecU(a.map(x => first_trailing_bit(x.to_int64().to_uint())))
+    _ => abort("simulate: firstTrailingBit operand unsupported (" + ctx + ")")
+  }
+}
+
+///|
+fn first_trailing_bit_i32(x : Int32) -> Int32 {
+  let ux = x.reinterpret_as_uint()
+  let smask = 0U - (ux >> 31)
+  let d = ux ^ smask
+  if d == 0U {
+    -1
+  } else {
+    count_trailing_zeros(d).reinterpret_as_int()
+  }
+}
+
+///|
+fn extract_bits_value(
+  e : SimValue,
+  off_v : SimValue,
+  cnt_v : SimValue,
+  ctx : String,
+) -> SimValue {
+  let (o, c) = (to_uint32(off_v, ctx), to_uint32(cnt_v, ctx))
+  match e {
+    Int(x) => Int(extract_bits_i32(x, o, c))
+    VecI(a) => VecI(a.map(x => extract_bits_i32(x, o, c)))
+    _ => uint_map3(e, off_v, cnt_v, (ee, oo, cc) => extract_bits(ee, oo, cc), ctx)
+  }
+}
+
+///|
+fn insert_bits_value(
+  e : SimValue,
+  ins : SimValue,
+  off_v : SimValue,
+  cnt_v : SimValue,
+  ctx : String,
+) -> SimValue {
+  let (o, c) = (to_uint32(off_v, ctx), to_uint32(cnt_v, ctx))
+  match (e, ins) {
+    (Int(x), Int(y)) => Int(insert_bits_i32(x, y, o, c))
+    (VecI(a), VecI(b)) => {
+      if a.length() != b.length() {
+        abort("simulate: insertBits vec length mismatch")
+      }
+      let out : Array[Int32] = []
+      for i in 0..<a.length() {
+        out.push(insert_bits_i32(a[i], b[i], o, c))
+      }
+      VecI(out)
+    }
+    _ =>
+      uint_map4(e, ins, off_v, cnt_v, (ee, ii, oo, cc) => insert_bits(ee, ii, oo, cc), ctx)
+  }
+}
+
+///|
+fn insert_bits_i32(
+  base : Int32,
+  ins : Int32,
+  offset : UInt32,
+  count : UInt32,
+) -> Int32 {
+  let o = umin32(offset, 32U)
+  let c = umin32(count, 32U - o)
+  let off = o.reinterpret_as_int()
+  let shifted_mask = bit_mask(c) << off
+  let bu = base.reinterpret_as_uint()
+  let iu = ins.reinterpret_as_uint()
+  let r = (bu & bit_not_u32(shifted_mask)) | ((iu << off) & shifted_mask)
+  r.reinterpret_as_int()
 }

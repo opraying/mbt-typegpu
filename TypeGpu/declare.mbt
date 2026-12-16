@@ -73,6 +73,46 @@ pub fn buffer_bytes(
 }
 
 ///|
+/// Whether a layout (unwrapping `Aligned`/`Sized`) is a
+/// runtime-sized array.
+pub fn is_runtime_array_layout(layout : Layout) -> Bool {
+  match layout {
+    RuntimeArrayOf(_) => true
+    Aligned(_, inner) => is_runtime_array_layout(inner)
+    Sized(_, inner) => is_runtime_array_layout(inner)
+    _ => false
+  }
+}
+
+///|
+/// Minimum valid bind-group entry size for `layout` in `space`:
+/// WGSL assumes at least one element of a trailing runtime-sized
+/// array, so `size_of` (0 for the runtime part) would understate
+/// the requirement and explicit-layout pipeline creation would
+/// reject the binding. For all other layouts this is `size_of`.
+pub fn min_binding_size_of(layout : Layout, space : AddressSpace) -> Int32 {
+  match layout {
+    RuntimeArrayOf(_) => stride_of(layout, space)
+    Aligned(_, inner) => min_binding_size_of(inner, space)
+    Sized(_, inner) => min_binding_size_of(inner, space).max(size_of(layout, space))
+    StructOf(_, fields) => {
+      if fields.length() == 0 {
+        return size_of(layout, space)
+      }
+      let last = fields[fields.length() - 1]
+      if is_runtime_array_layout(last.1) {
+        let offsets = field_offsets(fields, space)
+        let last_off = offsets[offsets.length() - 1]
+        decl_round_up(last_off + stride_of(last.1, space), align_of(layout, space))
+      } else {
+        size_of(layout, space)
+      }
+    }
+    _ => size_of(layout, space)
+  }
+}
+
+///|
 /// Convenience layout for a flat `f32` array — the common storage
 /// buffer payload. Negative counts clamp to 0.
 pub fn f32_array_layout(count : Int32) -> Layout {
@@ -149,6 +189,26 @@ pub(all) enum DeclaredBinding {
   StorageTextureView(@gpu.GpuTextureView, @gpu.TextureFormat)
   Sampler(@gpu.GpuSampler)
   ComparisonSampler(@gpu.GpuSampler)
+  /// Sampled texture with explicit sample type / view dimension /
+  /// multisampled flag (the plain `TextureView` defaults to
+  /// Float/D2/false).
+  TextureViewEx(
+    @gpu.GpuTextureView,
+    @gpu.TextureSampleType,
+    @gpu.TextureViewDimension,
+    Bool,
+  )
+  /// Storage texture with explicit access mode and view dimension
+  /// (the plain `StorageTextureView` defaults to WriteOnly/D2).
+  StorageTextureViewEx(
+    @gpu.GpuTextureView,
+    @gpu.TextureFormat,
+    @gpu.StorageTextureAccess,
+    @gpu.TextureViewDimension,
+  )
+  /// Non-filtering sampler binding (required by unfilterable
+  /// float textures; plain `Sampler` is Filtering).
+  NonFilteringSampler(@gpu.GpuSampler)
 }
 
 ///|
@@ -168,7 +228,7 @@ fn layout_entry_for(
         visibility,
         layout: @gpu.BindingLayout::Buffer(@gpu.BufferBindingType::Uniform),
         has_dynamic_offset: false,
-        min_binding_size: Some(buffer_size(layout, space=Uniform).to_uint64()),
+        min_binding_size: Some(min_binding_size_of(layout, Uniform).to_uint64()),
       }
     StorageBuffer(_, layout) =>
       {
@@ -176,7 +236,7 @@ fn layout_entry_for(
         visibility,
         layout: @gpu.BindingLayout::Buffer(@gpu.BufferBindingType::Storage),
         has_dynamic_offset: false,
-        min_binding_size: Some(buffer_size(layout, space=Storage).to_uint64()),
+        min_binding_size: Some(min_binding_size_of(layout, Storage).to_uint64()),
       }
     ReadonlyStorageBuffer(_, layout) =>
       {
@@ -186,7 +246,7 @@ fn layout_entry_for(
           @gpu.BufferBindingType::ReadOnlyStorage,
         ),
         has_dynamic_offset: false,
-        min_binding_size: Some(buffer_size(layout, space=Storage).to_uint64()),
+        min_binding_size: Some(min_binding_size_of(layout, Storage).to_uint64()),
       }
     TextureView(_) =>
       {
@@ -228,6 +288,40 @@ fn layout_entry_for(
         has_dynamic_offset: false,
         min_binding_size: None,
       }
+    TextureViewEx(_, sample_type, view_dimension, multisampled) =>
+      {
+        binding,
+        visibility,
+        layout: @gpu.BindingLayout::Texture(
+          sample_type~,
+          view_dimension~,
+          multisampled~,
+        ),
+        has_dynamic_offset: false,
+        min_binding_size: None,
+      }
+    StorageTextureViewEx(_, format, access, view_dimension) =>
+      {
+        binding,
+        visibility,
+        layout: @gpu.BindingLayout::StorageTexture(
+          format~,
+          access~,
+          view_dimension~,
+        ),
+        has_dynamic_offset: false,
+        min_binding_size: None,
+      }
+    NonFilteringSampler(_) =>
+      {
+        binding,
+        visibility,
+        layout: @gpu.BindingLayout::Sampler(
+          @gpu.SamplerBindingType::NonFiltering,
+        ),
+        has_dynamic_offset: false,
+        min_binding_size: None,
+      }
   }
 }
 
@@ -246,6 +340,27 @@ fn group_entry_for(
       { binding, resource: view.as_storage_binding(), }
     Sampler(sampler) => { binding, resource: sampler.as_binding(), }
     ComparisonSampler(sampler) => { binding, resource: sampler.as_binding(), }
+    TextureViewEx(view, _, _, _) => { binding, resource: view.as_binding(), }
+    StorageTextureViewEx(view, _, _, _) =>
+      { binding, resource: view.as_storage_binding(), }
+    NonFilteringSampler(sampler) => { binding, resource: sampler.as_binding(), }
+  }
+}
+
+///|
+/// Stable kind tag for a declared binding, recorded on
+/// `NamedLayout.kinds` for coverage checks.
+fn declared_kind(decl : DeclaredBinding) -> String {
+  match decl {
+    UniformBuffer(_, _) => "uniform"
+    StorageBuffer(_, _) => "storage"
+    ReadonlyStorageBuffer(_, _) => "readonly_storage"
+    TextureView(_) | TextureViewEx(_, _, _, _) => "texture"
+    StorageTextureView(_, _) | StorageTextureViewEx(_, _, _, _) =>
+      "storage_texture"
+    Sampler(_) => "sampler"
+    ComparisonSampler(_) => "comparison_sampler"
+    NonFilteringSampler(_) => "non_filtering_sampler"
   }
 }
 
@@ -294,6 +409,8 @@ pub(all) struct NamedLayout {
   layout : @gpu.GpuBindGroupLayout
   index : UInt32
   names : Map[String, UInt32]
+  /// Binding number -> declared kind tag (see `declared_kind`).
+  kinds : Map[UInt32, String]
 }
 
 ///|
@@ -327,6 +444,7 @@ pub fn bind_group_layout_named(
     )
   }
   let names : Map[String, UInt32] = Map([])
+  let kinds : Map[UInt32, String] = Map([])
   let layout_entries : Array[@gpu.BindGroupLayoutEntry] = []
   for i, (name, decl) in entries {
     match names.get(name) {
@@ -339,6 +457,7 @@ pub fn bind_group_layout_named(
     }
     let binding = i.reinterpret_as_uint()
     names[name] = binding
+    kinds[binding] = declared_kind(decl)
     let entry_visibility = if visibilities.length() > 0 {
       visibilities[i]
     } else {
@@ -347,7 +466,7 @@ pub fn bind_group_layout_named(
     layout_entries.push(layout_entry_for(binding, decl, entry_visibility))
   }
   let layout = device.create_bind_group_layout(layout_entries[:], label~)
-  { layout, index, names, }
+  { layout, index, names, kinds, }
 }
 
 ///|
@@ -633,9 +752,10 @@ fn push_vertex_attrib(
   format : @gpu.VertexFormat,
   offset : Int32,
   location : Int32,
+  buffer_slot : UInt32,
 ) -> Unit {
   attribs.push({
-    buffer_slot: 0U,
+    buffer_slot,
     format,
     offset: offset.reinterpret_as_uint(),
     shader_location: location.reinterpret_as_uint(),
@@ -650,12 +770,13 @@ fn append_vertex_fields(
   attribs : Array[VertexAttrib],
   offset : Int32,
   location : Int32,
+  buffer_slot : UInt32,
 ) -> (Int32, Int32) {
   let mut cur_offset = offset
   let mut cur_location = location
   for (_, field_layout) in fields {
     let (next_offset, next_location) = append_vertex_attribs(
-      field_layout, attribs, cur_offset, cur_location,
+      field_layout, attribs, cur_offset, cur_location, buffer_slot,
     )
     cur_offset = next_offset
     cur_location = next_location
@@ -679,18 +800,19 @@ fn append_vertex_attribs(
   attribs : Array[VertexAttrib],
   offset : Int32,
   location : Int32,
+  buffer_slot : UInt32,
 ) -> (Int32, Int32) {
   match layout {
     F32 => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Float32, offset, location)
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Float32, offset, location, buffer_slot)
       (offset + 4, location + 1)
     }
     I32 => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32, offset, location)
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32, offset, location, buffer_slot)
       (offset + 4, location + 1)
     }
     U32 | Bool => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32, offset, location)
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32, offset, location, buffer_slot)
       (offset + 4, location + 1)
     }
     F16 =>
@@ -704,6 +826,7 @@ fn append_vertex_attribs(
         @gpu.VertexFormat::Float32x2,
         offset,
         location,
+        buffer_slot,
       )
       (offset + 8, location + 1)
     }
@@ -713,6 +836,7 @@ fn append_vertex_attribs(
         @gpu.VertexFormat::Float32x3,
         offset,
         location,
+        buffer_slot,
       )
       (offset + 12, location + 1)
     }
@@ -722,31 +846,32 @@ fn append_vertex_attribs(
         @gpu.VertexFormat::Float32x4,
         offset,
         location,
+        buffer_slot,
       )
       (offset + 16, location + 1)
     }
     Vec2i => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32x2, offset, location)
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32x2, offset, location, buffer_slot)
       (offset + 8, location + 1)
     }
     Vec3i => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32x3, offset, location)
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32x3, offset, location, buffer_slot)
       (offset + 12, location + 1)
     }
     Vec4i => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32x4, offset, location)
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32x4, offset, location, buffer_slot)
       (offset + 16, location + 1)
     }
     Vec2u => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32x2, offset, location)
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32x2, offset, location, buffer_slot)
       (offset + 8, location + 1)
     }
     Vec3u => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32x3, offset, location)
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32x3, offset, location, buffer_slot)
       (offset + 12, location + 1)
     }
     Vec4u => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32x4, offset, location)
+      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32x4, offset, location, buffer_slot)
       (offset + 16, location + 1)
     }
     Vec2h => {
@@ -755,6 +880,7 @@ fn append_vertex_attribs(
         @gpu.VertexFormat::Float16x2,
         offset,
         location,
+        buffer_slot,
       )
       (offset + 4, location + 1)
     }
@@ -769,6 +895,7 @@ fn append_vertex_attribs(
         @gpu.VertexFormat::Float16x4,
         offset,
         location,
+        buffer_slot,
       )
       (offset + 8, location + 1)
     }
@@ -779,6 +906,7 @@ fn append_vertex_attribs(
           @gpu.VertexFormat::Float32x2,
           offset + i * 8,
           location + i,
+          buffer_slot,
         )
       }
       (offset + 16, location + 2)
@@ -790,6 +918,7 @@ fn append_vertex_attribs(
           @gpu.VertexFormat::Float32x3,
           offset + i * 12,
           location + i,
+          buffer_slot,
         )
       }
       (offset + 36, location + 3)
@@ -801,18 +930,19 @@ fn append_vertex_attribs(
           @gpu.VertexFormat::Float32x4,
           offset + i * 16,
           location + i,
+          buffer_slot,
         )
       }
       (offset + 64, location + 4)
     }
     StructOf(_, fields) =>
-      append_vertex_fields(fields, attribs, offset, location)
+      append_vertex_fields(fields, attribs, offset, location, buffer_slot)
     UnstructOf(fields) =>
-      append_vertex_fields(fields, attribs, offset, location)
-    Aligned(_, inner) => append_vertex_attribs(inner, attribs, offset, location)
+      append_vertex_fields(fields, attribs, offset, location, buffer_slot)
+    Aligned(_, inner) => append_vertex_attribs(inner, attribs, offset, location, buffer_slot)
     Sized(n, inner) => {
       let (end, next_location) = append_vertex_attribs(
-        inner, attribs, offset, location,
+        inner, attribs, offset, location, buffer_slot,
       )
       (end.max(offset + n.max(0)), next_location)
     }
@@ -861,18 +991,20 @@ fn make_vertex_info(
 pub fn vertex_layout_for(
   layout : Layout,
   step_mode~ : @gpu.VertexStepMode = @gpu.VertexStepMode::Vertex,
+  base_location~ : Int32 = 0,
+  buffer_slot~ : UInt32 = 0U,
 ) -> VertexLayoutInfo {
   match layout {
-    Aligned(_, inner) => vertex_layout_for(inner, step_mode~)
-    Sized(_, inner) => vertex_layout_for(inner, step_mode~)
+    Aligned(_, inner) => vertex_layout_for(inner, step_mode~, base_location~, buffer_slot~)
+    Sized(_, inner) => vertex_layout_for(inner, step_mode~, base_location~, buffer_slot~)
     ArrayOf(StructOf(_, fields), _) => {
       let attribs : Array[VertexAttrib] = []
-      let (end, _) = append_vertex_fields(fields, attribs, 0, 0)
+      let (end, _) = append_vertex_fields(fields, attribs, 0, base_location, buffer_slot)
       make_vertex_info(attribs, end, step_mode)
     }
     DisarrayOf(StructOf(_, fields), _) => {
       let attribs : Array[VertexAttrib] = []
-      let (end, _) = append_vertex_fields(fields, attribs, 0, 0)
+      let (end, _) = append_vertex_fields(fields, attribs, 0, base_location, buffer_slot)
       make_vertex_info(attribs, end, step_mode)
     }
     ArrayOf(_, _) =>
@@ -887,7 +1019,7 @@ pub fn vertex_layout_for(
       )
     _ => {
       let attribs : Array[VertexAttrib] = []
-      let (end, _) = append_vertex_attribs(layout, attribs, 0, 0)
+      let (end, _) = append_vertex_attribs(layout, attribs, 0, base_location, buffer_slot)
       make_vertex_info(attribs, end, step_mode)
     }
   }
@@ -915,8 +1047,7 @@ pub fn vertex_buffer_layout(info : VertexLayoutInfo) -> @gpu.VertexBufferLayout 
 /// Round `v` up to a multiple of `align` (align <= 0 means 1);
 /// local mirror of `schema.mbt`'s private `round_up`.
 fn decl_round_up(v : Int32, align : Int32) -> Int32 {
-  let a = if align <= 0 { 1 } else { align }
-  (v + a - 1) / a * a
+  round_up(v, align)
 }
 
 ///|
@@ -934,28 +1065,7 @@ pub fn alignment_of(layout : Layout, space : AddressSpace) -> Int32 {
 /// its effective alignment; `Sized` is `max(n, packed(inner))`;
 /// everything else is `size_of`).
 fn decl_packed_size(layout : Layout, space : AddressSpace) -> Int32 {
-  match layout {
-    StructOf(_, fields) =>
-      if fields.length() == 0 {
-        0
-      } else {
-        let offsets = field_offsets(fields, space)
-        let last = fields.length() - 1
-        offsets[last] + size_of(fields[last].1, space)
-      }
-    UnstructOf(fields) => {
-      let mut total = 0
-      for (_, f) in fields {
-        total += decl_packed_size(f, space)
-      }
-      total
-    }
-    DisarrayOf(elem, count) => decl_packed_size(elem, space) * count.max(0)
-    Aligned(_, inner) =>
-      decl_round_up(decl_packed_size(inner, space), align_of(layout, space))
-    Sized(n, inner) => n.max(decl_packed_size(inner, space))
-    _ => size_of(layout, space)
-  }
+  packed_size_of(layout, space)
 }
 
 ///|
@@ -1356,9 +1466,9 @@ pub fn patch_bytes(
 ) -> Bytes {
   match layout {
     StructOf(_, fields) => {
-      let target = buffer_size(layout, space~)
-      let out = FixedArray::make(target, b'\x00')
       let offsets = field_offsets(fields, space)
+      let packed_entries : Array[(Int32, Layout, Bytes)] = []
+      let mut target = buffer_size(layout, space~)
       for (name, value) in patch {
         let mut found = false
         let mut found_offset = 0
@@ -1377,16 +1487,21 @@ pub fn patch_bytes(
           )
         }
         let packed = pack(found_layout, value, space~)
-        let footprint = size_of(found_layout, space).min(packed.length())
-        if found_offset + footprint > target {
-          abort(
-            "TypeGpu declare patch_bytes: field \"\{name}\" at " +
-            "offset \{found_offset} with footprint \{footprint} " +
-            "extends past the \{target}-byte buffer",
-          )
+        let end = found_offset + packed.length()
+        if end > target {
+          target = end
+        }
+        packed_entries.push((found_offset, found_layout, packed))
+      }
+      let out = FixedArray::make(target, b'\x00')
+      for (off, flayout, packed) in packed_entries {
+        let footprint = if is_runtime_array_layout(flayout) {
+          packed.length()
+        } else {
+          size_of(flayout, space).min(packed.length())
         }
         for j in 0..<footprint {
-          out[found_offset + j] = packed[j]
+          out[off + j] = packed[j]
         }
       }
       Bytes::makei(target, i => out[i])

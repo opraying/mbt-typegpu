@@ -267,14 +267,24 @@ fn struct_layout(
   let offsets : Array[Int32] = []
   let mut cursor = 0
   for (_, fty) in fields {
-    let a = align_of(fty, space)
+    // WGSL uniform address-space rule (SS14.4.2): a struct-typed
+    // member is aligned to at least 16 bytes and occupies a
+    // multiple-of-16 footprint. (naga-verified.)
+    let nested_struct = space == Uniform && is_struct_layout(fty)
+    let base_a = align_of(fty, space)
+    let a = if nested_struct { base_a.max(16) } else { base_a }
     cursor = round_up(cursor, a)
     offsets.push(cursor)
     // Member footprint is the field's full WGSL size (an `ArrayOf`
     // member occupies stride * count, a `Sized` member its forced
     // size); alignment padding before the next member comes from
     // rounding `cursor` up to that member's alignment above.
-    cursor += size_of(fty, space)
+    let footprint = size_of(fty, space)
+    cursor += if nested_struct {
+      round_up(footprint, 16)
+    } else {
+      footprint
+    }
   }
   (cursor, offsets)
 }
@@ -348,60 +358,52 @@ pub fn wgsl_type(layout : Layout) -> String {
 }
 
 ///|
-fn has_aligned_wrapper(layout : Layout) -> Bool {
-  match layout {
-    Aligned(_, _) => true
-    Sized(_, inner) => has_aligned_wrapper(inner)
-    _ => false
-  }
-}
-
-///|
-fn strip_sized(layout : Layout) -> Layout {
-  match layout {
-    Sized(_, inner) => strip_sized(inner)
-    Aligned(n, inner) => Aligned(n, strip_sized(inner))
-    other => other
-  }
-}
-
-///|
 /// WGSL struct body shared by `StructOf` and `UnstructOf` (the
 /// declaration syntax is identical; packing is a size/offset
 /// property). Normal members rely on WGSL's automatic struct
-/// padding. Members wrapped in `Aligned` additionally get an
-/// explicit `_pad<idx>: array<u8, N>` before them when the forced
-/// alignment inserts bytes WGSL would not, and `Sized` members get
-/// a trailing `_pad<idx>_end: array<u8, N>` so the emitted WGSL
-/// member offsets/sizes match `field_offsets`/`size_of` computed
-/// here (canonical space: uniform). Note `array<u8, N>` members
-/// are themselves subject to WGSL array-stride rules in uniform
-/// buffers; the byte-exact contract of this layer is `pack` +
-/// `field_offsets`, and pad emission mirrors upstream TypeGPU's
-/// padding-field approach for `d.align`/`d.size`.
+/// padding. `Aligned`/`Sized` wrappers lower to native WGSL
+/// `@align(n)` / `@size(n)` member attributes (synthetic padding
+/// members would be invalid WGSL: there is no `u8` type and
+/// uniform array strides are always 16 bytes); WGSL's own layout
+/// engine then reproduces the offsets `field_offsets` computes
+/// host-side. Struct and field names pass through the WGSL
+/// emit-name guard (reserved words gain a trailing underscore).
 fn emit_struct_decl(name : String, fields : Array[(String, Layout)]) -> String {
   let b = StringBuilder()
-  b.write_string("struct \{name} {\n")
-  let (_, offsets) = struct_layout(fields, Uniform)
-  let mut cursor = 0
+  b.write_string("struct \{wgsl_emit_name(name)} {\n")
   for i in 0..<fields.length() {
     let (fname, fty) = fields[i]
-    if has_aligned_wrapper(fty) {
-      let pad = offsets[i] - cursor
-      if pad > 0 {
-        b.write_string("  _pad\{i}: array<u8, \{pad}>,\n")
-      }
-      cursor = offsets[i]
-    }
-    b.write_string("  \{fname}: \{wgsl_type(fty)},\n")
-    cursor = offsets[i] + size_of(fty, Uniform)
-    let trailing = size_of(fty, Uniform) - size_of(strip_sized(fty), Uniform)
-    if trailing > 0 {
-      b.write_string("  _pad\{i}_end: array<u8, \{trailing}>,\n")
-    }
+    // Unwrap Aligned/Sized wrappers into native WGSL member
+    // attributes (spelling the padding as synthetic members would
+    // be invalid WGSL: there is no `u8` type, and uniform arrays
+    // require 16-byte strides). WGSL's own layout engine then
+    // reproduces the offsets `field_offsets` computed host-side.
+    let (attrs, inner) = member_attrs(fty)
+    b.write_string(
+      "  \{attrs}\{wgsl_emit_name(fname)}: \{wgsl_type(inner)},\n",
+    )
   }
   b.write_string("}")
   b.to_string()
+}
+
+///|
+/// Extract `@align(n)` / `@size(n)` member-attribute text from
+/// `Aligned`/`Sized` wrappers around a field layout, returning the
+/// attribute prefix (with trailing space, empty when unwrapped)
+/// and the inner layout.
+fn member_attrs(layout : Layout) -> (String, Layout) {
+  match layout {
+    Aligned(n, inner) => {
+      let (rest, innermost) = member_attrs(inner)
+      ("@align(\{n}) " + rest, innermost)
+    }
+    Sized(n, inner) => {
+      let (rest, innermost) = member_attrs(inner)
+      ("@size(\{n}) " + rest, innermost)
+    }
+    other => ("", other)
+  }
 }
 
 ///|
@@ -430,29 +432,80 @@ pub fn wgsl_struct(layout : Layout) -> String {
 /// additionally requires the `shader-f16` feature).
 pub fn is_host_shareable(layout : Layout, space : AddressSpace) -> Bool {
   match layout {
-    Bool => false
-    ArrayOf(elem, _) => is_host_shareable(elem, space)
-    // WGSL has no runtime-sized arrays in uniform buffers; in
-    // storage the element's shareability governs.
+    // Top-level runtime array: storage only (WGSL SS11.3).
     RuntimeArrayOf(elem) =>
       match space {
         Uniform => false
-        Storage => is_host_shareable(elem, space)
+        Storage => host_shareable_inner(elem, space, false)
       }
+    StructOf(_, fields) => {
+      if fields.length() == 0 {
+        return false
+      }
+      let mut ok = true
+      for i in 0..<fields.length() {
+        let allow_rt = space == Storage && i == fields.length() - 1
+        if !host_shareable_inner(fields[i].1, space, allow_rt) {
+          ok = false
+        }
+      }
+      ok
+    }
+    _ => host_shareable_inner(layout, space, false)
+  }
+}
+
+///|
+/// Whether `layout` may appear nested inside another layout in
+/// `space`. `allow_runtime` permits a trailing `RuntimeArrayOf`
+/// (top-level struct's last member, storage only); every other
+/// nesting of runtime arrays is WGSL-illegal.
+fn host_shareable_inner(
+  layout : Layout,
+  space : AddressSpace,
+  allow_runtime : Bool,
+) -> Bool {
+  match layout {
+    Bool => false
+    RuntimeArrayOf(elem) =>
+      allow_runtime && host_shareable_inner(elem, space, false)
+    ArrayOf(elem, count) =>
+      count >= 1 &&
+      host_shareable_inner(elem, space, false) &&
+      (match space {
+        // WGSL uniform arrays require a 16-byte-multiple stride
+        // (naga rejects `array<f32, N>` in uniform outright).
+        Uniform => stride_of(ArrayOf(elem, count), Storage) % 16 == 0
+        Storage => true
+      })
     DisarrayOf(_, _) => false
     StructOf(_, fields) => {
+      if fields.length() == 0 {
+        return false
+      }
       let mut ok = true
       for (_, f) in fields {
-        if !is_host_shareable(f, space) {
+        if !host_shareable_inner(f, space, false) {
           ok = false
         }
       }
       ok
     }
     UnstructOf(_) => false
-    Aligned(_, inner) => is_host_shareable(inner, space)
-    Sized(_, inner) => is_host_shareable(inner, space)
+    Aligned(n, inner) =>
+      n > 0 && (n & (n - 1)) == 0 && host_shareable_inner(inner, space, false)
+    Sized(_, inner) => host_shareable_inner(inner, space, false)
     _ => true
+  }
+}
+
+///|
+fn is_struct_layout(layout : Layout) -> Bool {
+  match layout {
+    StructOf(_, _) => true
+    Aligned(_, inner) => is_struct_layout(inner)
+    Sized(_, inner) => is_struct_layout(inner)
+    _ => false
   }
 }
 

@@ -42,7 +42,7 @@ test "core types: new WgslType variants emit their WGSL names" {
   )
   assert_eq(
     f.to_wgsl(),
-    "fn alltypes(h: f16, v2h: vec2h, v3h: vec3h, v4h: vec4h, v2b: vec2b, v3b: vec3b, v4b: vec4b, m22: mat2x2f, m33: mat3x3f, au: atomic<u32>, ai: atomic<i32>, t2: texture_2d<f32>, t2a: texture_2d_array<f32>, t3: texture_3d<f32>, tc: texture_cube<f32>, td: texture_depth_2d, tm: texture_multisampled_2d<f32>, st: texture_storage_2d<rgba8unorm, write>, s: sampler, cs: sampler_comparison) {\n  0.0;\n}\n",
+    "enable f16;\nfn alltypes(h: f16, v2h: vec2h, v3h: vec3h, v4h: vec4h, v2b: vec2b, v3b: vec3b, v4b: vec4b, m22: mat2x2f, m33: mat3x3f, au: atomic<u32>, ai: atomic<i32>, t2: texture_2d<f32>, t2a: texture_2d_array<f32>, t3: texture_3d<f32>, tc: texture_cube<f32>, td: texture_depth_2d, tm: texture_multisampled_2d<f32>, st: texture_storage_2d<rgba8unorm, write>, s: sampler, cs: sampler_comparison) {\n  0.0;\n}\n",
   )
 }
 
@@ -197,7 +197,7 @@ test "core types: modf fract/whole lower to fract/trunc" {
   )
   assert_eq(
     f.to_wgsl(),
-    "fn mf(v: vec2f) -> vec2f {\n  let fr = fract(v);\n  let wh = trunc(v);\n  return (fr + wh);\n}\n",
+    "fn mf(v: vec2f) -> vec2f {\n  let fr = modf(v).fract;\n  let wh = modf(v).whole;\n  return (fr + wh);\n}\n",
   )
 }
 
@@ -492,7 +492,7 @@ test "core types: swizzles on vecNh/vecNb/vecNu keep the component family" {
   // `select(a, a, b)` with no splat-compare proves `b` typed vec2b.
   assert_eq(
     f.to_wgsl(),
-    "fn sw(v: vec3h, w: vec4b) -> vec2h {\n  let a = v.xy;\n  let b = w.xz;\n  return select(a, a, b);\n}\n",
+    "enable f16;\nfn sw(v: vec3h, w: vec4b) -> vec2h {\n  let a = v.xy;\n  let b = w.xz;\n  return select(a, a, b);\n}\n",
   )
   let u_f = @TypeGpu.GpuFn::new(
     "swu",
@@ -544,6 +544,6 @@ test "core types: swizzles on vecNh/vecNb/vecNu keep the component family" {
   // `f16(f)` on assignment proves the vec2h component typed `f16`.
   assert_eq(
     h_f.to_wgsl(),
-    "fn hf(v: vec2h, f: f32) -> f16 {\n  var x = v.x;\n  x = f16(f);\n  return x;\n}\n",
+    "enable f16;\nfn hf(v: vec2h, f: f32) -> f16 {\n  var x = v.x;\n  x = f16(f);\n  return x;\n}\n",
   )
 }

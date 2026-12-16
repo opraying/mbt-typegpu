@@ -59,7 +59,7 @@ test "compute entry: workgroup_size prefix + storage decl + indexing" {
   let f = step_fn(@TypeGpu.EntryKind::Compute(8, 8, 1))
   assert_eq(
     f.to_wgsl(),
-    "@group(0) @binding(0) var<storage, read_write> cells: array<u32>;\n\nstruct step_params { x: i32, };\n@group(0) @binding(1) var<uniform> u_params: step_params;\n@compute @workgroup_size(8, 8, 1)\nfn step() {\n  cells[u32(u_params.x)] = u32(1);\n}\n",
+    "@group(0) @binding(0) var<storage, read_write> cells: array<u32>;\n\nstruct step_params { x: i32, };\n@group(0) @binding(1) var<uniform> step_u_params: step_params;\n@compute @workgroup_size(8, 8, 1)\nfn step() {\n  cells[u32(step_u_params.x)] = u32(1);\n}\n",
   )
 }
 
@@ -85,9 +85,9 @@ test "compute entry: second storage buffer takes binding 1" {
   let wgsl = f.to_wgsl()
   assert_contains(wgsl, "@compute @workgroup_size(16, 1, 1)\n")
   assert_contains(
-    wgsl, "@group(0) @binding(1) var<storage, read_write> next_cells: array<u32>;",
+    wgsl, "@group(0) @binding(1) var<storage, read> next_cells: array<u32>;",
   )
-  assert_contains(wgsl, "next_cells[u32(u_params.x)];")
+  assert_contains(wgsl, "next_cells[u32(step2_u_params.x)];")
 }
 
 ///|

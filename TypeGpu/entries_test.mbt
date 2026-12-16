@@ -193,7 +193,7 @@ test "compute entry: ParamAttr.builtin wins over name convention (not uniform-pa
   )
   assert_eq(
     f.to_wgsl(),
-    "struct step_params { n: i32, };\n@group(0) @binding(0) var<uniform> u_params: step_params;\n@compute @workgroup_size(8, 8, 1)\nfn step(@builtin(global_invocation_id) idx: vec3u) {\n  idx;\n}\n",
+    "struct step_params { n: i32, };\n@group(0) @binding(0) var<uniform> step_u_params: step_params;\n@compute @workgroup_size(8, 8, 1)\nfn step(@builtin(global_invocation_id) idx: vec3u) {\n  idx;\n}\n",
   )
 }
 
@@ -231,4 +231,15 @@ test "tinyest serialization carries entry decorations as extension fields" {
     err => abort(err.to_string())
   }
   assert_contains(text, "\"vs\"")
+}
+
+///|
+test "entries struct IO: vertex ret_fields emit struct + object return" {
+  let wgsl = @TypeGpu.full_screen_triangle_uv().to_wgsl()
+  assert_contains(wgsl, "struct full_screen_triangle_uv_out {")
+  assert_contains(wgsl, "@builtin(position) pos: vec4f")
+  assert_contains(wgsl, "@location(0) uv: vec2f")
+  assert_contains(wgsl, "@vertex\n")
+  assert_contains(wgsl, "return full_screen_triangle_uv_out(")
+  assert_contains(wgsl, "-> full_screen_triangle_uv_out")
 }

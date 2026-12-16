@@ -111,6 +111,11 @@ fn bin_op_text(op : BinOp) -> String {
     LtEq => "<="
     Gt => ">"
     GtEq => ">="
+    BitAnd => "&"
+    BitOr => "|"
+    BitXor => "^"
+    Shl => "<<"
+    Shr => ">>"
   }
 }
 

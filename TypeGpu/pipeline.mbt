@@ -131,11 +131,74 @@ pub fn PipelineDesc::new(
 /// `vertex_index`, undecorated trailing params) impose no
 /// requirement, and attributes the function does not consume are
 /// allowed. `create_render_pipeline2` aborts on `Some(msg)`.
+///|
+/// WGSL name of a vertex format (for pipeline check messages).
+fn vertex_format_name(fmt : @gpu.VertexFormat) -> String {
+  match fmt {
+    Uint8x2 => "uint8x2"
+    Uint8x4 => "uint8x4"
+    Sint8x2 => "sint8x2"
+    Sint8x4 => "sint8x4"
+    Unorm8x2 => "unorm8x2"
+    Unorm8x4 => "unorm8x4"
+    Snorm8x2 => "snorm8x2"
+    Snorm8x4 => "snorm8x4"
+    Uint16x2 => "uint16x2"
+    Uint16x4 => "uint16x4"
+    Sint16x2 => "sint16x2"
+    Sint16x4 => "sint16x4"
+    Unorm16x2 => "unorm16x2"
+    Unorm16x4 => "unorm16x4"
+    Snorm16x2 => "snorm16x2"
+    Snorm16x4 => "snorm16x4"
+    Float16x2 => "float16x2"
+    Float16x4 => "float16x4"
+    Float32 => "float32"
+    Float32x2 => "float32x2"
+    Float32x3 => "float32x3"
+    Float32x4 => "float32x4"
+    Uint32 => "uint32"
+    Uint32x2 => "uint32x2"
+    Uint32x3 => "uint32x3"
+    Uint32x4 => "uint32x4"
+    Sint32 => "sint32"
+    Sint32x2 => "sint32x2"
+    Sint32x3 => "sint32x3"
+    Sint32x4 => "sint32x4"
+  }
+}
+
+///|
+/// Whether a vertex attribute format can feed a parameter of the
+/// given WGSL type (exact component-count and family match;
+/// `F16`/`Vec3h` have no core WebGPU vertex format and never match).
+fn vertex_format_ok(ty : WgslType, fmt : @gpu.VertexFormat) -> Bool {
+  match (ty, fmt) {
+    (F32, @gpu.VertexFormat::Float32) => true
+    (Vec2f, @gpu.VertexFormat::Float32x2) => true
+    (Vec3f, @gpu.VertexFormat::Float32x3) => true
+    (Vec4f, @gpu.VertexFormat::Float32x4) => true
+    (I32, @gpu.VertexFormat::Sint32) => true
+    (Vec2i, @gpu.VertexFormat::Sint32x2) => true
+    (Vec3i, @gpu.VertexFormat::Sint32x3) => true
+    (Vec4i, @gpu.VertexFormat::Sint32x4) => true
+    (U32, @gpu.VertexFormat::Uint32) => true
+    (Vec2u, @gpu.VertexFormat::Uint32x2) => true
+    (Vec3u, @gpu.VertexFormat::Uint32x3) => true
+    (Vec4u, @gpu.VertexFormat::Uint32x4) => true
+    (Vec2h, @gpu.VertexFormat::Float16x2) => true
+    (Vec4h, @gpu.VertexFormat::Float16x4) => true
+    _ => false
+  }
+}
+
+///|
 pub fn check_vertex_attribs(
   vertex_fn : GpuFn,
   layouts : Array[VertexLayoutInfo],
 ) -> String? {
   let attrib_locations : Array[UInt32] = []
+  let attrib_formats : Map[UInt32, @gpu.VertexFormat] = Map([])
   for info in layouts {
     for attrib in info.attribs {
       if attrib_locations.contains(attrib.shader_location) {
@@ -145,6 +208,7 @@ pub fn check_vertex_attribs(
         )
       }
       attrib_locations.push(attrib.shader_location)
+      attrib_formats[attrib.shader_location] = attrib.format
     }
   }
   let param_locations : Array[Int32] = []
@@ -174,6 +238,17 @@ pub fn check_vertex_attribs(
                 "@location(\{loc}) but no vertex layout declares " +
                 "shader_location \{loc}",
               )
+            }
+            match attrib_formats.get(loc.reinterpret_as_uint()) {
+              Some(fmt) =>
+                if !vertex_format_ok(param.ty, fmt) {
+                  return Some(
+                    "vertex param \"\{param.name}\" @location(\{loc}) " +
+                    "is incompatible with vertex format " +
+                    vertex_format_name(fmt),
+                  )
+                }
+              None => ()
             }
           }
           None => ()
@@ -228,9 +303,43 @@ pub fn pipeline_layout_of(
   if named_layouts.is_empty() {
     None
   } else {
-    let layouts : Array[@gpu.GpuBindGroupLayout] = named_layouts.map(fn(named) {
-      named.layout
-    })
+    // Order layouts by their declared group index; gaps are
+    // filled with empty layouts so `@group(N)` numbers line up
+    // with `NamedLayout.index`. Duplicate indices abort.
+    let mut max_index : UInt32 = 0U
+    for named in named_layouts {
+      if named.index > max_index {
+        max_index = named.index
+      }
+    }
+    let layouts : Array[@gpu.GpuBindGroupLayout] = []
+    let mut expected : UInt32 = 0U
+    while expected <= max_index {
+      let mut found : NamedLayout? = None
+      for named in named_layouts {
+        if named.index == expected {
+          match found {
+            Some(_) =>
+              abort(
+                "TypeGpu pipeline pipeline_layout_of: duplicate " +
+                "group index \{expected}",
+              )
+            None => found = Some(named)
+          }
+        }
+      }
+      match found {
+        Some(named) => layouts.push(named.layout)
+        None =>
+          layouts.push(
+            device.create_bind_group_layout(
+              [],
+              label="\{label}-gap-\{expected}",
+            ),
+          )
+      }
+      expected += 1U
+    }
     Some(declare_pipeline_layout(device, layouts, label~))
   }
 }
@@ -272,13 +381,14 @@ fn parse_location_number(attr : String) -> Int? {
 }
 
 ///|
-/// Varying matching between a vertex stage and a fragment stage:
-/// every fragment parameter carrying `@location(N)` must be
-/// produced by the vertex stage's single return value when it is
-/// decorated `ret_attr = "location(N)"` with a compatible type.
-/// Builtin-attributed params (position, front_facing, ...) need no
-/// matching. Returns `None` when compatible, `Some(msg)`
-/// otherwise. A fragment with no location inputs always matches.
+/// Varying matching between a vertex stage and a fragment stage.
+/// The vertex stage must produce `@builtin(position) vec4<f32>`
+/// (as a struct field or the legacy single return), and every
+/// fragment parameter carrying `@location(N)` must be produced by
+/// a vertex output at the same location with the same type
+/// (struct `ret_fields` locations, or the legacy single-output
+/// `ret_attr = "location(N)"`). Builtin-attributed fragment
+/// inputs need no matching. Returns `None` when compatible.
 pub fn check_varyings(
   vertex : GpuFn,
   fragment : GpuFn?,
@@ -286,13 +396,43 @@ pub fn check_varyings(
   match fragment {
     None => None
     Some(frag) => {
-      let mut produced_loc : Int? = None
+      let produced : Map[Int, WgslType] = Map([])
+      for f in vertex.ret_fields {
+        match f.attr.location {
+          Some(loc) => produced[loc] = f.ty
+          None => ()
+        }
+      }
+      let mut has_position = false
+      for f in vertex.ret_fields {
+        match f.attr.builtin {
+          Some("position") =>
+            if f.ty == WgslType::Vec4f {
+              has_position = true
+            }
+          _ => ()
+        }
+      }
       match vertex.ret_attr {
+        Some("builtin(position)") =>
+          if vertex.ret == Some(WgslType::Vec4f) {
+            has_position = true
+          }
         Some(a) =>
-          if a.has_prefix("location(") {
-            produced_loc = parse_location_number(a)
+          match parse_location_number(a) {
+            Some(loc) =>
+              match vertex.ret {
+                Some(ty) => produced[loc] = ty
+                None => ()
+              }
+            None => ()
           }
         None => ()
+      }
+      if !has_position {
+        return Some(
+          "vertex entry must return @builtin(position) vec4<f32>",
+        )
       }
       for i in 0..<frag.params.length() {
         let attr = param_attr_for(frag.param_attrs, i)
@@ -300,24 +440,11 @@ pub fn check_varyings(
           Some(a) =>
             match a.location {
               Some(loc) =>
-                match produced_loc {
-                  Some(ploc) =>
-                    if ploc == loc {
-                      match vertex.ret {
-                        Some(vty) =>
-                          if vty != frag.params[i].ty {
-                            return Some(
-                              "varying type mismatch at @location(\{loc})",
-                            )
-                          }
-                        None =>
-                          return Some(
-                            "vertex output @location(\{loc}) has no return type",
-                          )
-                      }
-                    } else {
+                match produced.get(loc) {
+                  Some(vty) =>
+                    if vty != frag.params[i].ty {
                       return Some(
-                        "fragment input @location(\{loc}) has no matching vertex output",
+                        "varying type mismatch at @location(\{loc})",
                       )
                     }
                   None =>
@@ -338,7 +465,10 @@ pub fn check_varyings(
 ///|
 /// Storage-binding coverage: every entry in `f.storage` (binding
 /// index = declaration order at `@group(0)`) must be named by some
-/// layout whose group index is 0, at exactly that binding number.
+/// layout whose group index is 0, at exactly that binding number,
+/// with a storage or readonly-storage kind. When the kernel takes
+/// bundled uniform params, the implicit uniform binding after the
+/// storage entries must likewise be covered by a `uniform` entry.
 /// Returns `None` when covered, `Some(msg)` otherwise. Callers
 /// using the auto pipeline layout (no explicit layouts) skip this
 /// check — reflection covers them instead.
@@ -348,21 +478,54 @@ pub fn check_storage_coverage(
 ) -> String? {
   for i in 0..<f.storage.length() {
     let (name, _) = f.storage[i]
+    let want = i.reinterpret_as_uint()
     let mut covered = false
+    let mut wrong_kind = false
     for layout in layouts {
       if layout.index == 0U {
         match layout.binding_index(name) {
           Some(b) =>
-            if b == i.reinterpret_as_uint() {
-              covered = true
+            if b == want {
+              match layout.kinds.get(b) {
+                Some("storage") => covered = true
+                Some("readonly_storage") => covered = true
+                Some(_) => wrong_kind = true
+                None => covered = true
+              }
             }
           None => ()
         }
       }
     }
+    if wrong_kind && !covered {
+      return Some(
+        "storage buffer '" +
+        name +
+        "' (binding \{i}) bound with wrong kind (expected storage)",
+      )
+    }
     if !covered {
       return Some(
-        "storage buffer '\{name}' (binding \{i}) not covered by any NamedLayout at group 0",
+        "storage buffer '" +
+        name +
+        "' (binding \{i}) not covered by any NamedLayout at group 0",
+      )
+    }
+  }
+  if compute_uniform_param_count(f) > 0 {
+    let need = f.storage.length().reinterpret_as_uint()
+    let mut ucovered = false
+    for layout in layouts {
+      if layout.index == 0U {
+        match layout.kinds.get(need) {
+          Some("uniform") => ucovered = true
+          _ => ()
+        }
+      }
+    }
+    if !ucovered {
+      return Some(
+        "compute uniform params (binding \{f.storage.length()}) not covered by any NamedLayout at group 0",
       )
     }
   }
@@ -393,9 +556,10 @@ pub fn create_render_pipeline2(
     None => ()
   }
   let targets = resolve_color_targets(desc)
+  let vertex_entry = { ..desc.vertex, as_entry: true }
   let fns : Array[GpuFn] = match desc.fragment {
-    Some(fragment) => [desc.vertex, fragment]
-    None => [desc.vertex]
+    Some(fragment) => [vertex_entry, { ..fragment, as_entry: true }]
+    None => [vertex_entry]
   }
   if desc.bind_groups.length() > 0 {
     for f in fns {
@@ -417,7 +581,7 @@ pub fn create_render_pipeline2(
     None => None
   }
   let fragment_entry_point = match desc.fragment {
-    Some(fragment) => fragment.name
+    Some(fragment) => wgsl_emit_name(fragment.name)
     None => ""
   }
   let target_states : Array[@gpu.ColorTargetState?] = targets.map(fn(target) {
@@ -434,7 +598,7 @@ pub fn create_render_pipeline2(
   device.create_render_pipeline(
     layout?,
     shader_module,
-    vertex_entry_point=desc.vertex.name,
+    vertex_entry_point=wgsl_emit_name(desc.vertex.name),
     fragment_module?,
     fragment_entry_point~,
     targets=target_states[:],
@@ -453,18 +617,76 @@ pub fn create_render_pipeline2(
 }
 
 ///|
+/// Derive an explicit `@group(0)` bind group layout for a compute
+/// fn from its declared storage buffers (binding = declaration
+/// index, mirroring lowering) plus the `<fn>_params` uniform when
+/// the fn takes non-builtin parameters (binding = storage count).
+/// Storage entries are read-write `storage` buffers with no
+/// minimum binding size (the declarations are runtime-sized);
+/// a read-write entry is compatible with read-only shader use.
+/// The returned `NamedLayout` carries the storage names and kind
+/// tags (`"storage"` / `"uniform"`) so callers can build matching
+/// bind groups via `declare_bind_group`-style assembly.
+pub fn derive_compute_layout(
+  device : @gpu.GpuDevice,
+  f : GpuFn,
+  label~ : String = "",
+) -> NamedLayout raise @gpu.GpuError {
+  let entries : Array[@gpu.BindGroupLayoutEntry] = []
+  let names : Map[String, UInt32] = Map([])
+  let kinds : Map[UInt32, String] = Map([])
+  for i in 0..<f.storage.length() {
+    let (name, _) = f.storage[i]
+    let b = i.reinterpret_as_uint()
+    entries.push({
+      binding: b,
+      visibility: @gpu.SHADER_STAGE_COMPUTE,
+      layout: @gpu.BindingLayout::Buffer(@gpu.BufferBindingType::Storage),
+      has_dynamic_offset: false,
+      min_binding_size: None,
+    })
+    names[name] = b
+    kinds[b] = "storage"
+  }
+  if compute_uniform_param_count(f) > 0 {
+    let b = f.storage.length().reinterpret_as_uint()
+    entries.push({
+      binding: b,
+      visibility: @gpu.SHADER_STAGE_COMPUTE,
+      layout: @gpu.BindingLayout::Buffer(@gpu.BufferBindingType::Uniform),
+      has_dynamic_offset: false,
+      min_binding_size: None,
+    })
+    kinds[b] = "uniform"
+  }
+  let bgl = device.create_bind_group_layout(entries[:], label~)
+  { layout: bgl, index: 0U, names, kinds }
+}
+
+///|
 /// Create a compute pipeline from `compute_fn`: the module is
 /// `lower_module([compute_fn])` (storage declarations included),
 /// the entry point is `compute_fn.name`, and the layout is
-/// assembled from `bind_groups` in order (auto when empty).
-/// Storage bindings emitted at `@group(0)` must be covered by
-/// the caller-supplied layouts when an explicit layout is used.
+/// assembled from `bind_groups` in order. When `bind_groups` is
+/// empty and the fn declares storage buffers (or a params
+/// uniform), an explicit layout is derived via
+/// `derive_compute_layout` instead of the backend auto layout,
+/// so the caller can create matching bind groups deterministically
+/// (auto layouts prune/reflect backend-side and cannot be matched
+/// by name). Storage bindings emitted at `@group(0)` must be
+/// covered by the caller-supplied layouts when an explicit layout
+/// is used.
 pub fn create_compute_pipeline2(
   device : @gpu.GpuDevice,
   compute_fn : GpuFn,
   bind_groups : Array[NamedLayout],
   label~ : String = "",
 ) -> @gpu.GpuComputePipeline raise @gpu.GpuError {
+  let derive_explicit = bind_groups.is_empty() &&
+    (
+      compute_fn.storage.length() > 0 ||
+      compute_uniform_param_count(compute_fn) > 0
+    )
   if bind_groups.length() > 0 {
     match check_storage_coverage(compute_fn, bind_groups) {
       Some(msg) =>
@@ -476,15 +698,20 @@ pub fn create_compute_pipeline2(
     lower_module([compute_fn]),
     label~,
   )
+  let named_layouts : Array[NamedLayout] = if derive_explicit {
+    [derive_compute_layout(device, compute_fn, label~)]
+  } else {
+    bind_groups
+  }
   let layout : @gpu.GpuPipelineLayout? = pipeline_layout_of(
     device,
-    bind_groups,
+    named_layouts,
     label~,
   )
   device.create_compute_pipeline(
     layout?,
     shader_module,
-    entry_point=compute_fn.name,
+    entry_point=wgsl_emit_name(compute_fn.name),
     label~,
   )
 }

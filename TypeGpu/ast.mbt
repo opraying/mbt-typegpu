@@ -19,6 +19,11 @@ pub(all) enum BinOp {
   LtEq
   Gt
   GtEq
+  BitAnd
+  BitOr
+  BitXor
+  Shl
+  Shr
 }
 
 ///|
@@ -181,6 +186,17 @@ pub(all) enum EntryKind {
 }
 
 ///|
+/// One field of a struct-valued entry return (vertex outputs /
+/// fragment inputs): a name, a type, and its attributes (reusing
+/// `ParamAttr` for `@location`/`@builtin`/`@interpolate`).
+#derive(Eq, Debug)
+pub(all) struct RetField {
+  name : String
+  ty : WgslType
+  attr : ParamAttr
+}
+
+///|
 /// A registered shader function: name, typed params, tinyest body,
 /// and captured externals by dotted path (`"ext.comptime"`,
 /// `"countMutable"`, …).
@@ -221,6 +237,14 @@ pub struct GpuFn {
   storage : Array[(String, WgslType)]
   param_attrs : Array[ParamAttr]
   ret_attr : String?
+  /// Struct-valued return fields (vertex outputs). When non-empty,
+  /// the entry returns `struct <fn>_out { ... }` instead of the
+  /// scalar `ret`/`ret_attr` form.
+  ret_fields : Array[RetField]
+  /// Emit the `@vertex`/`@fragment` stage line even without
+  /// attributes (pipeline entry points set this; bare helper fns
+  /// keep the historical bare-`fn` lowering).
+  as_entry : Bool
 }
 
 ///|
@@ -234,6 +258,20 @@ pub fn GpuFn::new(
   storage~ : Array[(String, WgslType)] = [],
   param_attrs~ : Array[ParamAttr] = [],
   ret_attr~ : String? = None,
+  ret_fields~ : Array[RetField] = [],
+  as_entry~ : Bool = false,
 ) -> GpuFn {
-  { name, params, ret, entry, body, externals, storage, param_attrs, ret_attr, }
+  {
+    name,
+    params,
+    ret,
+    entry,
+    body,
+    externals,
+    storage,
+    param_attrs,
+    ret_attr,
+    ret_fields,
+    as_entry,
+  }
 }

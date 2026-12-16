@@ -917,3 +917,54 @@ test "declare2 texture and sampler creation on FakeExecutor" {
   tex.destroy()
   rt.destroy()
 }
+
+///|
+test "declare min_binding_size_of runtime arrays" {
+  assert_eq(
+    @TypeGpu.min_binding_size_of(
+      @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::Vec4f),
+      @TypeGpu.AddressSpace::Storage,
+    ),
+    16,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  let buf = @TypeGpu.Layout::StructOf("BufRt", [
+    ("n", @TypeGpu.Layout::U32),
+    ("data", @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::F32)),
+  ])
+  assert_eq(
+    @TypeGpu.min_binding_size_of(buf, @TypeGpu.AddressSpace::Storage),
+    8,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  let patched = @TypeGpu.patch_bytes(
+    buf,
+    @TypeGpu.AddressSpace::Storage,
+    [
+      (
+        "data",
+        @TypeGpu.Value::ElemsOf([
+          @TypeGpu.Value::ScalarF(1.0),
+          @TypeGpu.Value::ScalarF(2.0),
+        ]),
+      ),
+    ],
+  )
+  assert_eq(patched.length() >= 12, true) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(
+    @TypeGpu.unpack(buf, @TypeGpu.AddressSpace::Storage, patched),
+    @TypeGpu.Value::FieldsOf([
+      @TypeGpu.Value::ScalarU(0U),
+      @TypeGpu.Value::ElemsOf([
+        @TypeGpu.Value::ScalarF(1.0),
+        @TypeGpu.Value::ScalarF(2.0),
+      ]),
+    ]),
+  ) catch {
+    err => abort(err.to_string())
+  }
+}

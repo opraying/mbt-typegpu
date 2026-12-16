@@ -957,11 +957,97 @@ test "simulate frexp/modf parts" {
       ),
     ]),
   )
-  // modf(-1.75): whole = -1, fract = x - floor(x) = 0.25 -> -0.75
+  // modf(-1.75): whole = trunc = -1, fract = x - whole = -0.75 -> -1.75
+  // (WGSL native modf; parts always sum back to the input)
   assert_eq(
     @TypeGpu.simulate(g, [@TypeGpu.SimValue::Scalar(-1.75)]),
-    @TypeGpu.SimValue::Scalar(-0.75),
+    @TypeGpu.SimValue::Scalar(-1.75),
   ) catch {
     err => abort(err.to_string())
   }
+}
+
+
+///|
+test "simulate tail expr + u32 wrap + first bits + ties-even" {
+  // tail expression statement becomes the return value (value-returning fn)
+  let g = @TypeGpu.GpuFn::new(
+    "tailf",
+    params=[sfp("x")],
+    ret=Some(@TypeGpu.WgslType::F32),
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::ExprStmt(
+        @TypeGpu.Expr::Bin(
+          @TypeGpu.BinOp::Add,
+          @TypeGpu.Expr::Var("x"),
+          @TypeGpu.Expr::Num("1.5"),
+        ),
+      ),
+    ]),
+  )
+  assert_eq(
+    @TypeGpu.simulate(g, [@TypeGpu.SimValue::Scalar(2.5)]),
+    @TypeGpu.SimValue::Scalar(4.0),
+  )
+  // u32 product stays exact (no Double funnel): 0xFFFFFFFF^2 mod 2^32 = 1
+  let m = @TypeGpu.GpuFn::new(
+    "mul",
+    params=[sup("a"), sup("b")],
+    ret=Some(@TypeGpu.WgslType::U32),
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Mul,
+            @TypeGpu.Expr::Var("a"),
+            @TypeGpu.Expr::Var("b"),
+          ),
+        ),
+      ),
+    ]),
+  )
+  assert_eq(
+    @TypeGpu.simulate(
+      m,
+      [
+        @TypeGpu.SimValue::UInt(0xFFFFFFFFU),
+        @TypeGpu.SimValue::UInt(0xFFFFFFFFU),
+      ],
+    ),
+    @TypeGpu.SimValue::UInt(1U),
+  )
+  // firstLeadingBit(0) = 0xFFFFFFFF (index semantics, WGSL)
+  let flb = @TypeGpu.GpuFn::new(
+    "flb",
+    params=[sup("a")],
+    ret=Some(@TypeGpu.WgslType::U32),
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(
+        Some(@TypeGpu.Expr::Call("firstLeadingBit", [@TypeGpu.Expr::Var("a")])),
+      ),
+    ]),
+  )
+  assert_eq(
+    @TypeGpu.simulate(flb, [@TypeGpu.SimValue::UInt(0U)]),
+    @TypeGpu.SimValue::UInt(0xFFFFFFFFU),
+  )
+  // round ties-to-even: round(2.5) = 2, round(3.5) = 4
+  let r = @TypeGpu.GpuFn::new(
+    "rnd",
+    params=[sfp("x")],
+    ret=Some(@TypeGpu.WgslType::F32),
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(
+        Some(@TypeGpu.Expr::Call("round", [@TypeGpu.Expr::Var("x")])),
+      ),
+    ]),
+  )
+  assert_eq(
+    @TypeGpu.simulate(r, [@TypeGpu.SimValue::Scalar(2.5)]),
+    @TypeGpu.SimValue::Scalar(2.0),
+  )
+  assert_eq(
+    @TypeGpu.simulate(r, [@TypeGpu.SimValue::Scalar(3.5)]),
+    @TypeGpu.SimValue::Scalar(4.0),
+  )
 }

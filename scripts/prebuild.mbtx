@@ -8,8 +8,9 @@
 /// register under their binding name; `StorageArray[T]` lets referenced by a marked
 /// fn become storage-buffer externals), parses the MoonBit subset, and emits
 /// `TypeGpu/fixtures_gen/<base>.gpu.mbt` registration files
-/// (`@TypeGpu.GpuFn` values with tinyest ASTs) plus `<base>.wgsl`
-/// snapshots. Run standalone with explicit files:
+/// (`@TypeGpu.GpuFn` values with tinyest ASTs). WGSL snapshots are
+/// asserted by the MoonBit test harness over these registrations,
+/// so no `.wgsl` sidecars are emitted. Run standalone with explicit files:
 /// `moonx scripts/prebuild.mbtx <file.mbt>...`
 /// (outputs are then written next to each input as `<base>.gpu.mbt`).
 ///
@@ -125,6 +126,7 @@ fn tokenize(src : String) -> Array[Token] {
   let toks : Array[Token] = []
   let mut i = 0
   let mut line = 1
+  let mut depth = 0
   while i < chars.length() {
     let c = chars[i]
     if c == '\n' {
@@ -147,7 +149,10 @@ fn tokenize(src : String) -> Array[Token] {
       while i < chars.length() && chars[i] != '\n' {
         i += 1
       }
-      if !is_doc {
+      if !is_doc && depth > 0 {
+        // AttrTok params only exist inside a parenthesized list;
+        // depth gating keeps stray trailing comments in bodies
+        // from leaking attribute tokens into the parser.
         let cb = StringBuilder()
         for j in comment_start..<i {
           cb.write_char(chars[j])
@@ -234,6 +239,11 @@ fn tokenize(src : String) -> Array[Token] {
       i += 3
       continue
     }
+    if three == "<<=" || three == ">>=" {
+      toks.push({ tok: Sym(three), line, })
+      i += 3
+      continue
+    }
     let two = if i + 1 < chars.length() {
       let t = StringBuilder()
       t.write_char(chars[i])
@@ -242,13 +252,19 @@ fn tokenize(src : String) -> Array[Token] {
     } else {
       ""
     }
-    if ["..", "==", "!=", "<=", ">=", "&&", "||", "??", "+=", "-=", "*=", "/=", "%=", "++", "--", "->", "=>"].contains(two) {
+    if ["..", "==", "!=", "<=", ">=", "&&", "||", "??", "+=", "-=", "*=", "/=", "%=", "++", "--", "->", "=>", "<<", ">>", "&=", "|=", "^="].contains(two) {
       toks.push({ tok: Sym(two), line, })
       i += 2
       continue
     }
-    if "(){}[],:.;=<>+-*/%!~?".contains(c.to_string()) {
+    if "(){}[],:.;=<>+-*/%!~?&|^".contains(c.to_string()) {
       toks.push({ tok: Sym(c.to_string()), line, })
+      if c == '(' {
+        depth += 1
+      }
+      if c == ')' && depth > 0 {
+        depth -= 1
+      }
       i += 1
       continue
     }
@@ -387,13 +403,19 @@ fn valid_location_text(s : String) -> Bool {
 ///|
 /// Consume any `AttrTok`s at the cursor (trailing-comment param
 /// attributes) into one `ParamAttrJ`; a repeated kind overwrites.
-fn Parser::parse_param_attrs(self : Parser) -> ParamAttrJ {
+fn Parser::parse_param_attrs(
+  self : Parser,
+  only_line~ : Int32 = -1,
+) -> ParamAttrJ {
   let mut loc : String? = None
   let mut bi : String? = None
   let mut ip : String? = None
   for ;; {
     match self.peek() {
       AttrTok(kind, inner) => {
+        if only_line >= 0 && self.toks[self.pos].line != only_line {
+          break
+        }
         ignore(self.next())
         if kind == "location" {
           if !valid_location_text(inner) {
@@ -615,7 +637,7 @@ fn Parser::parse_stmt(self : Parser) -> StmtJ {
   } else {
     let target = self.parse_expr(0)
     match self.peek() {
-      Sym(op) if ["=", "+=", "-=", "*=", "/=", "%="].contains(op) => {
+      Sym(op) if ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].contains(op) => {
         ignore(self.next())
         let value = self.parse_expr(0)
         AssignJ(target, op, value)
@@ -632,20 +654,28 @@ fn Parser::parse_stmt(self : Parser) -> StmtJ {
 fn Parser::parse_expr(self : Parser, min_prec : Int32) -> ExprJ {
   let mut lhs = self.parse_unary()
   for ;; {
+    // Precedence mirrors MoonBit's own (probed empirically):
+    // `||` < `&&` < `|`/`^` (same level) < `&` < comparisons and
+    // equality (same level) < shifts < additive < multiplicative.
     let found : (Int32, Bool, String)? = match self.peek() {
       Sym("||") => Some((1, true, "||"))
       Sym("&&") => Some((2, true, "&&"))
-      Sym("==") | Sym("===") => Some((3, false, "=="))
-      Sym("!=") | Sym("!==") => Some((3, false, "!="))
-      Sym("<") => Some((4, false, "<"))
-      Sym("<=") => Some((4, false, "<="))
-      Sym(">") => Some((4, false, ">"))
-      Sym(">=") => Some((4, false, ">="))
-      Sym("+") => Some((5, false, "+"))
-      Sym("-") => Some((5, false, "-"))
-      Sym("*") => Some((6, false, "*"))
-      Sym("/") => Some((6, false, "/"))
-      Sym("%") => Some((6, false, "%"))
+      Sym("|") => Some((3, false, "|"))
+      Sym("^") => Some((3, false, "^"))
+      Sym("&") => Some((4, false, "&"))
+      Sym("==") | Sym("===") => Some((5, false, "=="))
+      Sym("!=") | Sym("!==") => Some((5, false, "!="))
+      Sym("<") => Some((5, false, "<"))
+      Sym("<=") => Some((5, false, "<="))
+      Sym(">") => Some((5, false, ">"))
+      Sym(">=") => Some((5, false, ">="))
+      Sym("<<") => Some((6, false, "<<"))
+      Sym(">>") => Some((6, false, ">>"))
+      Sym("+") => Some((7, false, "+"))
+      Sym("-") => Some((7, false, "-"))
+      Sym("*") => Some((8, false, "*"))
+      Sym("/") => Some((8, false, "/"))
+      Sym("%") => Some((8, false, "%"))
       Sym("??") => Some((1, true, "??"))
       _ => None
     }
@@ -848,10 +878,11 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
           // order) and attrs trailing the comma on the same line
           // (`pos : Vec3f, // @location(0)`) both decorate this param.
           param_attrs.push(parser.parse_param_attrs())
+          let comma_line = parser.line()
           if !parser.eat_sym(",") {
             break
           }
-          let after_comma = parser.parse_param_attrs()
+          let after_comma = parser.parse_param_attrs(only_line=comma_line)
           let last_idx = param_attrs.length() - 1
           param_attrs[last_idx] = merge_param_attr(
             param_attrs[last_idx],
@@ -873,7 +904,7 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
         let body = parser.parse_block()
         let entry = match entry_at(marked_entries, start_line) {
           Some(e) => Some(e)
-          None => entry_at(marked_entries, parser.line())
+          None => entry_at(marked_entries, fn_name_line)
         }
         match entry {
           Some(e) => {
@@ -948,10 +979,11 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
             break
           }
           if !first {
+            let comma_line = parser.line()
             if parser.eat_sym(",") {
               // Trailing-comment attrs after the comma decorate
               // the previous param (same rule as plain fn params).
-              let after_comma = parser.parse_param_attrs()
+              let after_comma = parser.parse_param_attrs(only_line=comma_line)
               if !arrow_param_attrs.is_empty() {
                 let last_idx = arrow_param_attrs.length() - 1
                 arrow_param_attrs[last_idx] = merge_param_attr(
@@ -1102,49 +1134,113 @@ fn parse_compute_size(line : String) -> Array[Int32] {
 /// When several markers precede one item, a specific kind
 /// (vertex/fragment/compute) wins over plain `@gpu`; among specifics
 /// the later line wins.
+///|
+/// Trimmed content after a leading `///` doc marker, or `None`
+/// when the line is not a doc comment line.
+fn doc_content(line : String) -> String? {
+  let t = line.trim()
+  if !t.has_prefix("///") {
+    return None
+  }
+  let cs : Array[Char] = t.iter().collect()
+  let b = StringBuilder()
+  for i in 3..<cs.length() {
+    b.write_char(cs[i])
+  }
+  Some(b.to_string().trim().to_owned())
+}
+
+///|
+/// Whether a trimmed source line opens a fn/let item (the only
+/// legal anchor targets for `/// @gpu`-style markers).
+fn is_fn_let_line(line : String) -> Bool {
+  let t = line.trim()
+  t.has_prefix("fn ") ||
+  t.has_prefix("pub fn ") ||
+  t.has_prefix("pub(all) fn ") ||
+  t.has_prefix("let ") ||
+  t.has_prefix("pub let ") ||
+  t.has_prefix("pub(all) let ")
+}
+
+///|
+/// Walk contiguous `///` doc lines starting at `from`; return the
+/// 1-based line of the fn/let item that follows the doc block, or
+/// `None` when anything else (blank line, other item, EOF) comes
+/// first.
+fn anchor_target_line(lines : Array[String], from : Int32) -> Int32? {
+  let mut j = from
+  while j < lines.length() {
+    match doc_content(lines[j]) {
+      Some(_) => j += 1
+      None => break
+    }
+  }
+  if j < lines.length() && is_fn_let_line(lines[j]) {
+    Some(j + 1)
+  } else {
+    None
+  }
+}
+
+///|
+/// Classify a raw source line as a GPU doc marker: the trimmed
+/// doc content must equal `@gpu`/`@vertex`/`@fragment` (optionally
+/// followed by whitespace) or start with `@compute(`.
+fn doc_marker_of(line : String) -> (Array[Int32], String)? {
+  match doc_content(line) {
+    Some(content) =>
+      if content == "@gpu" ||
+        content.has_prefix("@gpu ") ||
+        content.has_prefix("@gpu\t") {
+        Some(([], ""))
+      } else if content == "@vertex" ||
+        content.has_prefix("@vertex ") ||
+        content.has_prefix("@vertex\t") {
+        Some(([], "vertex"))
+      } else if content == "@fragment" ||
+        content.has_prefix("@fragment ") ||
+        content.has_prefix("@fragment\t") {
+        Some(([], "fragment"))
+      } else if content.has_prefix("@compute(") {
+        Some((parse_compute_size(line), "compute"))
+      } else {
+        None
+      }
+    None => None
+  }
+}
+
 fn marked_fn_entries(src : String) -> Array[(Int32, Array[Int32], String)] {
   let lines : Array[String] = src.split("\n").map(v => v.to_string()).collect()
   let marked : Array[(Int32, Array[Int32], String)] = []
   for i in 0..<lines.length() {
-    let is_compute = lines[i].contains("@compute")
-    let is_vertex = lines[i].contains("@vertex")
-    let is_fragment = lines[i].contains("@fragment")
-    let is_gpu = lines[i].contains("@gpu")
-    if (is_compute || is_vertex || is_fragment || is_gpu) &&
-      lines[i].trim().has_prefix("//") {
-      let (entry, kind) = if is_compute {
-        (parse_compute_size(lines[i]), "compute")
-      } else if is_vertex {
-        ([], "vertex")
-      } else if is_fragment {
-        ([], "fragment")
-      } else {
-        ([], "")
-      }
-      // find next fn / let line within 4 lines
-      let mut j = i + 1
-      while j < i + 5 && j < lines.length() {
-        let t = lines[j].trim()
-        if t.has_prefix("pub fn ") || t.has_prefix("fn ") ||
-          t.has_prefix("pub let ") || t.has_prefix("let ") {
-          let target = j + 1
-          let mut replaced = false
-          for idx in 0..<marked.length() {
-            if marked[idx].0 == target {
-              if kind != "" || marked[idx].2 == "" {
-                marked[idx] = (target, entry, kind)
+    match doc_marker_of(lines[i]) {
+      Some((entry, kind)) => {
+        match anchor_target_line(lines, i + 1) {
+          Some(target) => {
+            let mut replaced = false
+            for idx in 0..<marked.length() {
+              if marked[idx].0 == target {
+                if kind != "" || marked[idx].2 == "" {
+                  marked[idx] = (target, entry, kind)
+                }
+                replaced = true
+                break
               }
-              replaced = true
-              break
+            }
+            if !replaced {
+              marked.push((target, entry, kind))
             }
           }
-          if !replaced {
-            marked.push((target, entry, kind))
-          }
-          break
+          None =>
+            eprintln(
+              "gen_typegpu: warning: doc marker at line \{i + 1} " +
+              "is not attached to a fn/let item; ignoring",
+            )
         }
-        j += 1
       }
+      None => ()
     }
   }
   marked
@@ -1193,31 +1289,30 @@ fn ret_attr_entries(src : String) -> Array[(Int32, String)] {
   let lines : Array[String] = src.split("\n").map(v => v.to_string()).collect()
   let out : Array[(Int32, String)] = []
   for i in 0..<lines.length() {
-    if lines[i].trim().has_prefix("///") {
-      match parse_ret_inner(lines[i]) {
-        Some(inner) => {
-          let mut j = i + 1
-          while j < i + 5 && j < lines.length() {
-            let t = lines[j].trim()
-            if t.has_prefix("pub fn ") || t.has_prefix("fn ") ||
-              t.has_prefix("pub let ") || t.has_prefix("let ") {
-              let target = j + 1
-              let mut exists = false
-              for (l, _) in out {
-                if l == target {
-                  exists = true
+    match doc_content(lines[i]) {
+      Some(content) =>
+        if content.has_prefix("@ret(") {
+          match parse_ret_inner(lines[i]) {
+            Some(inner) => {
+              match anchor_target_line(lines, i + 1) {
+                Some(target) => {
+                  let mut exists = false
+                  for (l, _) in out {
+                    if l == target {
+                      exists = true
+                    }
+                  }
+                  if !exists {
+                    out.push((target, inner))
+                  }
                 }
+                None => ()
               }
-              if !exists {
-                out.push((target, inner))
-              }
-              break
             }
-            j += 1
+            None => ()
           }
         }
-        None => ()
-      }
+      None => ()
     }
   }
   out
@@ -1300,6 +1395,11 @@ fn bin_variant(op : String) -> String {
     "<=" => "LtEq"
     ">" => "Gt"
     ">=" => "GtEq"
+    "&" => "BitAnd"
+    "|" => "BitOr"
+    "^" => "BitXor"
+    "<<" => "Shl"
+    ">>" => "Shr"
     _ => abort("gen_typegpu: bad binop \{op}")
   }
 }
@@ -1541,15 +1641,9 @@ fn head_comptime_code(name : String, lets : Array[TopLet]) -> String? {
               return Some("@TypeGpu.External::F64(\{dv.to_string()})")
             }
           }
-          let oki = Ref(true)
-          let iv = @string.parse_int(n) catch {
-            _ => {
-              oki.val = false
-              0
-            }
-          }
-          if oki.val {
-            return Some("@TypeGpu.External::I64(\{iv})")
+          match parse_int64_literal(n) {
+            Some(iv) => return Some("@TypeGpu.External::I64(\{iv})")
+            None => ()
           }
         }
         BoolJ(b) => return Some("@TypeGpu.External::Bool(\{b.to_string()})")
@@ -1585,6 +1679,71 @@ fn head_comptime_code(name : String, lets : Array[TopLet]) -> String? {
     }
   }
   None
+}
+
+///|
+/// Parse an integer literal for comptime inlining: decimal or
+/// `0x` hex, `_` separators ignored, optional `U`/`u` suffix
+/// stripped. Returns `None` for anything else (floats handled by
+/// the caller before this point).
+fn parse_int64_literal(text : StringView) -> Int64? {
+  let cs : Array[Char] = text.trim().iter().collect()
+  let b = StringBuilder()
+  for c in cs {
+    if c != '_' {
+      b.write_char(c)
+    }
+  }
+  let body_chars : Array[Char] = b.to_string().iter().collect()
+  let n = body_chars.length()
+  let end = if n > 0 && (body_chars[n - 1] == 'U' || body_chars[n - 1] == 'u') {
+    n - 1
+  } else {
+    n
+  }
+  let cleaned_b = StringBuilder()
+  for i in 0..<end {
+    cleaned_b.write_char(body_chars[i])
+  }
+  let cleaned = cleaned_b.to_string()
+  let final_chars : Array[Char] = cleaned.iter().collect()
+  if final_chars.length() > 2 &&
+    final_chars[0] == '0' &&
+    (final_chars[1] == 'x' || final_chars[1] == 'X') {
+    let mut v : Int64 = 0L
+    for i in 2..<final_chars.length() {
+      let d : Int64 = match final_chars[i] {
+        '0' => 0L
+        '1' => 1L
+        '2' => 2L
+        '3' => 3L
+        '4' => 4L
+        '5' => 5L
+        '6' => 6L
+        '7' => 7L
+        '8' => 8L
+        '9' => 9L
+        'a' | 'A' => 10L
+        'b' | 'B' => 11L
+        'c' | 'C' => 12L
+        'd' | 'D' => 13L
+        'e' | 'E' => 14L
+        'f' | 'F' => 15L
+        _ => return None
+      }
+      v = v * 16L + d
+    }
+    Some(v)
+  } else {
+    let ok = Ref(true)
+    let v = @string.parse_int64(cleaned) catch {
+      _ => {
+        ok.val = false
+        0L
+      }
+    }
+    if ok.val { Some(v) } else { None }
+  }
 }
 
 fn external_of(name : String, lets : Array[TopLet]) -> String {
@@ -1697,7 +1856,7 @@ fn param_attr_present_j(a : ParamAttrJ) -> Bool {
   a.location is Some(_) || a.builtin is Some(_) || a.interpolate is Some(_)
 }
 
-async fn emit_for_file(src_path : String, out_mbt : String, out_wgsl : String) -> Unit {
+async fn emit_for_file(src_path : String, out_mbt : String) -> Unit {
   let src = @fs.read_text(src_path)
   let (fns, lets) = parse_file(src)
   let b = StringBuilder()
@@ -1839,10 +1998,6 @@ async fn emit_for_file(src_path : String, out_mbt : String, out_wgsl : String) -
     )
   }
   @fs.write_text(out_mbt, b.to_string())
-  // WGSL snapshot is produced by the MoonBit test harness import of the
-  // generated registrations; the generator also writes a placeholder
-  // header so standalone runs show the file was produced here.
-  @fs.write_text(out_wgsl, "// wgsl snapshots are asserted in TypeGpu snapshot tests (see fixtures_gen)\n")
   eprintln("gen_typegpu: \{fns.length()} marked fn(s) from \{src_path} -> \{out_mbt}")
 }
 
@@ -1896,7 +2051,7 @@ async fn main {
         dir = seg2.to_string()
       }
       let stem = stem_of(base)
-      emit_for_file(path, dir + stem + ".gpu.mbt", dir + stem + ".wgsl")
+      emit_for_file(path, dir + stem + ".gpu.mbt")
     }
   } else {
     let fixtures = root + "/TypeGpu/fixtures"
@@ -1906,7 +2061,6 @@ async fn main {
         emit_for_file(
           fixtures + "/" + name,
           root + "/TypeGpu/fixtures_gen/" + stem + ".gpu.mbt",
-          root + "/TypeGpu/fixtures_gen/" + stem + ".wgsl",
         )
       }
     }

@@ -65,11 +65,15 @@ pub fn declare_pipeline_layout(@WebGPU.GpuDevice, Array[@WebGPU.GpuBindGroupLayo
 
 pub fn default_sampler_props() -> SamplerProps
 
+pub fn derive_compute_layout(@WebGPU.GpuDevice, GpuFn, label? : String) -> NamedLayout raise @WebGPU.GpuError
+
 pub fn f32_array_layout(Int32) -> Layout
 
 pub fn field_offsets(Array[(String, Layout)], AddressSpace) -> Array[Int32]
 
 pub fn full_screen_triangle() -> GpuFn
+
+pub fn full_screen_triangle_uv() -> GpuFn
 
 pub fn is_constructor_name(String) -> Bool
 
@@ -77,9 +81,13 @@ pub fn is_contiguous(Layout, AddressSpace) -> Bool
 
 pub fn is_host_shareable(Layout, AddressSpace) -> Bool
 
+pub fn is_runtime_array_layout(Layout) -> Bool
+
 pub fn longest_contiguous_prefix(Layout, AddressSpace) -> Int32
 
 pub fn lower_module(Array[GpuFn]) -> String
+
+pub fn min_binding_size_of(Layout, AddressSpace) -> Int32
 
 pub fn normalize_number(String) -> String
 
@@ -107,7 +115,7 @@ pub fn update_buffer(@WebGPU.GpuBuffer, Layout, Value, space? : AddressSpace) ->
 
 pub fn vertex_buffer_layout(VertexLayoutInfo) -> @WebGPU.VertexBufferLayout
 
-pub fn vertex_layout_for(Layout, step_mode? : @WebGPU.VertexStepMode) -> VertexLayoutInfo
+pub fn vertex_layout_for(Layout, step_mode? : @WebGPU.VertexStepMode, base_location? : Int32, buffer_slot? : UInt32) -> VertexLayoutInfo
 
 pub fn wgsl_builtin_name(String) -> String?
 
@@ -139,6 +147,11 @@ pub(all) enum BinOp {
   LtEq
   Gt
   GtEq
+  BitAnd
+  BitOr
+  BitXor
+  Shl
+  Shr
 }
 
 #derive(Eq, @debug.Debug)
@@ -157,6 +170,9 @@ pub(all) enum DeclaredBinding {
   StorageTextureView(@WebGPU.GpuTextureView, @WebGPU.TextureFormat)
   Sampler(@WebGPU.GpuSampler)
   ComparisonSampler(@WebGPU.GpuSampler)
+  TextureViewEx(@WebGPU.GpuTextureView, @WebGPU.TextureSampleType, @WebGPU.TextureViewDimension, Bool)
+  StorageTextureViewEx(@WebGPU.GpuTextureView, @WebGPU.TextureFormat, @WebGPU.StorageTextureAccess, @WebGPU.TextureViewDimension)
+  NonFilteringSampler(@WebGPU.GpuSampler)
 }
 
 #derive(Eq, @debug.Debug)
@@ -205,8 +221,10 @@ pub struct GpuFn {
   storage : Array[(String, WgslType)]
   param_attrs : Array[ParamAttr]
   ret_attr : String?
+  ret_fields : Array[RetField]
+  as_entry : Bool
 }
-pub fn GpuFn::new(String, params? : Array[Param], ret? : WgslType?, entry? : EntryKind, body~ : Stmt, externals? : Map[String, External], storage? : Array[(String, WgslType)], param_attrs? : Array[ParamAttr], ret_attr? : String?) -> Self
+pub fn GpuFn::new(String, params? : Array[Param], ret? : WgslType?, entry? : EntryKind, body~ : Stmt, externals? : Map[String, External], storage? : Array[(String, WgslType)], param_attrs? : Array[ParamAttr], ret_attr? : String?, ret_fields? : Array[RetField], as_entry? : Bool) -> Self
 pub fn GpuFn::to_tinyest(Self) -> String
 pub fn GpuFn::to_wgsl(Self) -> String
 
@@ -252,6 +270,7 @@ pub(all) struct NamedLayout {
   layout : @WebGPU.GpuBindGroupLayout
   index : UInt32
   names : Map[String, UInt32]
+  kinds : Map[UInt32, String]
 }
 pub fn NamedLayout::binding_index(Self, String) -> UInt32?
 
@@ -280,6 +299,13 @@ pub(all) struct PipelineDesc {
   multisample : @WebGPU.MultisampleState
 }
 pub fn PipelineDesc::new(GpuFn, fragment? : GpuFn, bind_groups? : Array[NamedLayout], vertex_layouts? : Array[VertexLayoutInfo], targets? : Array[@WebGPU.ColorTargetState], format? : @WebGPU.TextureFormat, primitive? : @WebGPU.PrimitiveState, depth_stencil? : @WebGPU.DepthStencilState, multisample? : @WebGPU.MultisampleState) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RetField {
+  name : String
+  ty : WgslType
+  attr : ParamAttr
+}
 
 pub(all) struct SamplerProps {
   address_mode_u : @WebGPU.AddressMode

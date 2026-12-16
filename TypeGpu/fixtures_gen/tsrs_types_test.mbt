@@ -23,10 +23,10 @@ test "tsrs types frexp_parts: bare frexp(x).fract / .exp" {
 }
 
 ///|
-test "tsrs types modf_parts: modf fields lower to fract/trunc" {
+test "tsrs types modf_parts: modf fields lower to native modf().fract/.whole" {
   assert_eq(
     @fixtures_gen.tsrs_types_modf_parts_gpu_fn.to_wgsl(),
-    "fn modf_parts(x: f32) -> f32 {\n  let fr = fract(x);\n  let wh = trunc(x);\n  return (fr + wh);\n}\n",
+    "fn modf_parts(x: f32) -> f32 {\n  let fr = modf(x).fract;\n  let wh = modf(x).whole;\n  return (fr + wh);\n}\n",
   )
 }
 

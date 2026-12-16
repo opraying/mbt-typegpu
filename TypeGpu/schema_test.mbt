@@ -211,7 +211,7 @@ test "schema aligned field: offset and wgsl pad emission" {
   }
   assert_eq(
     @TypeGpu.wgsl_struct(s),
-    "struct AlignedParams {\n  a: f32,\n  _pad1: array<u8, 12>,\n  b: f32,\n  c: f32,\n}",
+    "struct AlignedParams {\n  a: f32,\n  @align(16) b: f32,\n  c: f32,\n}",
   ) catch {
     err => abort(err.to_string())
   }
@@ -264,7 +264,7 @@ test "schema sized field: trailing pad and clamped size" {
   }
   assert_eq(
     @TypeGpu.wgsl_struct(s),
-    "struct SizedParams {\n  a: f32,\n  _pad0_end: array<u8, 12>,\n  b: f32,\n}",
+    "struct SizedParams {\n  @size(16) a: f32,\n  b: f32,\n}",
   ) catch {
     err => abort(err.to_string())
   }
@@ -734,10 +734,13 @@ test "schema runtime array is_host_shareable matrix" {
   assert_eq(@TypeGpu.is_host_shareable(buf, Uniform), false) catch {
     err => abort(err.to_string())
   }
-  // Wrappers defer to the runtime array.
+  // @size on a runtime-sized array is WGSL-illegal (naga:
+  // "requires a type with creation-fixed footprint"), so Sized
+  // does not defer — it rejects. Aligned preserves illegality in
+  // Uniform (runtime arrays are storage-only regardless).
   assert_eq(
     @TypeGpu.is_host_shareable(@TypeGpu.Layout::Sized(16, rt_f32), Storage),
-    true,
+    false,
   ) catch {
     err => abort(err.to_string())
   }
