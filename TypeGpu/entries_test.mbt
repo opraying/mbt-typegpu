@@ -210,7 +210,7 @@ test "full_screen_triangle: @vertex + vertex_index + @builtin(position)" {
 }
 
 ///|
-test "tinyest serialization omits entry decorations" {
+test "tinyest serialization carries entry decorations as extension fields" {
   let f = @TypeGpu.GpuFn::new(
     "vs",
     params=[{ name: "pos", ty: @TypeGpu.WgslType::Vec3f, }],
@@ -221,10 +221,13 @@ test "tinyest serialization omits entry decorations" {
     body=return_pos(),
   )
   let text = f.to_tinyest()
-  assert_eq(text.contains("@location"), false) catch {
+  assert_eq(text.contains("entry:\"vertex\""), true) catch {
     err => abort(err.to_string())
   }
-  assert_eq(text.contains("position"), false) catch {
+  assert_eq(text.contains("param_attrs:[{location:0}]"), true) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(text.contains("ret_attr:\"builtin(position)\""), true) catch {
     err => abort(err.to_string())
   }
   assert_contains(text, "\"vs\"")

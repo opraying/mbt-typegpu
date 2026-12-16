@@ -256,5 +256,57 @@ pub fn GpuFn::to_tinyest(self : GpuFn) -> String {
     ext_parts.push("\{esc(k)}:\{ser_external(v)}")
   }
   let exts = ext_parts.join(",")
-  "{v:2,name:\{esc(self.name)},ast:{params:[\{params}],body:\{ser_block(self.body)}},externals:{\{exts}}}"
+  // Entry kind, storage bindings, param attributes, and the return
+  // attribute are extension fields (no upstream precedent in the
+  // `{v:2}` format): each is emitted only when non-default, so
+  // plain fragment registrations serialize byte-identically to
+  // before these fields existed.
+  let mut extra = ""
+  match self.entry {
+    Vertex => extra = extra + ",entry:\"vertex\""
+    Fragment => ()
+    Compute(x, y, z) =>
+      extra = extra + ",entry:\"compute(\{x},\{y},\{z})\""
+  }
+  if self.storage.length() > 0 {
+    let parts : Array[String] = []
+    for (name, elem) in self.storage {
+      parts.push("\{esc(name)}:\"\{type_name(elem)}\"")
+    }
+    extra = extra + ",storage:{\{parts.join(",")}}"
+  }
+  let mut any_attr = false
+  let attr_parts : Array[String] = []
+  for i in 0..<self.params.length() {
+    match param_attr_for(self.param_attrs, i) {
+      Some(a) => {
+        let fields : Array[String] = []
+        match a.location {
+          Some(n) => fields.push("location:\{n}")
+          None => ()
+        }
+        match a.builtin {
+          Some(b) => fields.push("builtin:\{esc(b)}")
+          None => ()
+        }
+        match a.interpolate {
+          Some(t) => fields.push("interpolate:\{esc(t)}")
+          None => ()
+        }
+        if fields.length() > 0 {
+          any_attr = true
+        }
+        attr_parts.push("{\{fields.join(",")}}")
+      }
+      None => attr_parts.push("{}")
+    }
+  }
+  if any_attr {
+    extra = extra + ",param_attrs:[\{attr_parts.join(",")}]"
+  }
+  match self.ret_attr {
+    Some(a) => extra = extra + ",ret_attr:\{esc(a)}"
+    None => ()
+  }
+  "{v:2,name:\{esc(self.name)},ast:{params:[\{params}],body:\{ser_block(self.body)}},externals:{\{exts}}\{extra}}"
 }

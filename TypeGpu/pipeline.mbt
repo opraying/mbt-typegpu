@@ -39,10 +39,11 @@
 ///   from the descriptor (`desc.primitive` etc.), defaulting to
 ///   the `@gpu.create_render_pipeline` defaults.
 ///
-/// Deferred (not checked this wave): varying matching between
-/// vertex outputs (`ret_attr`/`@location` outputs) and fragment
-/// inputs, storage-binding coverage of explicit layouts, and any
-/// inference of bind groups or targets beyond the rule above.
+/// Checked: varying matching (vertex `ret_attr` location vs
+/// fragment `@location` inputs, incl. type equality) and
+/// storage-binding coverage of explicit layouts (auto-layout
+/// pipelines skip both). Deferred: inference of bind groups or
+/// targets beyond the rules above.
 ///
 /// Error style mirrors `declare.mbt`: device-touching functions
 /// declare `raise @gpu.GpuError`; programmer mismatches detected
@@ -235,6 +236,140 @@ pub fn pipeline_layout_of(
 }
 
 ///|
+/// Parse the integer inside a `location(N)` ret-attr string.
+/// Returns `None` for any other shape.
+fn parse_location_number(attr : String) -> Int? {
+  if !attr.has_prefix("location(") {
+    return None
+  }
+  let mut in_parens = false
+  let mut neg = false
+  let mut val = 0
+  let mut seen_digit = false
+  for c in attr {
+    if c == '(' {
+      in_parens = true
+    } else if c == ')' {
+      break
+    } else if in_parens {
+      if c == '-' && !seen_digit {
+        neg = true
+      } else if c.to_int() >= 48 && c.to_int() <= 57 {
+        val = val * 10 + (c.to_int() - 48)
+        seen_digit = true
+      } else if c != ' ' {
+        return None
+      }
+    }
+  }
+  if !in_parens || !seen_digit {
+    None
+  } else if neg {
+    Some(-val)
+  } else {
+    Some(val)
+  }
+}
+
+///|
+/// Varying matching between a vertex stage and a fragment stage:
+/// every fragment parameter carrying `@location(N)` must be
+/// produced by the vertex stage's single return value when it is
+/// decorated `ret_attr = "location(N)"` with a compatible type.
+/// Builtin-attributed params (position, front_facing, ...) need no
+/// matching. Returns `None` when compatible, `Some(msg)`
+/// otherwise. A fragment with no location inputs always matches.
+pub fn check_varyings(
+  vertex : GpuFn,
+  fragment : GpuFn?,
+) -> String? {
+  match fragment {
+    None => None
+    Some(frag) => {
+      let mut produced_loc : Int? = None
+      match vertex.ret_attr {
+        Some(a) =>
+          if a.has_prefix("location(") {
+            produced_loc = parse_location_number(a)
+          }
+        None => ()
+      }
+      for i in 0..<frag.params.length() {
+        let attr = param_attr_for(frag.param_attrs, i)
+        match attr {
+          Some(a) =>
+            match a.location {
+              Some(loc) =>
+                match produced_loc {
+                  Some(ploc) =>
+                    if ploc == loc {
+                      match vertex.ret {
+                        Some(vty) =>
+                          if vty != frag.params[i].ty {
+                            return Some(
+                              "varying type mismatch at @location(\{loc})",
+                            )
+                          }
+                        None =>
+                          return Some(
+                            "vertex output @location(\{loc}) has no return type",
+                          )
+                      }
+                    } else {
+                      return Some(
+                        "fragment input @location(\{loc}) has no matching vertex output",
+                      )
+                    }
+                  None =>
+                    return Some(
+                      "fragment input @location(\{loc}) has no matching vertex output",
+                    )
+                }
+              None => ()
+            }
+          None => ()
+        }
+      }
+      None
+    }
+  }
+}
+
+///|
+/// Storage-binding coverage: every entry in `f.storage` (binding
+/// index = declaration order at `@group(0)`) must be named by some
+/// layout whose group index is 0, at exactly that binding number.
+/// Returns `None` when covered, `Some(msg)` otherwise. Callers
+/// using the auto pipeline layout (no explicit layouts) skip this
+/// check — reflection covers them instead.
+pub fn check_storage_coverage(
+  f : GpuFn,
+  layouts : Array[NamedLayout],
+) -> String? {
+  for i in 0..<f.storage.length() {
+    let (name, _) = f.storage[i]
+    let mut covered = false
+    for layout in layouts {
+      if layout.index == 0U {
+        match layout.binding_index(name) {
+          Some(b) =>
+            if b == i.reinterpret_as_uint() {
+              covered = true
+            }
+          None => ()
+        }
+      }
+    }
+    if !covered {
+      return Some(
+        "storage buffer '\{name}' (binding \{i}) not covered by any NamedLayout at group 0",
+      )
+    }
+  }
+  None
+}
+
+///|
 /// Create a render pipeline from `desc`: lowers
 /// `[vertex, fragment?]` into one shader module, assembles the
 /// pipeline layout from `desc.bind_groups` (auto when empty),
@@ -253,10 +388,23 @@ pub fn create_render_pipeline2(
     Some(msg) => abort("TypeGpu pipeline create_render_pipeline2: " + msg)
     None => ()
   }
+  match check_varyings(desc.vertex, desc.fragment) {
+    Some(msg) => abort("TypeGpu pipeline create_render_pipeline2: " + msg)
+    None => ()
+  }
   let targets = resolve_color_targets(desc)
   let fns : Array[GpuFn] = match desc.fragment {
     Some(fragment) => [desc.vertex, fragment]
     None => [desc.vertex]
+  }
+  if desc.bind_groups.length() > 0 {
+    for f in fns {
+      match check_storage_coverage(f, desc.bind_groups) {
+        Some(msg) =>
+          abort("TypeGpu pipeline create_render_pipeline2: " + msg)
+        None => ()
+      }
+    }
   }
   let shader_module = device.create_shader_module(lower_module(fns), label~)
   let layout : @gpu.GpuPipelineLayout? = pipeline_layout_of(
@@ -317,6 +465,13 @@ pub fn create_compute_pipeline2(
   bind_groups : Array[NamedLayout],
   label~ : String = "",
 ) -> @gpu.GpuComputePipeline raise @gpu.GpuError {
+  if bind_groups.length() > 0 {
+    match check_storage_coverage(compute_fn, bind_groups) {
+      Some(msg) =>
+        abort("TypeGpu pipeline create_compute_pipeline2: " + msg)
+      None => ()
+    }
+  }
   let shader_module = device.create_shader_module(
     lower_module([compute_fn]),
     label~,

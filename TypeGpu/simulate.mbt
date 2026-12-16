@@ -109,6 +109,8 @@ pub(all) enum SimValue {
   VecF(Array[Double])
   VecI(Array[Int32])
   VecU(Array[UInt32])
+  /// f32 matrix, column-major flat components: (cols, rows, comps).
+  MatF(Int32, Int32, Array[Double])
 }
 
 ///|
@@ -199,6 +201,7 @@ fn truthy(v : SimValue) -> Bool {
 ///|
 fn kind_of(v : SimValue, ctx : String) -> SimKind {
   match v {
+    MatF(_, _, _) => F32K
     Scalar(_) | VecF(_) => F32K
     Int(_) | VecI(_) => I32K
     UInt(_) | VecU(_) => U32K
@@ -219,6 +222,7 @@ fn sim_is_vec(v : SimValue) -> Bool {
 fn shape_of(v : SimValue) -> Int32 {
   match v {
     Scalar(_) | Int(_) | UInt(_) | Bool(_) => 1
+    MatF(cols, rows, _) => cols * rows
     VecF(a) => a.length()
     VecI(a) => a.length()
     VecU(a) => a.length()
@@ -264,6 +268,7 @@ fn comps_of(v : SimValue, ctx : String) -> Array[Double] {
     VecF(a) => a.copy()
     VecI(a) => a.map(x => x.to_int64().to_double())
     VecU(a) => a.map(x => x.to_int64().to_double())
+    MatF(_, _, a) => a.copy()
     Bool(_) => abort("simulate: Bool used as number (" + ctx + ")")
   }
 }
@@ -271,6 +276,8 @@ fn comps_of(v : SimValue, ctx : String) -> Array[Double] {
 ///|
 fn comps_i64(v : SimValue, ctx : String) -> Array[Int64] {
   match v {
+    MatF(_, _, _) =>
+      abort("simulate: matrix used as integer components (" + ctx + ")")
     Scalar(x) => [x.to_int64()]
     Int(x) => [x.to_int64()]
     UInt(x) => [x.to_int64()]
@@ -407,7 +414,9 @@ fn coerce_to_type(v : SimValue, ty : WgslType, ctx : String) -> SimValue {
     Vec2u => vec_of_len(v, 2, U32K, ctx)
     Vec3u => vec_of_len(v, 3, U32K, ctx)
     Vec4u => vec_of_len(v, 4, U32K, ctx)
-    Mat4f => abort("simulate: Mat4f unsupported in simulate v1 (" + ctx + ")")
+    Mat2x2f => mat_of_len(v, 2, 2, ctx)
+    Mat3x3f => mat_of_len(v, 3, 3, ctx)
+    Mat4f => mat_of_len(v, 4, 4, ctx)
     ArrayOf(elem) =>
       match elem {
         F32 => rebuild(F32K, true, comps_of(v, ctx))
@@ -466,7 +475,9 @@ fn zero_of(ty : WgslType) -> SimValue {
     Vec2u => VecU([0U, 0U])
     Vec3u => VecU([0U, 0U, 0U])
     Vec4u => VecU([0U, 0U, 0U, 0U])
-    Mat4f => abort("simulate: Mat4f unsupported in simulate v1")
+    Mat2x2f => mat_zeros(2, 2)
+    Mat3x3f => mat_zeros(3, 3)
+    Mat4f => mat_zeros(4, 4)
     ArrayOf(elem) =>
       match elem {
         F32 => VecF([])
@@ -799,6 +810,7 @@ fn apply_unary(op : UnOp, v : SimValue) -> SimValue {
     Not => sim_not(v)
     BitNot =>
       match v {
+        MatF(_, _, _) => abort("simulate: ~ on matrix unsupported")
         Int(x) => Int(bit_not_i32(x))
         UInt(x) => UInt(bit_not_u32(x))
         Scalar(x) => Scalar(bit_not_i32(x.to_int()).to_int64().to_double())
@@ -929,6 +941,35 @@ fn eval_member(sim : Sim, obj : Expr, prop : String) -> SimValue {
   if prop == "$" {
     abort("simulate: member '$' without matching external")
   }
+  // Struct-returning calls: frexp/modf member access mirrors the
+  // WGSL lowering (`frexp(x).fract/.exp`, `modf(x).fract/.whole`).
+  match obj {
+    Call("frexp", fargs) => {
+      let v = eval_call(sim, "frexp", fargs)
+      match v {
+        VecF(a) =>
+          return match prop {
+            "mantissa" | "fract" => Scalar(a[0])
+            "exp" | "exponent" => Int(a[1].to_int())
+            _ => abort("simulate: frexp field '." + prop + "' unsupported")
+          }
+        _ => abort("simulate: frexp result internals")
+      }
+    }
+    Call("modf", margs) => {
+      let v = eval_call(sim, "modf", margs)
+      match v {
+        VecF(a) =>
+          return match prop {
+            "fract" => Scalar(a[0])
+            "whole" | "int" | "trunc" => Scalar(a[1])
+            _ => abort("simulate: modf field '." + prop + "' unsupported")
+          }
+        _ => abort("simulate: modf result internals")
+      }
+    }
+    _ => ()
+  }
   let base = eval_expr(sim, obj)
   match base {
     VecF(_) | VecI(_) | VecU(_) => {
@@ -950,6 +991,16 @@ fn eval_member(sim : Sim, obj : Expr, prop : String) -> SimValue {
 ///|
 fn component_at(base : SimValue, idx : Int32) -> SimValue {
   match base {
+    MatF(cols, rows, a) => {
+      if idx < 0 || idx >= cols {
+        abort("simulate: matrix column index out of bounds")
+      }
+      let col : Array[Double] = []
+      for r in 0..<rows {
+        col.push(a[idx * rows + r])
+      }
+      VecF(col)
+    }
     VecF(a) => {
       if idx < 0 || idx >= a.length() {
         abort("simulate: index out of bounds")
@@ -999,9 +1050,13 @@ fn eval_expr(sim : Sim, expr : Expr) -> SimValue {
     Bin(op, l, r) => {
       let lv = eval_expr(sim, l)
       let rv = eval_expr(sim, r)
-      match op {
-        Eq | NotEq | Lt | LtEq | Gt | GtEq => compare(op, lv, rv)
-        _ => arith(op, lv, rv)
+      if is_mat_value(lv) || is_mat_value(rv) {
+        mat_binop(op, lv, rv)
+      } else {
+        match op {
+          Eq | NotEq | Lt | LtEq | Gt | GtEq => compare(op, lv, rv)
+          _ => arith(op, lv, rv)
+        }
       }
     }
     Log(op, l, r) =>
@@ -1065,6 +1120,7 @@ fn array_lit_value(vals : Array[SimValue], ctx : String) -> SimValue {
   let mut has_uint = false
   for v in vals {
     match v {
+      MatF(_, _, _) => has_float = true
       Scalar(_) => has_float = true
       UInt(_) => has_uint = true
       Int(_) => ()
@@ -1476,6 +1532,8 @@ fn dispatch_call(
       need_args(name, args, 1)
       Bool(truthy(args[0]))
     }
+    "frexp" => frexp_value(name, args)
+    "modf" => modf_value(name, args)
     "vec2f" => make_vec_ctor(name, args, 2, F32K)
     "vec3f" => make_vec_ctor(name, args, 3, F32K)
     "vec4f" => make_vec_ctor(name, args, 4, F32K)
@@ -1490,11 +1548,7 @@ fn dispatch_call(
     "array" => array_lit_value(args, "array()")
     _ =>
       if is_matrix_ctor(name) {
-        abort(
-          "simulate: matrix constructor '" +
-          name +
-          "' unsupported in simulate v1",
-        )
+        make_mat_ctor(name, args)
       } else {
         dispatch_builtin(name, args, orig)
       }
@@ -1606,6 +1660,35 @@ fn a3(name : String, args : Array[SimValue]) -> (SimValue, SimValue, SimValue) {
 ///|
 fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
   match name {
+    // --- Matrix constructors/helpers (flat column-major MatF). ---
+    "identity2" => mat_identity(2)
+    "identity3" => mat_identity(3)
+    "identity4" => mat_identity(4)
+    "translation4" => mat_translation(a1(name, args))
+    "scaling4" => mat_scaling(a1(name, args))
+    "rotationX4" => mat_rotation(0, to_double(a1(name, args), name))
+    "rotationY4" => mat_rotation(1, to_double(a1(name, args), name))
+    "rotationZ4" => mat_rotation(2, to_double(a1(name, args), name))
+    "translate4" => {
+      let (m, v) = a2(name, args)
+      mat_mul(m, mat_translation(v))
+    }
+    "scale4" => {
+      let (m, v) = a2(name, args)
+      mat_mul(m, mat_scaling(v))
+    }
+    "rotateX4" => {
+      let (m, a) = a2(name, args)
+      mat_mul(m, mat_rotation(0, to_double(a, name)))
+    }
+    "rotateY4" => {
+      let (m, a) = a2(name, args)
+      mat_mul(m, mat_rotation(1, to_double(a, name)))
+    }
+    "rotateZ4" => {
+      let (m, a) = a2(name, args)
+      mat_mul(m, mat_rotation(2, to_double(a, name)))
+    }
     // --- Transcendentals / roots (componentwise, float math). ---
     "sin" => map1(a1(name, args), x => sim_sin(x), name)
     "cos" => map1(a1(name, args), x => sim_cos(x), name)
@@ -2044,6 +2127,7 @@ fn cross_impl(a : Array[Double], b : Array[Double]) -> SimValue {
 ///|
 fn uint_comps(v : SimValue, ctx : String) -> (Bool, Array[UInt32]) {
   match v {
+    MatF(_, _, _) => abort("simulate: matrix used as integer bits (" + ctx + ")")
     Scalar(x) => (false, [x.to_int64().to_uint()])
     Int(x) => (false, [x.reinterpret_as_uint()])
     UInt(x) => (false, [x])
@@ -2553,4 +2637,287 @@ fn sim_acosh(x : Double) -> Double {
 ///|
 fn sim_atanh(x : Double) -> Double {
   @libm.atanh(x)
+}
+///|
+/// Whether a value is a (f32) matrix.
+fn is_mat_value(v : SimValue) -> Bool {
+  match v {
+    MatF(_, _, _) => true
+    _ => false
+  }
+}
+
+///|
+fn mat_zeros(cols : Int32, rows : Int32) -> SimValue {
+  let comps : Array[Double] = []
+  for _ in 0..<(cols * rows) {
+    comps.push(0.0)
+  }
+  MatF(cols, rows, comps)
+}
+
+///|
+fn mat_of_len(v : SimValue, cols : Int32, rows : Int32, ctx : String) -> SimValue {
+  match v {
+    MatF(c, r, _) =>
+      if c == cols && r == rows {
+        v
+      } else {
+        abort("simulate: matrix shape mismatch (" + ctx + ")")
+      }
+    _ => abort("simulate: matrix shape mismatch (" + ctx + ")")
+  }
+}
+
+///|
+fn mat_dims(name : String) -> (Int32, Int32) {
+  if name == "mat4f" {
+    return (4, 4)
+  }
+  let chars : Array[Char] = name.iter().collect()
+  let cols = chars[3].to_int() - '0'.to_int()
+  let rows = chars[5].to_int() - '0'.to_int()
+  (cols.to_int(), rows.to_int())
+}
+
+///|
+fn make_mat_ctor(name : String, args : Array[SimValue]) -> SimValue {
+  let (cols, rows) = mat_dims(name)
+  if args.length() == 0 {
+    return mat_zeros(cols, rows)
+  }
+  if args.length() == 1 {
+    match args[0] {
+      MatF(c, r, comps) => {
+        if c == cols && r == rows {
+          return MatF(cols, rows, comps.copy())
+        }
+        abort("simulate: '" + name + "' copy ctor dimension mismatch")
+      }
+      Scalar(s) => {
+        let comps : Array[Double] = []
+        for _ in 0..<(cols * rows) {
+          comps.push(0.0)
+        }
+        let d = if cols < rows { cols } else { rows }
+        for i in 0..<d {
+          comps[i * rows + i] = s
+        }
+        return MatF(cols, rows, comps)
+      }
+      _ => ()
+    }
+  }
+  let comps : Array[Double] = []
+  for a in args {
+    for c in comps_of(a, name + "()") {
+      comps.push(c)
+    }
+  }
+  if comps.length() != cols * rows {
+    abort(
+      "simulate: '" +
+      name +
+      "' expects \{cols * rows} components, got \{comps.length()}",
+    )
+  }
+  MatF(cols, rows, comps)
+}
+
+///|
+fn mat_identity(n : Int32) -> SimValue {
+  let comps : Array[Double] = []
+  for _ in 0..<(n * n) {
+    comps.push(0.0)
+  }
+  for i in 0..<n {
+    comps[i * n + i] = 1.0
+  }
+  MatF(n, n, comps)
+}
+
+///|
+fn mat_translation(v : SimValue) -> SimValue {
+  let c = comps_of(v, "translation4")
+  if c.length() != 3 {
+    abort("simulate: translation4 expects a vec3")
+  }
+  MatF(4, 4, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, c[0], c[1], c[2], 1.0])
+}
+
+///|
+fn mat_scaling(v : SimValue) -> SimValue {
+  let c = comps_of(v, "scaling4")
+  if c.length() != 3 {
+    abort("simulate: scaling4 expects a vec3")
+  }
+  MatF(4, 4, [c[0], 0.0, 0.0, 0.0, 0.0, c[1], 0.0, 0.0, 0.0, 0.0, c[2], 0.0, 0.0, 0.0, 0.0, 1.0])
+}
+
+///|
+fn mat_rotation(axis : Int32, angle : Double) -> SimValue {
+  let c = sim_cos(angle)
+  let s = sim_sin(angle)
+  match axis {
+    0 => MatF(4, 4, [1.0, 0.0, 0.0, 0.0, 0.0, c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0])
+    1 => MatF(4, 4, [c, 0.0, -s, 0.0, 0.0, 1.0, 0.0, 0.0, s, 0.0, c, 0.0, 0.0, 0.0, 0.0, 1.0])
+    _ => MatF(4, 4, [c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+  }
+}
+
+///|
+fn mat_mul_values(
+  _ca : Int32,
+  ra : Int32,
+  aa : Array[Double],
+  cb : Int32,
+  rb : Int32,
+  bb : Array[Double],
+) -> SimValue {
+  if ra != cb {
+    abort("simulate: matrix multiply dimension mismatch")
+  }
+  let out : Array[Double] = []
+  for c in 0..<cb {
+    for r in 0..<ra {
+      let mut sum = 0.0
+      for k in 0..<ra {
+        sum = sum + aa[k * ra + r] * bb[c * rb + k]
+      }
+      out.push(sum)
+    }
+  }
+  MatF(cb, ra, out)
+}
+
+///|
+fn mat_mul(a : SimValue, b : SimValue) -> SimValue {
+  match (a, b) {
+    (MatF(ca, ra, aa), MatF(cb, rb, bb)) =>
+      mat_mul_values(ca, ra, aa, cb, rb, bb)
+    _ => abort("simulate: matrix multiply expects two matrices")
+  }
+}
+
+///|
+fn mat_binop(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
+  match (a, b) {
+    (MatF(ca, ra, aa), MatF(cb, rb, bb)) =>
+      match op {
+        Mul => mat_mul_values(ca, ra, aa, cb, rb, bb)
+        Add | Sub => {
+          if ca != cb || ra != rb {
+            abort("simulate: matrix add/sub dimension mismatch")
+          }
+          let out : Array[Double] = []
+          for i in 0..<aa.length() {
+            out.push(
+              if op == Add { aa[i] + bb[i] } else { aa[i] - bb[i] },
+            )
+          }
+          MatF(ca, ra, out)
+        }
+        Eq | NotEq => {
+          if ca != cb || ra != rb {
+            abort("simulate: matrix equality dimension mismatch")
+          }
+          let mut eq = true
+          for i in 0..<aa.length() {
+            if aa[i] != bb[i] {
+              eq = false
+            }
+          }
+          Bool(if op == Eq { eq } else { !eq })
+        }
+        _ => abort("simulate: matrix binary op unsupported")
+      }
+    (MatF(_, rows, aa), VecF(v)) =>
+      match op {
+        Mul => {
+          if v.length() != rows {
+            abort("simulate: matrix*vector dimension mismatch")
+          }
+          let out : Array[Double] = []
+          for r in 0..<rows {
+            let mut sum = 0.0
+            for k in 0..<rows {
+              sum = sum + aa[k * rows + r] * v[k]
+            }
+            out.push(sum)
+          }
+          VecF(out)
+        }
+        _ => abort("simulate: matrix*vector op unsupported")
+      }
+    (VecF(v), MatF(cols, rows, aa)) =>
+      match op {
+        Mul => {
+          if v.length() != cols {
+            abort("simulate: vector*matrix dimension mismatch")
+          }
+          let out : Array[Double] = []
+          for c in 0..<cols {
+            let mut sum = 0.0
+            for r in 0..<rows {
+              sum = sum + v[r] * aa[c * rows + r]
+            }
+            out.push(sum)
+          }
+          VecF(out)
+        }
+        _ => abort("simulate: vector*matrix op unsupported")
+      }
+    (MatF(cols, rows, aa), Scalar(s)) => {
+      let out : Array[Double] = []
+      for x in aa {
+        out.push(
+          match op {
+            Mul => x * s
+            Add => x + s
+            Sub => x - s
+            Div => x / s
+            _ => abort("simulate: matrix/scalar op unsupported")
+          },
+        )
+      }
+      MatF(cols, rows, out)
+    }
+    (Scalar(s), MatF(cols, rows, aa)) => {
+      let out : Array[Double] = []
+      for x in aa {
+        out.push(
+          match op {
+            Mul => s * x
+            Add => s + x
+            Sub => s - x
+            Div => s / x
+            _ => abort("simulate: scalar/matrix op unsupported")
+          },
+        )
+      }
+      MatF(cols, rows, out)
+    }
+    _ => abort("simulate: matrix binary op with non-matrix operand")
+  }
+}
+
+///|
+fn frexp_value(name : String, args : Array[SimValue]) -> SimValue {
+  need_args(name, args, 1)
+  let x = to_double(args[0], name)
+  if x == 0.0 {
+    return VecF([0.0, 0.0])
+  }
+  let e = (@libm.floor(@libm.log2(x.abs())) + 1.0).to_int()
+  let f = x * pow2i(-e)
+  VecF([f, e.to_double()])
+}
+
+///|
+fn modf_value(name : String, args : Array[SimValue]) -> SimValue {
+  need_args(name, args, 1)
+  let x = to_double(args[0], name)
+  let fl = @libm.floor(x)
+  let whole = if x >= 0.0 { fl } else { -@libm.floor(-x) }
+  VecF([x - fl, whole])
 }

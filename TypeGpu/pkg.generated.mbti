@@ -33,6 +33,10 @@ pub fn buffer_size_for_usages(Layout, UInt32) -> Int32
 
 pub fn builtin_sig(String) -> BuiltinSig?
 
+pub fn check_storage_coverage(GpuFn, Array[NamedLayout]) -> String?
+
+pub fn check_varyings(GpuFn, GpuFn?) -> String?
+
 pub fn check_vertex_attribs(GpuFn, Array[VertexLayoutInfo]) -> String?
 
 pub fn comptime_only_builtin(String) -> Bool
@@ -301,6 +305,7 @@ pub(all) enum SimValue {
   VecF(Array[Double])
   VecI(Array[Int32])
   VecU(Array[UInt32])
+  MatF(Int32, Int32, Array[Double])
 }
 
 #derive(Eq, @debug.Debug)

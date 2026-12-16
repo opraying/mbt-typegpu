@@ -455,3 +455,123 @@ test "pipeline create_compute_pipeline2 on FakeExecutor records module and pipel
     }
   }
 }
+
+///|
+fn pipe_varying_vertex() -> @TypeGpu.GpuFn {
+  @TypeGpu.GpuFn::new(
+    "vs_out",
+    params=[
+      { name: "pos", ty: @TypeGpu.WgslType::Vec3f, },
+      { name: "shade", ty: @TypeGpu.WgslType::F32, },
+    ],
+    param_attrs=[pipe_pa_location(0), pipe_pa_location(1)],
+    ret=Some(@TypeGpu.WgslType::Vec4f),
+    ret_attr=Some("location(0)"),
+    entry=@TypeGpu.EntryKind::Vertex,
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::Call("vec4f", [
+            @TypeGpu.Expr::Var("pos"),
+            @TypeGpu.Expr::Num("1.0"),
+          ]),
+        ),
+      ),
+    ]),
+  )
+}
+
+///|
+fn pipe_varying_fragment(
+  loc : Int32,
+  ty : @TypeGpu.WgslType,
+) -> @TypeGpu.GpuFn {
+  @TypeGpu.GpuFn::new(
+    "fs_in",
+    params=[{ name: "color", ty, }],
+    param_attrs=[pipe_pa_location(loc)],
+    ret=Some(@TypeGpu.WgslType::Vec4f),
+    ret_attr=Some("location(0)"),
+    entry=@TypeGpu.EntryKind::Fragment,
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(Some(@TypeGpu.Expr::Var("color"))),
+    ]),
+  )
+}
+
+///|
+test "pipeline check_varyings: match, missing, type mismatch" {
+  let vs = pipe_varying_vertex()
+  assert_eq(
+    @TypeGpu.check_varyings(
+      vs,
+      Some(pipe_varying_fragment(0, @TypeGpu.WgslType::Vec4f)),
+    ),
+    None,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  match @TypeGpu.check_varyings(
+    vs,
+    Some(pipe_varying_fragment(1, @TypeGpu.WgslType::Vec4f)),
+  ) {
+    Some(msg) =>
+      pipe_assert_contains(msg, "no matching vertex output")
+    None => abort("expected varying mismatch for @location(1)")
+  }
+  match @TypeGpu.check_varyings(
+    vs,
+    Some(pipe_varying_fragment(0, @TypeGpu.WgslType::Vec3f)),
+  ) {
+    Some(msg) => pipe_assert_contains(msg, "type mismatch")
+    None => abort("expected varying type mismatch at @location(0)")
+  }
+  assert_eq(@TypeGpu.check_varyings(vs, None), None) catch {
+    err => abort(err.to_string())
+  }
+}
+
+///|
+test "pipeline check_storage_coverage: covered, missing, wrong index" {
+  let fake = @gpu.FakeExecutor::new()
+  let device = @gpu.GpuDevice::new(fake)
+  let buf = @TypeGpu.create_uniform_buffer(
+    device,
+    @TypeGpu.Layout::F32,
+    @TypeGpu.Value::ScalarF(0.0),
+  ) catch {
+    @gpu.GpuError(msg) => abort(msg)
+  }
+  let named = @TypeGpu.bind_group_layout_named(
+    device,
+    [("cells", @TypeGpu.DeclaredBinding::UniformBuffer(buf, @TypeGpu.Layout::F32))],
+  ) catch {
+    @gpu.GpuError(msg) => abort(msg)
+  }
+  let compute_fn = @TypeGpu.GpuFn::new(
+    "step",
+    entry=@TypeGpu.EntryKind::Compute(8, 8, 1),
+    body=@TypeGpu.Stmt::Block([]),
+    storage=[("cells", @TypeGpu.WgslType::U32)],
+  )
+  assert_eq(
+    @TypeGpu.check_storage_coverage(compute_fn, [named]),
+    None,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  let other_fn = @TypeGpu.GpuFn::new(
+    "step2",
+    entry=@TypeGpu.EntryKind::Compute(8, 8, 1),
+    body=@TypeGpu.Stmt::Block([]),
+    storage=[("other", @TypeGpu.WgslType::U32)],
+  )
+  match @TypeGpu.check_storage_coverage(other_fn, [named]) {
+    Some(msg) => pipe_assert_contains(msg, "not covered")
+    None => abort("expected storage coverage failure for 'other'")
+  }
+  match @TypeGpu.check_storage_coverage(compute_fn, []) {
+    Some(_) => ()
+    None => abort("expected storage coverage failure with no layouts")
+  }
+}

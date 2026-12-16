@@ -778,3 +778,190 @@ test "simulate uint promotion, select, pow/sqrt/exp/log" {
     1.0,
   )
 }
+
+///|
+test "simulate matrix: identity4 * vec4 and translation4 * vec4" {
+  let f = @TypeGpu.GpuFn::new(
+    "f",
+    ret=Some(@TypeGpu.WgslType::Vec4f),
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Mul,
+            @TypeGpu.Expr::Call("identity4", []),
+            @TypeGpu.Expr::Call("vec4f", [
+              @TypeGpu.Expr::Num("1.0"),
+              @TypeGpu.Expr::Num("2.0"),
+              @TypeGpu.Expr::Num("3.0"),
+              @TypeGpu.Expr::Num("1.0"),
+            ]),
+          ),
+        ),
+      ),
+    ]),
+  )
+  assert_eq(
+    @TypeGpu.simulate(f, []),
+    @TypeGpu.SimValue::VecF([1.0, 2.0, 3.0, 1.0]),
+  ) catch {
+    err => abort(err.to_string())
+  }
+  let g = @TypeGpu.GpuFn::new(
+    "g",
+    ret=Some(@TypeGpu.WgslType::Vec4f),
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Mul,
+            @TypeGpu.Expr::Call("translation4", [
+              @TypeGpu.Expr::Call("vec3f", [
+                @TypeGpu.Expr::Num("10.0"),
+                @TypeGpu.Expr::Num("20.0"),
+                @TypeGpu.Expr::Num("30.0"),
+              ]),
+            ]),
+            @TypeGpu.Expr::Call("vec4f", [
+              @TypeGpu.Expr::Num("1.0"),
+              @TypeGpu.Expr::Num("2.0"),
+              @TypeGpu.Expr::Num("3.0"),
+              @TypeGpu.Expr::Num("1.0"),
+            ]),
+          ),
+        ),
+      ),
+    ]),
+  )
+  assert_eq(
+    @TypeGpu.simulate(g, []),
+    @TypeGpu.SimValue::VecF([11.0, 22.0, 33.0, 1.0]),
+  ) catch {
+    err => abort(err.to_string())
+  }
+}
+
+///|
+test "simulate matrix: mat2x2f product and scalar-splat diagonal" {
+  let f = @TypeGpu.GpuFn::new(
+    "f",
+    ret=Some(@TypeGpu.WgslType::Mat2x2f),
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Mul,
+            @TypeGpu.Expr::Call("mat2x2f", [
+              @TypeGpu.Expr::Num("1.0"),
+              @TypeGpu.Expr::Num("2.0"),
+              @TypeGpu.Expr::Num("3.0"),
+              @TypeGpu.Expr::Num("4.0"),
+            ]),
+            @TypeGpu.Expr::Call("mat2x2f", [
+              @TypeGpu.Expr::Num("5.0"),
+              @TypeGpu.Expr::Num("6.0"),
+              @TypeGpu.Expr::Num("7.0"),
+              @TypeGpu.Expr::Num("8.0"),
+            ]),
+          ),
+        ),
+      ),
+    ]),
+  )
+  assert_eq(
+    @TypeGpu.simulate(f, []),
+    @TypeGpu.SimValue::MatF(2, 2, [23.0, 34.0, 31.0, 46.0]),
+  ) catch {
+    err => abort(err.to_string())
+  }
+  let g = @TypeGpu.GpuFn::new(
+    "g",
+    ret=Some(@TypeGpu.WgslType::Vec4f),
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Mul,
+            @TypeGpu.Expr::Call("mat4x4f", [@TypeGpu.Expr::Num("2.0")]),
+            @TypeGpu.Expr::Call("vec4f", [
+              @TypeGpu.Expr::Num("1.0"),
+              @TypeGpu.Expr::Num("2.0"),
+              @TypeGpu.Expr::Num("3.0"),
+              @TypeGpu.Expr::Num("1.0"),
+            ]),
+          ),
+        ),
+      ),
+    ]),
+  )
+  assert_eq(
+    @TypeGpu.simulate(g, []),
+    @TypeGpu.SimValue::VecF([2.0, 4.0, 6.0, 2.0]),
+  ) catch {
+    err => abort(err.to_string())
+  }
+}
+
+///|
+test "simulate frexp/modf parts" {
+  let f = @TypeGpu.GpuFn::new(
+    "f",
+    params=[sfp("x")],
+    ret=Some(@TypeGpu.WgslType::F32),
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Add,
+            @TypeGpu.Expr::Member(
+              @TypeGpu.Expr::Call("frexp", [@TypeGpu.Expr::Var("x")]),
+              "mantissa",
+            ),
+            @TypeGpu.Expr::Call("f32", [
+              @TypeGpu.Expr::Member(
+                @TypeGpu.Expr::Call("frexp", [@TypeGpu.Expr::Var("x")]),
+                "exp",
+              ),
+            ]),
+          ),
+        ),
+      ),
+    ]),
+  )
+  // frexp(8.0) = (0.5, 4) -> 0.5 + 4.0
+  assert_eq(
+    @TypeGpu.simulate(f, [@TypeGpu.SimValue::Scalar(8.0)]),
+    @TypeGpu.SimValue::Scalar(4.5),
+  ) catch {
+    err => abort(err.to_string())
+  }
+  let g = @TypeGpu.GpuFn::new(
+    "g",
+    params=[sfp("x")],
+    ret=Some(@TypeGpu.WgslType::F32),
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Add,
+            @TypeGpu.Expr::Member(
+              @TypeGpu.Expr::Call("modf", [@TypeGpu.Expr::Var("x")]),
+              "whole",
+            ),
+            @TypeGpu.Expr::Member(
+              @TypeGpu.Expr::Call("modf", [@TypeGpu.Expr::Var("x")]),
+              "fract",
+            ),
+          ),
+        ),
+      ),
+    ]),
+  )
+  // modf(-1.75): whole = -1, fract = x - floor(x) = 0.25 -> -0.75
+  assert_eq(
+    @TypeGpu.simulate(g, [@TypeGpu.SimValue::Scalar(-1.75)]),
+    @TypeGpu.SimValue::Scalar(-0.75),
+  ) catch {
+    err => abort(err.to_string())
+  }
+}

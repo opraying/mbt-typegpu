@@ -50,7 +50,7 @@ test "tsrs entries vs_main (@vertex): entry kind + tinyest + wgsl" {
   )
   assert_tinyest(
     @fixtures_gen.tsrs_entries_vs_main_gpu_fn,
-    "{v:2,name:\"vs_main\",ast:{params:[{type:\"i\",name:\"pos\"}],body:[0,[[10,[6,\"vec4f\",[[7,\"pos\",\"x\"],[7,\"pos\",\"y\"],[7,\"pos\",\"z\"],[5,\"1\"]]]]]]},externals:{\"vec4f\":() => vec4f}}",
+    "{v:2,name:\"vs_main\",ast:{params:[{type:\"i\",name:\"pos\"}],body:[0,[[10,[6,\"vec4f\",[[7,\"pos\",\"x\"],[7,\"pos\",\"y\"],[7,\"pos\",\"z\"],[5,\"1\"]]]]]]},externals:{\"vec4f\":() => vec4f},entry:\"vertex\"}",
   )
   assert_eq(
     @fixtures_gen.tsrs_entries_vs_main_gpu_fn.to_wgsl(),

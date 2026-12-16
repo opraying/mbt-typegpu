@@ -403,8 +403,8 @@ test "builtins sig lookup: subgroup texture and atomic" {
     err => abort(err.to_string())
   }
   assert_eq(sample.params, [
-    @TypeGpu.WgslType::F32,
-    @TypeGpu.WgslType::F32,
+    @TypeGpu.WgslType::Texture2d,
+    @TypeGpu.WgslType::SamplerT,
     @TypeGpu.WgslType::Vec2f,
   ]) catch {
     err => abort(err.to_string())
@@ -424,7 +424,10 @@ test "builtins sig lookup: subgroup texture and atomic" {
     err => abort(err.to_string())
   }
   let atomic_add = must_sig("atomicAdd")
-  assert_eq(atomic_add.params, [@TypeGpu.WgslType::U32, @TypeGpu.WgslType::U32]) catch {
+  assert_eq(atomic_add.params, [
+    @TypeGpu.WgslType::AtomicU32,
+    @TypeGpu.WgslType::U32,
+  ]) catch {
     err => abort(err.to_string())
   }
   assert_eq(atomic_add.ret, @TypeGpu.WgslType::U32) catch {

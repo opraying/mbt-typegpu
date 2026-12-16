@@ -280,22 +280,22 @@ pub fn all_builtins() -> Array[BuiltinSig] {
     // matching the `select` call lowering already emits for ternaries.
     sig1("select", F32, [F32, F32, Bool]),
     // ---- Atomic. The atomic<T> pointer parameter is recorded as
-    // U32 placeholder (no atomic WgslType variant yet; i32 atomics
-    // share the shape). atomicStore returns void in WGSL: F32 is
-    // the void placeholder (see header). ----
-    sig1("atomicLoad", U32, [U32]),
-    sig1("atomicStore", F32, [U32, U32]),
-    sig1("atomicAdd", U32, [U32, U32]),
-    sig1("atomicSub", U32, [U32, U32]),
-    sig1("atomicMax", U32, [U32, U32]),
-    sig1("atomicMin", U32, [U32, U32]),
-    sig1("atomicAnd", U32, [U32, U32]),
-    sig1("atomicOr", U32, [U32, U32]),
-    sig1("atomicXor", U32, [U32, U32]),
-    sig1("atomicExchange", U32, [U32, U32]),
+    // AtomicU32 (i32 atomics share the shape with AtomicI32).
+    // atomicStore returns void in WGSL: F32 is the void placeholder
+    // (see header). ----
+    sig1("atomicLoad", U32, [AtomicU32]),
+    sig1("atomicStore", F32, [AtomicU32, U32]),
+    sig1("atomicAdd", U32, [AtomicU32, U32]),
+    sig1("atomicSub", U32, [AtomicU32, U32]),
+    sig1("atomicMax", U32, [AtomicU32, U32]),
+    sig1("atomicMin", U32, [AtomicU32, U32]),
+    sig1("atomicAnd", U32, [AtomicU32, U32]),
+    sig1("atomicOr", U32, [AtomicU32, U32]),
+    sig1("atomicXor", U32, [AtomicU32, U32]),
+    sig1("atomicExchange", U32, [AtomicU32, U32]),
     // WGSL returns a struct { old_value, exchanged }; approximated
     // here by the old_value type (U32) -- see the header note.
-    sig1("atomicCompareExchangeWeak", U32, [U32, U32, U32]),
+    sig1("atomicCompareExchangeWeak", U32, [AtomicU32, U32, U32]),
     // workgroupUniformLoad(&ptr) -> T; U32 is the value placeholder.
     // (The three barriers have no rows: see `barrier_builtin`.)
     sig1("workgroupUniformLoad", U32, [U32]),
@@ -337,30 +337,56 @@ pub fn all_builtins() -> Array[BuiltinSig] {
     sig1("unpack4x8unorm", Vec4f, [U32]),
     sig1("unpack4xI8", Vec4i, [U32]),
     sig1("unpack4xU8", Vec4u, [U32]),
-    // ---- Texture. Texture/sampler parameters have no WgslType
-    // variant yet and are recorded as F32 placeholders; coords and
-    // value parameters keep their closest real types (2d forms are
-    // the representatives; WGSL also has 1d/3d/cube/array overloads).
-    // texture-kind overloads pending WgslType texture variants. ----
+    // ---- Texture. 2d forms are the representatives (WGSL also
+    // has 1d/3d/cube/array/multisampled/depth overloads; the
+    // Texture2d/TextureDepth2d/StorageTexture2d WgslType variants
+    // record sampled, depth, and storage texture kinds).
     // textureStore returns void in WGSL: F32 is the placeholder.
-    sig1("textureStore", F32, [F32, Vec2i, U32, Vec4f]),
-    sig1("textureLoad", Vec4f, [F32, Vec2i, U32]),
-    sig1("textureSample", Vec4f, [F32, F32, Vec2f]),
-    sig1("textureSampleBias", Vec4f, [F32, F32, Vec2f, F32]),
-    sig1("textureSampleLevel", Vec4f, [F32, F32, Vec2f, F32]),
-    sig1("textureSampleGrad", Vec4f, [F32, F32, Vec2f, Vec2f, Vec2f]),
-    sig1("textureSampleCompare", F32, [F32, F32, Vec2f, F32]),
-    sig1("textureSampleCompareLevel", F32, [F32, F32, Vec2f, F32, F32]),
-    sig1("textureSampleBaseClampToEdge", Vec4f, [F32, F32, Vec2f]),
+    sig1("textureStore", F32, [
+      StorageTexture2d("rgba8unorm", "write"),
+      Vec2i,
+      U32,
+      Vec4f,
+    ]),
+    sig1("textureLoad", Vec4f, [Texture2d, Vec2i, U32]),
+    sig1("textureSample", Vec4f, [Texture2d, SamplerT, Vec2f]),
+    sig1("textureSampleBias", Vec4f, [Texture2d, SamplerT, Vec2f, F32]),
+    sig1("textureSampleLevel", Vec4f, [Texture2d, SamplerT, Vec2f, F32]),
+    sig1("textureSampleGrad", Vec4f, [
+      Texture2d,
+      SamplerT,
+      Vec2f,
+      Vec2f,
+      Vec2f,
+    ]),
+    sig1("textureSampleCompare", F32, [
+      TextureDepth2d,
+      ComparisonSamplerT,
+      Vec2f,
+      F32,
+    ]),
+    sig1("textureSampleCompareLevel", F32, [
+      TextureDepth2d,
+      ComparisonSamplerT,
+      Vec2f,
+      F32,
+      F32,
+    ]),
+    sig1("textureSampleBaseClampToEdge", Vec4f, [Texture2d, SamplerT, Vec2f]),
     // First parameter is the gather component index (i32 in WGSL).
-    sig1("textureGather", Vec4f, [I32, F32, F32, Vec2f]),
-    sig1("textureGatherCompare", Vec4f, [F32, F32, Vec2f, F32]),
+    sig1("textureGather", Vec4f, [I32, Texture2d, SamplerT, Vec2f]),
+    sig1("textureGatherCompare", Vec4f, [
+      TextureDepth2d,
+      ComparisonSamplerT,
+      Vec2f,
+      F32,
+    ]),
     // textureDimensions returns u32 (1d), vec2u (2d, recorded), or
     // vec3u (3d) depending on the texture dimension.
-    sig1("textureDimensions", Vec2u, [F32]),
-    sig1("textureNumLayers", U32, [F32]),
-    sig1("textureNumLevels", U32, [F32]),
-    sig1("textureNumSamples", U32, [F32]),
+    sig1("textureDimensions", Vec2u, [Texture2d]),
+    sig1("textureNumLayers", U32, [Texture2d]),
+    sig1("textureNumLevels", U32, [Texture2d]),
+    sig1("textureNumSamples", U32, [Texture2d]),
     // ---- Subgroup. Arithmetic/bitwise ops recorded with their
     // WGSL scalar representatives (i32 for arithmetic/broadcast/
     // shuffle/quad, u32 for And/Or/Xor); WGSL also has u32/f32
