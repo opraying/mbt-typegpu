@@ -13,7 +13,15 @@
 /// - Pipeline layout: `desc.bind_groups` (in array order, which is
 ///   group-index order) becomes an explicit pipeline layout via
 ///   `declare_pipeline_layout`; an empty list selects the backend
-///   auto layout (`layout=None`). Bindings referenced by the shader
+///   auto layout (`layout=None`). This asymmetry with compute
+///   (which derives an explicit layout when none are given) is
+///   intentional: render resources (textures/samplers/external
+///   uniforms) are not described by `GpuFn` metadata, so only
+///   storage-derived inference would be incomplete and could
+///   prune bindings the caller expects. Callers whose render
+///   shader declares storage bindings that may be statically
+///   unused (but are bound by fixed slot) must therefore pass
+///   explicit `bind_groups`. Bindings referenced by the shader
 ///   (including `GpuFn.storage` externals, emitted at `@group(0)`)
 ///   must be covered by the caller-supplied `NamedLayout`s — no
 ///   inference of bind-group layouts from the storage list happens
@@ -131,6 +139,7 @@ pub fn PipelineDesc::new(
 /// `vertex_index`, undecorated trailing params) impose no
 /// requirement, and attributes the function does not consume are
 /// allowed. `create_render_pipeline2` aborts on `Some(msg)`.
+
 ///|
 /// WGSL name of a vertex format (for pipeline check messages).
 fn vertex_format_name(fmt : @gpu.VertexFormat) -> String {
@@ -171,7 +180,9 @@ fn vertex_format_name(fmt : @gpu.VertexFormat) -> String {
 ///|
 /// Whether a vertex attribute format can feed a parameter of the
 /// given WGSL type (exact component-count and family match;
-/// `F16`/`Vec3h` have no core WebGPU vertex format and never match).
+/// the normalized unorm/snorm formats decode to float, so they
+/// feed both the `f32` and `f16` vector types of the same width;
+/// `Vec3h` has no core WebGPU vertex format and never matches).
 fn vertex_format_ok(ty : WgslType, fmt : @gpu.VertexFormat) -> Bool {
   match (ty, fmt) {
     (F32, @gpu.VertexFormat::Float32) => true
@@ -188,6 +199,22 @@ fn vertex_format_ok(ty : WgslType, fmt : @gpu.VertexFormat) -> Bool {
     (Vec4u, @gpu.VertexFormat::Uint32x4) => true
     (Vec2h, @gpu.VertexFormat::Float16x2) => true
     (Vec4h, @gpu.VertexFormat::Float16x4) => true
+    (Vec2f, @gpu.VertexFormat::Unorm8x2) => true
+    (Vec2f, @gpu.VertexFormat::Snorm8x2) => true
+    (Vec2f, @gpu.VertexFormat::Unorm16x2) => true
+    (Vec2f, @gpu.VertexFormat::Snorm16x2) => true
+    (Vec2h, @gpu.VertexFormat::Unorm8x2) => true
+    (Vec2h, @gpu.VertexFormat::Snorm8x2) => true
+    (Vec2h, @gpu.VertexFormat::Unorm16x2) => true
+    (Vec2h, @gpu.VertexFormat::Snorm16x2) => true
+    (Vec4f, @gpu.VertexFormat::Unorm8x4) => true
+    (Vec4f, @gpu.VertexFormat::Snorm8x4) => true
+    (Vec4f, @gpu.VertexFormat::Unorm16x4) => true
+    (Vec4f, @gpu.VertexFormat::Snorm16x4) => true
+    (Vec4h, @gpu.VertexFormat::Unorm8x4) => true
+    (Vec4h, @gpu.VertexFormat::Snorm8x4) => true
+    (Vec4h, @gpu.VertexFormat::Unorm16x4) => true
+    (Vec4h, @gpu.VertexFormat::Snorm16x4) => true
     _ => false
   }
 }
@@ -347,7 +374,7 @@ pub fn pipeline_layout_of(
 ///|
 /// Parse the integer inside a `location(N)` ret-attr string.
 /// Returns `None` for any other shape.
-fn parse_location_number(attr : String) -> Int? {
+fn parse_location_number(attr : String) -> Int32? {
   if !attr.has_prefix("location(") {
     return None
   }
@@ -389,14 +416,11 @@ fn parse_location_number(attr : String) -> Int? {
 /// (struct `ret_fields` locations, or the legacy single-output
 /// `ret_attr = "location(N)"`). Builtin-attributed fragment
 /// inputs need no matching. Returns `None` when compatible.
-pub fn check_varyings(
-  vertex : GpuFn,
-  fragment : GpuFn?,
-) -> String? {
+pub fn check_varyings(vertex : GpuFn, fragment : GpuFn?) -> String? {
   match fragment {
     None => None
     Some(frag) => {
-      let produced : Map[Int, WgslType] = Map([])
+      let produced : Map[Int32, WgslType] = Map([])
       for f in vertex.ret_fields {
         match f.attr.location {
           Some(loc) => produced[loc] = f.ty
@@ -406,10 +430,7 @@ pub fn check_varyings(
       let mut has_position = false
       for f in vertex.ret_fields {
         match f.attr.builtin {
-          Some("position") =>
-            if f.ty == WgslType::Vec4f {
-              has_position = true
-            }
+          Some("position") => if f.ty == WgslType::Vec4f { has_position = true }
           _ => ()
         }
       }
@@ -430,9 +451,7 @@ pub fn check_varyings(
         None => ()
       }
       if !has_position {
-        return Some(
-          "vertex entry must return @builtin(position) vec4<f32>",
-        )
+        return Some("vertex entry must return @builtin(position) vec4<f32>")
       }
       for i in 0..<frag.params.length() {
         let attr = param_attr_for(frag.param_attrs, i)
@@ -443,9 +462,7 @@ pub fn check_varyings(
                 match produced.get(loc) {
                   Some(vty) =>
                     if vty != frag.params[i].ty {
-                      return Some(
-                        "varying type mismatch at @location(\{loc})",
-                      )
+                      return Some("varying type mismatch at @location(\{loc})")
                     }
                   None =>
                     return Some(
@@ -463,70 +480,108 @@ pub fn check_varyings(
 }
 
 ///|
-/// Storage-binding coverage: every entry in `f.storage` (binding
-/// index = declaration order at `@group(0)`) must be named by some
-/// layout whose group index is 0, at exactly that binding number,
-/// with a storage or readonly-storage kind. When the kernel takes
-/// bundled uniform params, the implicit uniform binding after the
-/// storage entries must likewise be covered by a `uniform` entry.
-/// Returns `None` when covered, `Some(msg)` otherwise. Callers
-/// using the auto pipeline layout (no explicit layouts) skip this
-/// check — reflection covers them instead.
+/// Storage-binding coverage for a whole module of fns: every
+/// entry of `merged_module_storage(fns)` (binding index =
+/// position in the merged, first-appearance-ordered list at
+/// `@group(0)`, mirroring `lower_module`) must be named by some
+/// layout whose group index is 0, at exactly that binding
+/// number, with the kind matching the inferred access exactly
+/// (`"readonly_storage"` for `read`, `"storage"` for
+/// `read_write`; a binding with no recorded kind fails). Each
+/// params-bearing fn's implicit `<fn>_u_params` uniform binding
+/// (`merged storage count + ordinal among params-bearing fns`,
+/// mirroring `lower_module` numbering) must likewise be covered
+/// by a `uniform` entry. Returns `None` when covered,
+/// `Some(msg)` otherwise. Callers using the auto pipeline
+/// layout (no explicit layouts) skip this check — reflection
+/// covers them instead.
 pub fn check_storage_coverage(
-  f : GpuFn,
+  fns : Array[GpuFn],
   layouts : Array[NamedLayout],
 ) -> String? {
-  for i in 0..<f.storage.length() {
-    let (name, _) = f.storage[i]
+  let merged = merged_module_storage(fns)
+  for i in 0..<merged.length() {
+    let (name, _, access) = merged[i]
     let want = i.reinterpret_as_uint()
+    let expected_kind = if access == "read" {
+      "readonly_storage"
+    } else {
+      "storage"
+    }
     let mut covered = false
     let mut wrong_kind = false
+    let mut missing_kind = false
     for layout in layouts {
       if layout.index == 0U {
         match layout.binding_index(name) {
           Some(b) =>
             if b == want {
               match layout.kinds.get(b) {
-                Some("storage") => covered = true
-                Some("readonly_storage") => covered = true
-                Some(_) => wrong_kind = true
-                None => covered = true
+                Some(k) =>
+                  if k == expected_kind {
+                    covered = true
+                  } else {
+                    wrong_kind = true
+                  }
+                None => missing_kind = true
               }
             }
           None => ()
         }
       }
     }
-    if wrong_kind && !covered {
+    if covered {
+      continue
+    }
+    if wrong_kind {
       return Some(
         "storage buffer '" +
         name +
-        "' (binding \{i}) bound with wrong kind (expected storage)",
+        "' (binding \{i}) bound with wrong kind (expected " +
+        expected_kind +
+        ")",
       )
     }
-    if !covered {
+    if missing_kind {
       return Some(
         "storage buffer '" +
         name +
-        "' (binding \{i}) not covered by any NamedLayout at group 0",
+        "' (binding \{i}) has no kind recorded (expected " +
+        expected_kind +
+        ")",
       )
     }
+    return Some(
+      "storage buffer '" +
+      name +
+      "' (binding \{i}) not covered by any NamedLayout at group 0 (expected " +
+      expected_kind +
+      ")",
+    )
   }
-  if compute_uniform_param_count(f) > 0 {
-    let need = f.storage.length().reinterpret_as_uint()
-    let mut ucovered = false
-    for layout in layouts {
-      if layout.index == 0U {
-        match layout.kinds.get(need) {
-          Some("uniform") => ucovered = true
-          _ => ()
+  let mut params_ordinal = 0
+  for f in fns {
+    if compute_uniform_param_count(f) > 0 {
+      let binding = merged.length() + params_ordinal
+      let need = binding.reinterpret_as_uint()
+      params_ordinal += 1
+      let uname = wgsl_emit_name(f.name) + "_u_params"
+      let mut ucovered = false
+      for layout in layouts {
+        if layout.index == 0U {
+          match layout.kinds.get(need) {
+            Some("uniform") => ucovered = true
+            _ => ()
+          }
         }
       }
-    }
-    if !ucovered {
-      return Some(
-        "compute uniform params (binding \{f.storage.length()}) not covered by any NamedLayout at group 0",
-      )
+      if !ucovered {
+        return Some(
+          "uniform params '" +
+          uname +
+          "' (binding \{binding}) not covered by any NamedLayout at group 0 (expected uniform)",
+        )
+      }
     }
   }
   None
@@ -535,7 +590,12 @@ pub fn check_storage_coverage(
 ///|
 /// Create a render pipeline from `desc`: lowers
 /// `[vertex, fragment?]` into one shader module, assembles the
-/// pipeline layout from `desc.bind_groups` (auto when empty),
+/// pipeline layout from `desc.bind_groups` (auto when empty —
+/// intentional asymmetry with compute: render resources such as
+/// textures/samplers/external uniforms are not in `GpuFn`
+/// metadata, so no explicit layout is derived here; callers
+/// with declared-but-possibly-unused storage bindings must pass
+/// explicit `bind_groups`),
 /// derives vertex buffer layouts from `desc.vertex_layouts`, and
 /// resolves color targets per `resolve_color_targets`. Aborts on
 /// a vertex-attrib coverage mismatch (see `check_vertex_attribs`)
@@ -556,18 +616,15 @@ pub fn create_render_pipeline2(
     None => ()
   }
   let targets = resolve_color_targets(desc)
-  let vertex_entry = { ..desc.vertex, as_entry: true }
+  let vertex_entry = { ..desc.vertex, as_entry: true, }
   let fns : Array[GpuFn] = match desc.fragment {
-    Some(fragment) => [vertex_entry, { ..fragment, as_entry: true }]
+    Some(fragment) => [vertex_entry, { ..fragment, as_entry: true, }]
     None => [vertex_entry]
   }
   if desc.bind_groups.length() > 0 {
-    for f in fns {
-      match check_storage_coverage(f, desc.bind_groups) {
-        Some(msg) =>
-          abort("TypeGpu pipeline create_render_pipeline2: " + msg)
-        None => ()
-      }
+    match check_storage_coverage(fns, desc.bind_groups) {
+      Some(msg) => abort("TypeGpu pipeline create_render_pipeline2: " + msg)
+      None => ()
     }
   }
   let shader_module = device.create_shader_module(lower_module(fns), label~)
@@ -621,12 +678,29 @@ pub fn create_render_pipeline2(
 /// fn from its declared storage buffers (binding = declaration
 /// index, mirroring lowering) plus the `<fn>_params` uniform when
 /// the fn takes non-builtin parameters (binding = storage count).
-/// Storage entries are read-write `storage` buffers with no
-/// minimum binding size (the declarations are runtime-sized);
-/// a read-write entry is compatible with read-only shader use.
-/// The returned `NamedLayout` carries the storage names and kind
-/// tags (`"storage"` / `"uniform"`) so callers can build matching
-/// bind groups via `declare_bind_group`-style assembly.
+/// Storage access is inferred with `storage_with_access` exactly
+/// as in lowering: a never-written buffer becomes a
+/// `ReadOnlyStorage` entry (`"readonly_storage"` kind; a plain
+/// writable `Storage` entry would fail WebGPU validation against
+/// `var<storage, read>`), a written one a `Storage` entry
+/// (`"storage"` kind). Entries carry no minimum binding size
+/// (the declarations are runtime-sized `WgslType`s with no
+/// `Layout` available to size them).
+///
+/// Group-equivalence caveat: these entries use
+/// `min_binding_size: None` while `declare_bind_group` uses
+/// `Some(min_binding_size_of(...))`, and WebGPU group equivalence
+/// requires `minBindingSize` to match exactly — pipelines and
+/// bind groups derived through the two paths do not mix unless
+/// they share the same `GpuBindGroupLayout` object (pass this
+/// layout to the bind-group creation, or use
+/// `pipeline.get_bind_group_layout(0)`).
+///
+/// The returned `NamedLayout` carries the storage names, the
+/// `<fn>_u_params` uniform variable name (as lowered), and kind
+/// tags (`"storage"` / `"readonly_storage"` / `"uniform"`) so
+/// callers can build matching bind groups via
+/// `declare_bind_group`-style assembly.
 pub fn derive_compute_layout(
   device : @gpu.GpuDevice,
   f : GpuFn,
@@ -635,18 +709,24 @@ pub fn derive_compute_layout(
   let entries : Array[@gpu.BindGroupLayoutEntry] = []
   let names : Map[String, UInt32] = Map([])
   let kinds : Map[UInt32, String] = Map([])
-  for i in 0..<f.storage.length() {
-    let (name, _) = f.storage[i]
+  let with_access = storage_with_access(f.storage, f.body)
+  for i in 0..<with_access.length() {
+    let (name, _, access) = with_access[i]
     let b = i.reinterpret_as_uint()
+    let (binding_ty, kind) = if access == "read" {
+      (@gpu.BufferBindingType::ReadOnlyStorage, "readonly_storage")
+    } else {
+      (@gpu.BufferBindingType::Storage, "storage")
+    }
     entries.push({
       binding: b,
       visibility: @gpu.SHADER_STAGE_COMPUTE,
-      layout: @gpu.BindingLayout::Buffer(@gpu.BufferBindingType::Storage),
+      layout: @gpu.BindingLayout::Buffer(binding_ty),
       has_dynamic_offset: false,
       min_binding_size: None,
     })
     names[name] = b
-    kinds[b] = "storage"
+    kinds[b] = kind
   }
   if compute_uniform_param_count(f) > 0 {
     let b = f.storage.length().reinterpret_as_uint()
@@ -658,9 +738,10 @@ pub fn derive_compute_layout(
       min_binding_size: None,
     })
     kinds[b] = "uniform"
+    names[wgsl_emit_name(f.name) + "_u_params"] = b
   }
   let bgl = device.create_bind_group_layout(entries[:], label~)
-  { layout: bgl, index: 0U, names, kinds }
+  { layout: bgl, index: 0U, names, kinds, }
 }
 
 ///|
@@ -688,9 +769,8 @@ pub fn create_compute_pipeline2(
       compute_uniform_param_count(compute_fn) > 0
     )
   if bind_groups.length() > 0 {
-    match check_storage_coverage(compute_fn, bind_groups) {
-      Some(msg) =>
-        abort("TypeGpu pipeline create_compute_pipeline2: " + msg)
+    match check_storage_coverage([compute_fn], bind_groups) {
+      Some(msg) => abort("TypeGpu pipeline create_compute_pipeline2: " + msg)
       None => ()
     }
   }

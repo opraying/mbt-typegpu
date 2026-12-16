@@ -21,13 +21,13 @@ provides the rest:
 - What the plugin still must do — **control-flow lowering** (`if`,
   loops, `break`/`continue`, `match`) into a typed AST, and
   **registration boilerplate** (names, params, externals) — is done by
-  `scripts/gen_typegpu.mbtx` over functions marked `/// @gpu`.
+  `scripts/prebuild.mbtx` over functions marked `/// @gpu`.
 
 ## Packages
 
 | Package | Role |
 |---|---|
-| `TypeGpu` | tinyest AST types + serialization, WGSL lowering (vertex/fragment/compute entries, storage bindings, `@location`/`@builtin`/`@interpolate` param attrs), data schemas/layout/packing, the 189-entry WGSL builtins registry, runtime declaration layer (buffers/bind groups/textures/samplers, vertex-layout derivation, data IO), pipeline creation helpers, and a CPU `simulate` interpreter over `opraying/webgpu` |
+| `TypeGpu` | tinyest AST types + serialization, WGSL lowering (vertex/fragment/compute entries, storage bindings, `@location`/`@builtin`/`@interpolate` param attrs, struct-valued entry returns via `ret_fields`), data schemas/layout/packing, the 189-entry WGSL builtins registry, runtime declaration layer (buffers/bind groups/textures/samplers, vertex-layout derivation, data IO), pipeline creation helpers, and a CPU `simulate` interpreter (matrix constructors/arithmetic, scalar `frexp`/`modf` member access, WGSL ties-to-even `round`, transcendentals via `core/math`) |
 | `TypeGpu/fixtures` | MoonBit translations of TSRS `ts_ext_typegpu` cases (generator inputs; not compiled) |
 | `TypeGpu/fixtures_gen` | Generator output (checked in): `GpuFn` registrations per fixture + snapshot tests |
 | `examples` | Ported Holt-kit and example-gpu-workbench shader bodies (generator inputs + compiled support types) |
@@ -62,7 +62,10 @@ pub fn rotate(v : Vec2f, angle : Float) -> Vec2f {
 After `moon build` (prebuild runs the generator), `rotate_gpu_fn`
 exists next to the source: a `@TypeGpu.GpuFn` carrying the tinyest
 AST, ready for lowering via `@TypeGpu.lower_module([rotate_gpu_fn])`
-(or per-fn `GpuFn::to_wgsl()`).
+(or per-fn `GpuFn::to_wgsl()`). Struct-valued entry returns (e.g. a
+vertex shader emitting `@builtin(position)` plus `@location`
+varyings) are supported via `ret_fields`: lowering emits a
+`<fn>_out` struct and returns it instead of a scalar.
 
 ## Engine integration (cocos-app)
 
@@ -117,8 +120,11 @@ Compute entries use `EntryKind::Compute(wg_x, wg_y, wg_z)` (generator
 marker: `/// @compute(8, 8, 1)`). Params named `gid`/`wgid`/`lid`
 lower to `@builtin(global_invocation_id|workgroup_id|local_invocation_id)`;
 remaining scalar params bundle into a `<fn>_params` uniform struct
-bound after the storage buffers (`u_params.<name>` in the body).
+bound after the storage buffers as the per-fn `<fn>_u_params`
+variable (`<fn>_u_params.<name>` in the body).
 Storage buffers are declared in the generator dialect as
 `pub let cells : StorageArray[UInt] = []` and become
-`var<storage, read_write>` globals in declaration order — see
-`fixtures/compute_game_of_life.mbt` for the full convention.
+`var<storage, …>` globals in declaration order, with the access
+mode inferred from the body: `read_write` iff the body writes the
+buffer (assignment, postfix, or atomic RMW), otherwise `read` —
+see `fixtures/compute_game_of_life.mbt` for the full convention.

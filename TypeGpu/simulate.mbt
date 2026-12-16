@@ -80,19 +80,22 @@
 /// (`pack4xU8* pack4xI8* pack4x8snorm/unorm pack2x16snorm/unorm`
 /// and the `unpack*` inverses; the `f16` pair aborts),
 /// `arrayLength`, `copy`, and the three fixed `bitcast*` aliases.
-/// `round` is round-half-away-from-zero and float `~x` is
-/// `f32(~(i32(x)))`, both mirroring WGSL/TS semantics. Note that
-/// `TypeGpu/moon.pkg` does not import `moonbitlang/core/math`, so
-/// transcendentals delegate to moonbitlang/core/math
-/// (range-reduced Taylor/polynomial evaluations, accurate to
-/// ~1e-9 or better for moderate arguments); adding the `@libm`
-/// import later can swap them for library calls.
+/// Matrix constructors/helpers (`matN*`, `identityN`, `translation4`,
+/// `scaling4`, `rotation*4`, `translate4`/`scale4`/`rotate*4`) and
+/// matrix arithmetic are also implemented on flat column-major
+/// `MatF` values. `round` is round-to-nearest, ties-to-even
+/// (WGSL `round`) and float `~x` is `f32(~(i32(x)))`, both
+/// mirroring WGSL/TS semantics. Transcendentals delegate to
+/// `moonbitlang/core/math` (`@libm`, imported in
+/// `TypeGpu/moon.pkg`).
 ///
 /// ## Out of scope (v1) — all abort with a clear message
-/// Matrix values (`Mat4f` params/returns, matrix constructors and
-/// transforms), texture ops, atomics, subgroup/quad ops,
+/// Texture ops, atomics, subgroup/quad ops,
 /// derivatives (`dpdx`…), barriers, `discard`, storage buffers,
-/// `frexp`/`modf` (struct returns), calls to host `FnRef`
+/// `frexp`/`modf` on vector operands (their struct returns have
+/// no `SimValue` representation for vectors; scalar member access
+/// `frexp(x).mantissa/.exp` and `modf(x).fract/.whole` is
+/// supported), calls to host `FnRef`
 /// externals that are not also in the `externals~` map, string
 /// literals as values, and vector conditions.
 ///
@@ -160,7 +163,10 @@ pub fn simulate(
     env[p.name] = coerce_to_type(args[i], p.ty, "param '" + p.name + "'")
   }
   let sim = { func: f, env, externals, fuel: Ref(fuel), }
-  let flow = if f.ret is Some(_) {
+  // Mirror wgsl.mbt's effective-return logic: tail-evaluate when
+  // `ret` is annotated, or when `ret` is `None` but the body
+  // effectively returns a value (contains a `return <expr>`).
+  let flow = if f.ret is Some(_) || stmt_returns_value(f.body) {
     eval_tail_block(sim, f.body)
   } else {
     exec_stmt(sim, f.body)
@@ -176,6 +182,44 @@ pub fn simulate(
         Some(ty) => zero_of(ty)
         None => Scalar(0.0)
       }
+  }
+}
+
+///|
+/// Minimal analogue of wgsl.mbt's `first_return_type`: whether a
+/// statement contains a `return <value>` (following block/if/for/
+/// for-of/switch nesting). Used to tail-evaluate arrow-style
+/// `GpuFn`s whose `ret` is `None`.
+fn stmt_returns_value(stmt : Stmt) -> Bool {
+  match stmt {
+    Return(Some(_)) => true
+    Block(stmts) => {
+      let mut found = false
+      for s in stmts {
+        if stmt_returns_value(s) {
+          found = true
+        }
+      }
+      found
+    }
+    If(_, a, b) =>
+      stmt_returns_value(a) ||
+      (match b {
+        Some(bb) => stmt_returns_value(bb)
+        None => false
+      })
+    For(_, _, _, body) => stmt_returns_value(body)
+    ForOf(_, _, _, body) => stmt_returns_value(body)
+    Switch(_, cases) => {
+      let mut found = false
+      for (_, body) in cases {
+        if stmt_returns_value(body) {
+          found = true
+        }
+      }
+      found
+    }
+    _ => false
   }
 }
 
@@ -385,6 +429,7 @@ fn map3(
 }
 
 ///|
+
 ///|
 /// Reinterpret signed integer components as their u32 bit patterns
 /// (WGSL promotion of i32 to u32 is a bit reinterpretation, not a
@@ -723,8 +768,36 @@ fn sim_not(v : SimValue) -> SimValue {
 }
 
 ///|
+fn neg_i32(x : Int32) -> Int32 {
+  // WGSL i32 negation wraps: -INT_MIN == INT_MIN. Routing through
+  // Double would saturate at INT_MAX via `to_int()`.
+  if x.reinterpret_as_uint() == 0x80000000U {
+    x
+  } else {
+    -x
+  }
+}
+
+///|
+fn sim_abs_value(v : SimValue) -> SimValue {
+  match v {
+    Int(x) => Int(if x < 0 { neg_i32(x) } else { x })
+    VecI(a) => VecI(a.map(x => if x < 0 { neg_i32(x) } else { x }))
+    UInt(x) => UInt(x)
+    VecU(a) => VecU(a.copy())
+    _ => map1(v, x => x.abs(), "abs")
+  }
+}
+
+///|
 fn sim_neg(v : SimValue) -> SimValue {
-  map1(v, x => -x, "unary -")
+  match v {
+    Int(x) => Int(neg_i32(x))
+    VecI(a) => VecI(a.map(x => neg_i32(x)))
+    UInt(x) => UInt(0U - x)
+    VecU(a) => VecU(a.map(x => 0U - x))
+    _ => map1(v, x => -x, "unary -")
+  }
 }
 
 ///|
@@ -773,6 +846,7 @@ fn bitwise_op(a : SimValue, b : SimValue, mode : String) -> SimValue {
 }
 
 ///|
+
 ///|
 fn comps_u32(v : SimValue, ctx : String) -> Array[UInt32] {
   match v {
@@ -804,7 +878,7 @@ fn compare_u32(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
       }
       Bool(if op == Eq { eq } else { !eq })
     }
-    _ => {
+    _ =>
       if ca.length() == 1 && cb.length() == 1 {
         let (x, y) = (ca[0], cb[0])
         Bool(
@@ -819,7 +893,6 @@ fn compare_u32(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
       } else {
         abort("simulate: vec ordered comparison unsupported in simulate v1")
       }
-    }
   }
 }
 
@@ -1041,31 +1114,36 @@ fn eval_member(sim : Sim, obj : Expr, prop : String) -> SimValue {
   }
   // Struct-returning calls: frexp/modf member access mirrors the
   // WGSL lowering (`frexp(x).fract/.exp`, `modf(x).fract/.whole`).
+  // Match by bare callee name (everything up to the last `.`
+  // stripped, mirroring wgsl.mbt's `bare_builtin_callee`), so
+  // generated `std.frexp`/`std.modf` member calls resolve too.
   match obj {
-    Call("frexp", fargs) => {
-      let v = eval_call(sim, "frexp", fargs)
-      match v {
-        VecF(a) =>
-          return match prop {
-            "mantissa" | "fract" => Scalar(a[0])
-            "exp" | "exponent" => Int(a[1].to_int())
-            _ => abort("simulate: frexp field '." + prop + "' unsupported")
-          }
-        _ => abort("simulate: frexp result internals")
+    Call(callee, fargs) =>
+      if last_segment(callee) == "frexp" {
+        let v = eval_call(sim, "frexp", fargs)
+        match v {
+          VecF(a) =>
+            return match prop {
+              "mantissa" | "fract" => Scalar(a[0])
+              "exp" | "exponent" => Int(a[1].to_int())
+              _ => abort("simulate: frexp field '." + prop + "' unsupported")
+            }
+          _ => abort("simulate: frexp result internals")
+        }
+      } else if last_segment(callee) == "modf" {
+        let v = eval_call(sim, "modf", fargs)
+        match v {
+          VecF(a) =>
+            return match prop {
+              "fract" => Scalar(a[0])
+              "whole" | "int" | "trunc" => Scalar(a[1])
+              _ => abort("simulate: modf field '." + prop + "' unsupported")
+            }
+          _ => abort("simulate: modf result internals")
+        }
+      } else {
+        ()
       }
-    }
-    Call("modf", margs) => {
-      let v = eval_call(sim, "modf", margs)
-      match v {
-        VecF(a) =>
-          return match prop {
-            "fract" => Scalar(a[0])
-            "whole" | "int" | "trunc" => Scalar(a[1])
-            _ => abort("simulate: modf field '." + prop + "' unsupported")
-          }
-        _ => abort("simulate: modf result internals")
-      }
-    }
     _ => ()
   }
   let base = eval_expr(sim, obj)
@@ -1426,6 +1504,7 @@ fn exec_block(sim : Sim, stmts : Array[Stmt]) -> SimFlow {
 }
 
 ///|
+
 ///|
 /// Execute a statement in tail position of a value-returning fn,
 /// mirroring `wgsl.mbt`'s `lower_tail_stmt`: a trailing expression
@@ -1433,8 +1512,14 @@ fn exec_block(sim : Sim, stmts : Array[Stmt]) -> SimFlow {
 /// branches recurse into their final statements.
 fn eval_tail_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
   match stmt {
-    ExprStmt(e) => Return(eval_expr(sim, e))
-    If(cond, a, b) =>
+    // The ExprStmt/If/Switch arms do not delegate to `exec_stmt`
+    // (which burns fuel itself), so burn one step here (R2-N3).
+    ExprStmt(e) => {
+      burn(sim)
+      Return(eval_expr(sim, e))
+    }
+    If(cond, a, b) => {
+      burn(sim)
       if truthy(eval_expr(sim, cond)) {
         eval_tail_block(sim, a)
       } else {
@@ -1443,7 +1528,9 @@ fn eval_tail_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
           None => Normal
         }
       }
+    }
     Switch(disc, cases) => {
+      burn(sim)
       let dv = eval_expr(sim, disc)
       let mut chosen : Stmt? = None
       let mut default_body : Stmt? = None
@@ -1636,13 +1723,30 @@ fn chain_expr(parts : Array[String], upto : Int32) -> Expr {
 
 ///|
 fn eval_call(sim : Sim, callee : String, arg_exprs : Array[Expr]) -> SimValue {
+  let parts : Array[String] = callee.split(".").map(v => v.to_owned()).collect()
+  // Bare/`std.`-prefixed builtin/constructor callees resolve as
+  // builtins *before* the externals `FnRef` lookup: the generator
+  // registers bare names like `mat4f`/`inverseSqrt`/`faceForward`
+  // as `FnRef` externals, which must not shadow the builtin.
+  let bare_callee = last_segment(callee)
+  let is_prefixed_or_bare = parts.length() == 1 ||
+    (parts.length() == 2 && (parts[0] == "std" || parts[0] == "d"))
+  let builtin_shadow = is_prefixed_or_bare &&
+    (
+      bare_callee == "mat4f" ||
+      bare_callee == "inverseSqrt" ||
+      bare_callee == "faceForward"
+    )
   // A host `FnRef` external named verbatim (or via its WGSL name)
   // resolves to that WGSL name before method normalization.
-  let fnref_target : String? = match sim.func.externals.get(callee) {
-    Some(FnRef(n)) => Some(n)
-    _ => None
+  let fnref_target : String? = if builtin_shadow {
+    None
+  } else {
+    match sim.func.externals.get(callee) {
+      Some(FnRef(n)) => Some(n)
+      _ => None
+    }
   }
-  let parts : Array[String] = callee.split(".").map(v => v.to_owned()).collect()
   let (name, receiver) : (String, Expr?) = match fnref_target {
     Some(n) => (last_segment(n), None)
     None =>
@@ -1837,25 +1941,27 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
     "rotationX4" => mat_rotation(0, to_double(a1(name, args), name))
     "rotationY4" => mat_rotation(1, to_double(a1(name, args), name))
     "rotationZ4" => mat_rotation(2, to_double(a1(name, args), name))
+    // Order per builtins.mbt: `translate4(m, v)` is
+    // `(translation4(v) * m)` (transform on the left).
     "translate4" => {
       let (m, v) = a2(name, args)
-      mat_mul(m, mat_translation(v))
+      mat_mul(mat_translation(v), m)
     }
     "scale4" => {
       let (m, v) = a2(name, args)
-      mat_mul(m, mat_scaling(v))
+      mat_mul(mat_scaling(v), m)
     }
     "rotateX4" => {
       let (m, a) = a2(name, args)
-      mat_mul(m, mat_rotation(0, to_double(a, name)))
+      mat_mul(mat_rotation(0, to_double(a, name)), m)
     }
     "rotateY4" => {
       let (m, a) = a2(name, args)
-      mat_mul(m, mat_rotation(1, to_double(a, name)))
+      mat_mul(mat_rotation(1, to_double(a, name)), m)
     }
     "rotateZ4" => {
       let (m, a) = a2(name, args)
-      mat_mul(m, mat_rotation(2, to_double(a, name)))
+      mat_mul(mat_rotation(2, to_double(a, name)), m)
     }
     // --- Transcendentals / roots (componentwise, float math). ---
     "sin" => map1(a1(name, args), x => sim_sin(x), name)
@@ -1892,13 +1998,12 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
       let (x, y, z) = a3(name, args)
       map3(x, y, z, (xx, yy, zz) => xx * yy + zz, name)
     }
-    "quantizeToF16" =>
-      map1(a1(name, args), x => quantize_f16(x), name)
+    "quantizeToF16" => map1(a1(name, args), x => quantize_f16(x), name)
     "saturate" => map1(a1(name, args), x => clamp01(x), name)
     "radians" => map1(a1(name, args), x => x * (sim_pi() / 180.0), name)
     "degrees" => map1(a1(name, args), x => x * (180.0 / sim_pi()), name)
     // --- Componentwise common functions. ---
-    "abs" => map1(a1(name, args), x => x.abs(), name)
+    "abs" => sim_abs_value(a1(name, args))
     "ceil" => map1(a1(name, args), x => x.ceil(), name)
     "floor" => map1(a1(name, args), x => x.floor(), name)
     "trunc" => map1(a1(name, args), x => x.trunc(), name)
@@ -2094,10 +2199,15 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
     "neg" => sim_neg(a1(name, args))
     "intdiv" => {
       let (x, y) = a2(name, args)
+      let rk = if promote_kind(kind_of(x, name), kind_of(y, name)) == U32K {
+        U32K
+      } else {
+        I32K
+      }
       map2_i64(
         x,
         y,
-        I32K,
+        rk,
         fn(xx, yy) {
           if yy == 0L {
             abort("simulate: integer division by zero")
@@ -2125,7 +2235,7 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
       let prec = if args.length() == 3 {
         to_double(args[2], name)
       } else {
-        0.001
+        0.01
       }
       let (x, y) = (to_double(args[0], name), to_double(args[1], name))
       Bool((x - y).abs() <= prec)
@@ -2140,13 +2250,13 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
       }
     // --- Integer bit functions. ---
     "countLeadingZeros" =>
-      uint_map1(a1(name, args), x => count_leading_zeros(x), name)
+      count_map1(a1(name, args), x => count_leading_zeros(x), name)
     "countTrailingZeros" =>
-      uint_map1(a1(name, args), x => count_trailing_zeros(x), name)
-    "countOneBits" => uint_map1(a1(name, args), x => count_one_bits(x), name)
+      count_map1(a1(name, args), x => count_trailing_zeros(x), name)
+    "countOneBits" => count_map1(a1(name, args), x => count_one_bits(x), name)
     "firstLeadingBit" => first_leading_bit_value(a1(name, args), name)
     "firstTrailingBit" => first_trailing_bit_value(a1(name, args), name)
-    "reverseBits" => uint_map1(a1(name, args), x => reverse_bits(x), name)
+    "reverseBits" => count_map1(a1(name, args), x => reverse_bits(x), name)
     "extractBits" => {
       let (e, off_v, cnt_v) = a3(name, args)
       extract_bits_value(e, off_v, cnt_v, name)
@@ -2286,7 +2396,8 @@ fn cross_impl(a : Array[Double], b : Array[Double]) -> SimValue {
 ///|
 fn uint_comps(v : SimValue, ctx : String) -> (Bool, Array[UInt32]) {
   match v {
-    MatF(_, _, _) => abort("simulate: matrix used as integer bits (" + ctx + ")")
+    MatF(_, _, _) =>
+      abort("simulate: matrix used as integer bits (" + ctx + ")")
     Scalar(x) => (false, [x.to_int64().to_uint()])
     Int(x) => (false, [x.reinterpret_as_uint()])
     UInt(x) => (false, [x])
@@ -2298,13 +2409,19 @@ fn uint_comps(v : SimValue, ctx : String) -> (Bool, Array[UInt32]) {
 }
 
 ///|
-fn uint_map1(v : SimValue, f : (UInt32) -> UInt32, ctx : String) -> SimValue {
-  let (vec, comps) = uint_comps(v, ctx)
-  let mapped = comps.map(f)
-  if vec {
-    VecU(mapped)
-  } else {
-    UInt(mapped[0])
+/// `count*`/`reverseBits` map preserving the operand family
+/// (WGSL: `i32`/`vecNi` overloads return `i32`/`vecNi`, unsigned
+/// overloads return `u32`/`vecNu`), following
+/// `first_leading_bit_value`'s pattern.
+fn count_map1(v : SimValue, f : (UInt32) -> UInt32, ctx : String) -> SimValue {
+  match v {
+    Int(x) => Int(f(x.reinterpret_as_uint()).reinterpret_as_int())
+    VecI(a) => VecI(a.map(x => f(x.reinterpret_as_uint()).reinterpret_as_int()))
+    UInt(x) => UInt(f(x))
+    VecU(a) => VecU(a.map(x => f(x)))
+    Scalar(x) => UInt(f(x.to_int64().to_uint()))
+    VecF(a) => VecU(a.map(x => f(x.to_int64().to_uint())))
+    _ => abort("simulate: integer count operand unsupported (" + ctx + ")")
   }
 }
 
@@ -2389,8 +2506,14 @@ fn bit_not_u32(x : UInt32) -> UInt32 {
 
 ///|
 fn ush(x : UInt32, n : Int32) -> UInt32 {
-  // Right shift by a (masked) count, via the signed view.
-  (x.reinterpret_as_int() >> (n & 31)).reinterpret_as_uint()
+  // Logical (unsigned) right shift.
+  if n >= 32 {
+    0U
+  } else if n <= 0 {
+    x
+  } else {
+    x >> n
+  }
 }
 
 ///|
@@ -2479,7 +2602,11 @@ fn bit_mask(count : UInt32) -> UInt32 {
 
 ///|
 fn umin32(a : UInt32, b : UInt32) -> UInt32 {
-  if a < b { a } else { b }
+  if a < b {
+    a
+  } else {
+    b
+  }
 }
 
 ///|
@@ -2499,7 +2626,9 @@ fn extract_bits_i32(x : Int32, offset : UInt32, count : UInt32) -> Int32 {
   let ux = x.reinterpret_as_uint()
   let shifted = ush(ux, o.reinterpret_as_int()) & bit_mask(c)
   let sign_bit = shifted & (1U << (c.reinterpret_as_int() - 1))
-  if sign_bit != 0U {
+  // Guard `c < 32U`: shifting by 32 would wrap to <<0 and corrupt
+  // every negative i32 into -1.
+  if sign_bit != 0U && c < 32U {
     (shifted | (0xFFFFFFFFU << c.reinterpret_as_int())).reinterpret_as_int()
   } else {
     shifted.reinterpret_as_int()
@@ -2516,7 +2645,8 @@ fn insert_bits(
   let off = umin32(offset, 32U)
   let c = umin32(count, 32U - off)
   let shifted_mask = bit_mask(c) << off.reinterpret_as_int()
-  (base & bit_not_u32(shifted_mask)) | ((ins << off.reinterpret_as_int()) & shifted_mask)
+  (base & bit_not_u32(shifted_mask)) |
+  ((ins << off.reinterpret_as_int()) & shifted_mask)
 }
 
 ///|
@@ -2662,7 +2792,7 @@ fn pack2x16(v : SimValue, name : String, snorm : Bool) -> SimValue {
 fn unpack2x16(v : SimValue, name : String, snorm : Bool) -> SimValue {
   let x = to_uint32(v, name)
   let lo = x & 0xFFFFU
-  let hi = ush(x, 16)
+  let hi = ush(x, 16) & 0xFFFFU
   if snorm {
     let s = fn(u : UInt32) {
       let s16 = u.reinterpret_as_int()
@@ -2723,15 +2853,16 @@ fn sim_nan() -> Double {
 }
 
 ///|
+
 ///|
-fn pow2i(n : Int) -> Double {
+fn pow2i(n : Int32) -> Double {
   let mut r = 1.0
   if n >= 0 {
     for _ in 0..<n {
       r = r * 2.0
     }
   } else {
-    for _ in 0..<(-n) {
+    for _ in 0..<-n {
       r = r / 2.0
     }
   }
@@ -2822,6 +2953,7 @@ fn sim_acosh(x : Double) -> Double {
 fn sim_atanh(x : Double) -> Double {
   @libm.atanh(x)
 }
+
 ///|
 /// Whether a value is a (f32) matrix.
 fn is_mat_value(v : SimValue) -> Bool {
@@ -2841,7 +2973,12 @@ fn mat_zeros(cols : Int32, rows : Int32) -> SimValue {
 }
 
 ///|
-fn mat_of_len(v : SimValue, cols : Int32, rows : Int32, ctx : String) -> SimValue {
+fn mat_of_len(
+  v : SimValue,
+  cols : Int32,
+  rows : Int32,
+  ctx : String,
+) -> SimValue {
   match v {
     MatF(c, r, _) =>
       if c == cols && r == rows {
@@ -2926,7 +3063,24 @@ fn mat_translation(v : SimValue) -> SimValue {
   if c.length() != 3 {
     abort("simulate: translation4 expects a vec3")
   }
-  MatF(4, 4, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, c[0], c[1], c[2], 1.0])
+  MatF(4, 4, [
+    1.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    c[0],
+    c[1],
+    c[2],
+    1.0,
+  ])
 }
 
 ///|
@@ -2935,7 +3089,24 @@ fn mat_scaling(v : SimValue) -> SimValue {
   if c.length() != 3 {
     abort("simulate: scaling4 expects a vec3")
   }
-  MatF(4, 4, [c[0], 0.0, 0.0, 0.0, 0.0, c[1], 0.0, 0.0, 0.0, 0.0, c[2], 0.0, 0.0, 0.0, 0.0, 1.0])
+  MatF(4, 4, [
+    c[0],
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    c[1],
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    c[2],
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+  ])
 }
 
 ///|
@@ -2943,9 +3114,63 @@ fn mat_rotation(axis : Int32, angle : Double) -> SimValue {
   let c = sim_cos(angle)
   let s = sim_sin(angle)
   match axis {
-    0 => MatF(4, 4, [1.0, 0.0, 0.0, 0.0, 0.0, c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0])
-    1 => MatF(4, 4, [c, 0.0, -s, 0.0, 0.0, 1.0, 0.0, 0.0, s, 0.0, c, 0.0, 0.0, 0.0, 0.0, 1.0])
-    _ => MatF(4, 4, [c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+    0 =>
+      MatF(4, 4, [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        c,
+        s,
+        0.0,
+        0.0,
+        -s,
+        c,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+      ])
+    1 =>
+      MatF(4, 4, [
+        c,
+        0.0,
+        -s,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        s,
+        0.0,
+        c,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+      ])
+    _ =>
+      MatF(4, 4, [
+        c,
+        s,
+        0.0,
+        0.0,
+        -s,
+        c,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+      ])
   }
 }
 
@@ -2995,9 +3220,7 @@ fn mat_binop(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
           }
           let out : Array[Double] = []
           for i in 0..<aa.length() {
-            out.push(
-              if op == Add { aa[i] + bb[i] } else { aa[i] - bb[i] },
-            )
+            out.push(if op == Add { aa[i] + bb[i] } else { aa[i] - bb[i] })
           }
           MatF(ca, ra, out)
         }
@@ -3088,6 +3311,17 @@ fn mat_binop(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
 ///|
 fn frexp_value(name : String, args : Array[SimValue]) -> SimValue {
   need_args(name, args, 1)
+  // Vector operands abort: WGSL `frexp(vec)` returns a struct
+  // `{ fract: vecNf, exp: vecNi }`, which has no `SimValue`
+  // representation (the scalar case packs into `VecF([f, e])`
+  // only so `.mantissa`/`.exp` member access can read it back).
+  match args[0] {
+    VecF(_) | VecI(_) | VecU(_) =>
+      abort(
+        "simulate: 'frexp' on a vector operand unsupported in simulate v1 (struct return has no SimValue representation; use scalar frexp)",
+      )
+    _ => ()
+  }
   let x = to_double(args[0], name)
   if x == 0.0 {
     return VecF([0.0, 0.0])
@@ -3100,12 +3334,17 @@ fn frexp_value(name : String, args : Array[SimValue]) -> SimValue {
 ///|
 fn modf_value(name : String, args : Array[SimValue]) -> SimValue {
   need_args(name, args, 1)
-  let x = to_double(args[0], name)
-  let whole = if x >= 0.0 {
-    @libm.floor(x)
-  } else {
-    -@libm.floor(-x)
+  // See `frexp_value`: vector struct returns have no `SimValue`
+  // representation, so vector operands abort with this message.
+  match args[0] {
+    VecF(_) | VecI(_) | VecU(_) =>
+      abort(
+        "simulate: 'modf' on a vector operand unsupported in simulate v1 (struct return has no SimValue representation; use scalar modf)",
+      )
+    _ => ()
   }
+  let x = to_double(args[0], name)
+  let whole = if x >= 0.0 { @libm.floor(x) } else { -@libm.floor(-x) }
   VecF([x - whole, whole])
 }
 
@@ -3118,7 +3357,11 @@ fn quantize_f16(x : Double) -> Double {
   let exp = (bits >> 10) & 0x1F
   let mant = bits & 0x03FF
   if exp == 0 && mant != 0 {
-    if (bits >> 15) == 1 { -0.0 } else { 0.0 }
+    if bits >> 15 == 1 {
+      -0.0
+    } else {
+      0.0
+    }
   } else {
     decl_f16_bits_to_double(bits)
   }
@@ -3186,13 +3429,12 @@ fn first_trailing_bit_value(v : SimValue, ctx : String) -> SimValue {
 
 ///|
 fn first_trailing_bit_i32(x : Int32) -> Int32 {
-  let ux = x.reinterpret_as_uint()
-  let smask = 0U - (ux >> 31)
-  let d = ux ^ smask
-  if d == 0U {
+  // No sign-mask flip (that belongs only to firstLeadingBit):
+  // the lowest set bit index, -1 iff x == 0.
+  if x == 0 {
     -1
   } else {
-    count_trailing_zeros(d).reinterpret_as_int()
+    count_trailing_zeros(x.reinterpret_as_uint()).reinterpret_as_int()
   }
 }
 
@@ -3207,7 +3449,8 @@ fn extract_bits_value(
   match e {
     Int(x) => Int(extract_bits_i32(x, o, c))
     VecI(a) => VecI(a.map(x => extract_bits_i32(x, o, c)))
-    _ => uint_map3(e, off_v, cnt_v, (ee, oo, cc) => extract_bits(ee, oo, cc), ctx)
+    _ =>
+      uint_map3(e, off_v, cnt_v, (ee, oo, cc) => extract_bits(ee, oo, cc), ctx)
   }
 }
 
@@ -3233,7 +3476,14 @@ fn insert_bits_value(
       VecI(out)
     }
     _ =>
-      uint_map4(e, ins, off_v, cnt_v, (ee, ii, oo, cc) => insert_bits(ee, ii, oo, cc), ctx)
+      uint_map4(
+        e,
+        ins,
+        off_v,
+        cnt_v,
+        (ee, ii, oo, cc) => insert_bits(ee, ii, oo, cc),
+        ctx,
+      )
   }
 }
 

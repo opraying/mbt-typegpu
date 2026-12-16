@@ -939,19 +939,15 @@ test "declare min_binding_size_of runtime arrays" {
   ) catch {
     err => abort(err.to_string())
   }
-  let patched = @TypeGpu.patch_bytes(
-    buf,
-    @TypeGpu.AddressSpace::Storage,
-    [
-      (
-        "data",
-        @TypeGpu.Value::ElemsOf([
-          @TypeGpu.Value::ScalarF(1.0),
-          @TypeGpu.Value::ScalarF(2.0),
-        ]),
-      ),
-    ],
-  )
+  let patched = @TypeGpu.patch_bytes(buf, @TypeGpu.AddressSpace::Storage, [
+    (
+      "data",
+      @TypeGpu.Value::ElemsOf([
+        @TypeGpu.Value::ScalarF(1.0),
+        @TypeGpu.Value::ScalarF(2.0),
+      ]),
+    ),
+  ])
   assert_eq(patched.length() >= 12, true) catch {
     err => abort(err.to_string())
   }

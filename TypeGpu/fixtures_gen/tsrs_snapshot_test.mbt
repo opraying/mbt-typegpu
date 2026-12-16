@@ -82,7 +82,7 @@ test "tsrs literals edge: negative + hex + negative exponent" {
 test "bitwise ops fixture: wgsl for & | ^ << >> and compound assigns" {
   assert_eq(
     @fixtures_gen.bitwise_ops_bitwise_mix_gpu_fn.to_wgsl(),
-    "fn bitwise_mix(a: u32, b: u32) -> u32 {\n  let x = ((a & b) | u32(2));\n  let y = (x ^ (a << 2));\n  let z = (y >> 1);\n  return (z & u32(255));\n}\n",
+    "fn bitwise_mix(a: u32, b: u32) -> u32 {\n  let x = ((a & b) | u32(2));\n  let y = (x ^ (a << u32(2)));\n  let z = (y >> u32(1));\n  return (z & u32(255));\n}\n",
   )
   assert_eq(
     @fixtures_gen.bitwise_ops_shift_accum_gpu_fn.to_wgsl(),

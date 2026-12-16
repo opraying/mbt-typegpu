@@ -13,8 +13,7 @@ test "tinyest compute entry + storage fields" {
     storage=[("cells", @TypeGpu.WgslType::U32)],
   )
   assert_tinyest(
-    f,
-    "{v:2,name:\"step\",ast:{params:[{type:\"i\",name:\"x\"}],body:[0,[]]},externals:{},entry:\"compute(2,3,1)\",storage:{\"cells\":\"u32\"}}",
+    f, "{v:2,name:\"step\",ast:{params:[{type:\"i\",name:\"x\"}],body:[0,[]]},externals:{},entry:\"compute(2,3,1)\",storage:{\"cells\":\"u32\"}}",
   )
 }
 
@@ -38,7 +37,6 @@ test "tinyest vertex param_attrs + ret_attr fields" {
     ]),
   )
   assert_tinyest(
-    f,
-    "{v:2,name:\"vs\",ast:{params:[{type:\"i\",name:\"pos\"},{type:\"i\",name:\"vi\"}],body:[0,[[10,\"pos\"]]]},externals:{},entry:\"vertex\",param_attrs:[{location:0},{builtin:\"vertex_index\"}],ret_attr:\"builtin(position)\"}",
+    f, "{v:2,name:\"vs\",ast:{params:[{type:\"i\",name:\"pos\"},{type:\"i\",name:\"vi\"}],body:[0,[[10,\"pos\"]]]},externals:{},entry:\"vertex\",param_attrs:[{location:0},{builtin:\"vertex_index\"}],ret_attr:\"builtin(position)\"}",
   )
 }

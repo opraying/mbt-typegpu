@@ -495,20 +495,12 @@ fn pipe_varying_vertex() -> @TypeGpu.GpuFn {
       {
         name: "pos",
         ty: @TypeGpu.WgslType::Vec4f,
-        attr: {
-          location: None,
-          builtin: Some("position"),
-          interpolate: None,
-        },
+        attr: { location: None, builtin: Some("position"), interpolate: None, },
       },
       {
         name: "color",
         ty: @TypeGpu.WgslType::Vec4f,
-        attr: {
-          location: Some(0),
-          builtin: None,
-          interpolate: None,
-        },
+        attr: { location: Some(0), builtin: None, interpolate: None, },
       },
     ],
     entry=@TypeGpu.EntryKind::Vertex,
@@ -540,10 +532,7 @@ fn pipe_varying_vertex() -> @TypeGpu.GpuFn {
 }
 
 ///|
-fn pipe_varying_fragment(
-  loc : Int32,
-  ty : @TypeGpu.WgslType,
-) -> @TypeGpu.GpuFn {
+fn pipe_varying_fragment(loc : Int32, ty : @TypeGpu.WgslType) -> @TypeGpu.GpuFn {
   @TypeGpu.GpuFn::new(
     "fs_in",
     params=[{ name: "color", ty, }],
@@ -569,18 +558,19 @@ test "pipeline check_varyings: match, missing, type mismatch" {
   ) catch {
     err => abort(err.to_string())
   }
-  match @TypeGpu.check_varyings(
-    vs,
-    Some(pipe_varying_fragment(1, @TypeGpu.WgslType::Vec4f)),
-  ) {
-    Some(msg) =>
-      pipe_assert_contains(msg, "no matching vertex output")
+  match
+    @TypeGpu.check_varyings(
+      vs,
+      Some(pipe_varying_fragment(1, @TypeGpu.WgslType::Vec4f)),
+    ) {
+    Some(msg) => pipe_assert_contains(msg, "no matching vertex output")
     None => abort("expected varying mismatch for @location(1)")
   }
-  match @TypeGpu.check_varyings(
-    vs,
-    Some(pipe_varying_fragment(0, @TypeGpu.WgslType::Vec3f)),
-  ) {
+  match
+    @TypeGpu.check_varyings(
+      vs,
+      Some(pipe_varying_fragment(0, @TypeGpu.WgslType::Vec3f)),
+    ) {
     Some(msg) => pipe_assert_contains(msg, "type mismatch")
     None => abort("expected varying type mismatch at @location(0)")
   }
@@ -600,16 +590,22 @@ test "pipeline check_storage_coverage: covered, missing, wrong index" {
   ) catch {
     @gpu.GpuError(msg) => abort(msg)
   }
-  let named = @TypeGpu.bind_group_layout_named(
-    device,
-    [("cells", @TypeGpu.DeclaredBinding::UniformBuffer(buf, @TypeGpu.Layout::F32))],
-  ) catch {
+  let named = @TypeGpu.bind_group_layout_named(device, [
+    (
+      "cells",
+      @TypeGpu.DeclaredBinding::UniformBuffer(buf, @TypeGpu.Layout::F32),
+    ),
+  ]) catch {
     @gpu.GpuError(msg) => abort(msg)
   }
-  let named_storage = @TypeGpu.bind_group_layout_named(
-    device,
-    [("cells", @TypeGpu.DeclaredBinding::StorageBuffer(buf, @TypeGpu.Layout::U32))],
-  ) catch {
+  // The (never-written) `cells` buffer is inferred `read`
+  // access, so coverage now requires a readonly-storage kind.
+  let named_storage = @TypeGpu.bind_group_layout_named(device, [
+    (
+      "cells",
+      @TypeGpu.DeclaredBinding::ReadonlyStorageBuffer(buf, @TypeGpu.Layout::U32),
+    ),
+  ]) catch {
     @gpu.GpuError(msg) => abort(msg)
   }
   let compute_fn = @TypeGpu.GpuFn::new(
@@ -619,13 +615,13 @@ test "pipeline check_storage_coverage: covered, missing, wrong index" {
     storage=[("cells", @TypeGpu.WgslType::U32)],
   )
   assert_eq(
-    @TypeGpu.check_storage_coverage(compute_fn, [named_storage]),
+    @TypeGpu.check_storage_coverage([compute_fn], [named_storage]),
     None,
   ) catch {
     err => abort(err.to_string())
   }
   // Wrong-kind binding under the right name must be flagged.
-  match @TypeGpu.check_storage_coverage(compute_fn, [named]) {
+  match @TypeGpu.check_storage_coverage([compute_fn], [named]) {
     Some(msg) => pipe_assert_contains(msg, "wrong kind")
     None => abort("expected wrong-kind storage coverage failure")
   }
@@ -635,11 +631,11 @@ test "pipeline check_storage_coverage: covered, missing, wrong index" {
     body=@TypeGpu.Stmt::Block([]),
     storage=[("other", @TypeGpu.WgslType::U32)],
   )
-  match @TypeGpu.check_storage_coverage(other_fn, [named]) {
+  match @TypeGpu.check_storage_coverage([other_fn], [named]) {
     Some(msg) => pipe_assert_contains(msg, "not covered")
     None => abort("expected storage coverage failure for 'other'")
   }
-  match @TypeGpu.check_storage_coverage(compute_fn, []) {
+  match @TypeGpu.check_storage_coverage([compute_fn], []) {
     Some(_) => ()
     None => abort("expected storage coverage failure with no layouts")
   }
@@ -653,20 +649,17 @@ test "pipeline check_varyings: missing @builtin(position) fails" {
       {
         name: "color",
         ty: @TypeGpu.WgslType::Vec4f,
-        attr: {
-          location: Some(0),
-          builtin: None,
-          interpolate: None,
-        },
+        attr: { location: Some(0), builtin: None, interpolate: None, },
       },
     ],
     entry=@TypeGpu.EntryKind::Vertex,
     body=@TypeGpu.Stmt::Block([]),
   )
-  match @TypeGpu.check_varyings(
-    vs,
-    Some(pipe_varying_fragment(0, @TypeGpu.WgslType::Vec4f)),
-  ) {
+  match
+    @TypeGpu.check_varyings(
+      vs,
+      Some(pipe_varying_fragment(0, @TypeGpu.WgslType::Vec4f)),
+    ) {
     Some(msg) => pipe_assert_contains(msg, "@builtin(position)")
     None => abort("expected missing-position varying failure")
   }
@@ -697,10 +690,7 @@ test "pipeline check_vertex_attribs: format family mismatch" {
     Some(msg) => pipe_assert_contains(msg, "incompatible")
     None => abort("expected vertex format incompatibility failure")
   }
-  assert_eq(
-    @TypeGpu.check_vertex_attribs(vs, [pipe_vertex_layout()]),
-    None,
-  ) catch {
+  assert_eq(@TypeGpu.check_vertex_attribs(vs, [pipe_vertex_layout()]), None) catch {
     err => abort(err.to_string())
   }
 }

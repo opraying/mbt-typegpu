@@ -280,11 +280,7 @@ fn struct_layout(
     // size); alignment padding before the next member comes from
     // rounding `cursor` up to that member's alignment above.
     let footprint = size_of(fty, space)
-    cursor += if nested_struct {
-      round_up(footprint, 16)
-    } else {
-      footprint
-    }
+    cursor += if nested_struct { round_up(footprint, 16) } else { footprint }
   }
   (cursor, offsets)
 }
@@ -379,9 +375,7 @@ fn emit_struct_decl(name : String, fields : Array[(String, Layout)]) -> String {
     // require 16-byte strides). WGSL's own layout engine then
     // reproduces the offsets `field_offsets` computed host-side.
     let (attrs, inner) = member_attrs(fty)
-    b.write_string(
-      "  \{attrs}\{wgsl_emit_name(fname)}: \{wgsl_type(inner)},\n",
-    )
+    b.write_string("  \{attrs}\{wgsl_emit_name(fname)}: \{wgsl_type(inner)},\n")
   }
   b.write_string("}")
   b.to_string()
@@ -391,19 +385,40 @@ fn emit_struct_decl(name : String, fields : Array[(String, Layout)]) -> String {
 /// Extract `@align(n)` / `@size(n)` member-attribute text from
 /// `Aligned`/`Sized` wrappers around a field layout, returning the
 /// attribute prefix (with trailing space, empty when unwrapped)
-/// and the inner layout.
-fn member_attrs(layout : Layout) -> (String, Layout) {
+/// and the inner layout. Nested wrappers merge into a single
+/// attribute each: the emitted align is the max over every
+/// nested `Aligned` bound and the inner layout's alignment, the
+/// emitted size the max over every nested `Sized` bound and the
+/// inner layout's size (clamped here in `Storage`, the space
+/// with no uniform-only bumps — a bound that is legal in
+/// `Uniform` is already >= the uniform natural align/size via
+/// `is_host_shareable`, and a `Storage`-only layout must emit
+/// its storage-natural values to match host packing).
+fn member_attrs_collect(
+  layout : Layout,
+  max_align : Int32,
+  max_size : Int32,
+) -> (Int32, Int32, Layout) {
   match layout {
-    Aligned(n, inner) => {
-      let (rest, innermost) = member_attrs(inner)
-      ("@align(\{n}) " + rest, innermost)
-    }
-    Sized(n, inner) => {
-      let (rest, innermost) = member_attrs(inner)
-      ("@size(\{n}) " + rest, innermost)
-    }
-    other => ("", other)
+    Aligned(n, inner) => member_attrs_collect(inner, max_align.max(n), max_size)
+    Sized(n, inner) => member_attrs_collect(inner, max_align, max_size.max(n))
+    other => (max_align, max_size, other)
   }
+}
+
+///|
+fn member_attrs(layout : Layout) -> (String, Layout) {
+  let (bound_align, bound_size, innermost) = member_attrs_collect(layout, 0, 0)
+  let attrs = StringBuilder()
+  if bound_align > 0 {
+    let emitted = bound_align.max(align_of(innermost, Storage))
+    attrs.write_string("@align(\{emitted}) ")
+  }
+  if bound_size > 0 {
+    let emitted = bound_size.max(size_of(innermost, Storage))
+    attrs.write_string("@size(\{emitted}) ")
+  }
+  (attrs.to_string(), innermost)
 }
 
 ///|
@@ -428,8 +443,13 @@ pub fn wgsl_struct(layout : Layout) -> String {
 /// either uniform or storage; the space parameter is part of the
 /// signature for symmetry with `size_of`/`align_of` and future
 /// vertex-space modeling. `Aligned`/`Sized` defer to their inner
-/// layout. `f16` layouts report shareable (using them in WGSL
-/// additionally requires the `shader-f16` feature).
+/// layout (with their bounds validated against the inner
+/// alignment/size and, for `Aligned`, any runtime-array
+/// allowance passed through). In `Uniform`, a struct-typed field
+/// must be wrapped in `Aligned(n, ...)` with `n >= 16` (see
+/// `uniform_nested_struct_ok`). `f16` layouts report shareable
+/// (using them in WGSL additionally requires the `shader-f16`
+/// feature).
 pub fn is_host_shareable(layout : Layout, space : AddressSpace) -> Bool {
   match layout {
     // Top-level runtime array: storage only (WGSL SS11.3).
@@ -445,6 +465,9 @@ pub fn is_host_shareable(layout : Layout, space : AddressSpace) -> Bool {
       let mut ok = true
       for i in 0..<fields.length() {
         let allow_rt = space == Storage && i == fields.length() - 1
+        if space == Uniform && !uniform_nested_struct_ok(fields[i].1) {
+          ok = false
+        }
         if !host_shareable_inner(fields[i].1, space, allow_rt) {
           ok = false
         }
@@ -473,9 +496,10 @@ fn host_shareable_inner(
       count >= 1 &&
       host_shareable_inner(elem, space, false) &&
       (match space {
-        // WGSL uniform arrays require a 16-byte-multiple stride
-        // (naga rejects `array<f32, N>` in uniform outright).
-        Uniform => stride_of(ArrayOf(elem, count), Storage) % 16 == 0
+        // WGSL uniform arrays require a 16-byte-multiple stride,
+        // computed with uniform-space stride/alignment rules
+        // (the `%16` rule), not storage strides.
+        Uniform => stride_of(ArrayOf(elem, count), Uniform) % 16 == 0
         Storage => true
       })
     DisarrayOf(_, _) => false
@@ -485,6 +509,9 @@ fn host_shareable_inner(
       }
       let mut ok = true
       for (_, f) in fields {
+        if space == Uniform && !uniform_nested_struct_ok(f) {
+          ok = false
+        }
         if !host_shareable_inner(f, space, false) {
           ok = false
         }
@@ -493,8 +520,12 @@ fn host_shareable_inner(
     }
     UnstructOf(_) => false
     Aligned(n, inner) =>
-      n > 0 && (n & (n - 1)) == 0 && host_shareable_inner(inner, space, false)
-    Sized(_, inner) => host_shareable_inner(inner, space, false)
+      n > 0 &&
+      (n & (n - 1)) == 0 &&
+      n >= align_of(inner, space) &&
+      host_shareable_inner(inner, space, allow_runtime)
+    Sized(n, inner) =>
+      n >= size_of(inner, space) && host_shareable_inner(inner, space, false)
     _ => true
   }
 }
@@ -505,6 +536,25 @@ fn is_struct_layout(layout : Layout) -> Bool {
     StructOf(_, _) => true
     Aligned(_, inner) => is_struct_layout(inner)
     Sized(_, inner) => is_struct_layout(inner)
+    _ => false
+  }
+}
+
+///|
+/// Uniform-space nested-struct gate: in `Uniform`, a struct-typed
+/// field must be wrapped in `Aligned(n, StructOf)` with
+/// `n >= 16`. `struct_layout` pads uniform nested-struct offsets
+/// to 16 bytes host-side, but `wgsl_struct` can only reproduce
+/// that padding via the member's `@align(n)` attribute — a bare
+/// (or `Sized`-only) nested struct would pack differently in
+/// WGSL (and violate uniform layout rules). Non-struct fields
+/// always pass. Storage imposes no such rule.
+fn uniform_nested_struct_ok(field : Layout) -> Bool {
+  if !is_struct_layout(field) {
+    return true
+  }
+  match field {
+    Aligned(n, inner) => n >= 16 && is_struct_layout(inner)
     _ => false
   }
 }

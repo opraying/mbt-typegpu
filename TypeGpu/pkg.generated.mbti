@@ -33,7 +33,7 @@ pub fn buffer_size_for_usages(Layout, UInt32) -> Int32
 
 pub fn builtin_sig(String) -> BuiltinSig?
 
-pub fn check_storage_coverage(GpuFn, Array[NamedLayout]) -> String?
+pub fn check_storage_coverage(Array[GpuFn], Array[NamedLayout]) -> String?
 
 pub fn check_varyings(GpuFn, GpuFn?) -> String?
 

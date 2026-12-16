@@ -94,7 +94,8 @@ pub fn min_binding_size_of(layout : Layout, space : AddressSpace) -> Int32 {
   match layout {
     RuntimeArrayOf(_) => stride_of(layout, space)
     Aligned(_, inner) => min_binding_size_of(inner, space)
-    Sized(_, inner) => min_binding_size_of(inner, space).max(size_of(layout, space))
+    Sized(_, inner) =>
+      min_binding_size_of(inner, space).max(size_of(layout, space))
     StructOf(_, fields) => {
       if fields.length() == 0 {
         return size_of(layout, space)
@@ -103,7 +104,11 @@ pub fn min_binding_size_of(layout : Layout, space : AddressSpace) -> Int32 {
       if is_runtime_array_layout(last.1) {
         let offsets = field_offsets(fields, space)
         let last_off = offsets[offsets.length() - 1]
-        decl_round_up(last_off + stride_of(last.1, space), align_of(layout, space))
+        // WGSL minimum size for a struct ending in a runtime-sized
+        // array is `OffsetOf(last) + ArrayStride(last)` — no
+        // round-up to the outer struct alignment (that would
+        // wrongly reject legal 1-3 element trailing buffers).
+        last_off + stride_of(last.1, space)
       } else {
         size_of(layout, space)
       }
@@ -804,15 +809,33 @@ fn append_vertex_attribs(
 ) -> (Int32, Int32) {
   match layout {
     F32 => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Float32, offset, location, buffer_slot)
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Float32,
+        offset,
+        location,
+        buffer_slot,
+      )
       (offset + 4, location + 1)
     }
     I32 => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32, offset, location, buffer_slot)
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Sint32,
+        offset,
+        location,
+        buffer_slot,
+      )
       (offset + 4, location + 1)
     }
     U32 | Bool => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32, offset, location, buffer_slot)
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Uint32,
+        offset,
+        location,
+        buffer_slot,
+      )
       (offset + 4, location + 1)
     }
     F16 =>
@@ -851,27 +874,63 @@ fn append_vertex_attribs(
       (offset + 16, location + 1)
     }
     Vec2i => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32x2, offset, location, buffer_slot)
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Sint32x2,
+        offset,
+        location,
+        buffer_slot,
+      )
       (offset + 8, location + 1)
     }
     Vec3i => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32x3, offset, location, buffer_slot)
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Sint32x3,
+        offset,
+        location,
+        buffer_slot,
+      )
       (offset + 12, location + 1)
     }
     Vec4i => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Sint32x4, offset, location, buffer_slot)
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Sint32x4,
+        offset,
+        location,
+        buffer_slot,
+      )
       (offset + 16, location + 1)
     }
     Vec2u => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32x2, offset, location, buffer_slot)
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Uint32x2,
+        offset,
+        location,
+        buffer_slot,
+      )
       (offset + 8, location + 1)
     }
     Vec3u => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32x3, offset, location, buffer_slot)
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Uint32x3,
+        offset,
+        location,
+        buffer_slot,
+      )
       (offset + 12, location + 1)
     }
     Vec4u => {
-      push_vertex_attrib(attribs, @gpu.VertexFormat::Uint32x4, offset, location, buffer_slot)
+      push_vertex_attrib(
+        attribs,
+        @gpu.VertexFormat::Uint32x4,
+        offset,
+        location,
+        buffer_slot,
+      )
       (offset + 16, location + 1)
     }
     Vec2h => {
@@ -939,7 +998,8 @@ fn append_vertex_attribs(
       append_vertex_fields(fields, attribs, offset, location, buffer_slot)
     UnstructOf(fields) =>
       append_vertex_fields(fields, attribs, offset, location, buffer_slot)
-    Aligned(_, inner) => append_vertex_attribs(inner, attribs, offset, location, buffer_slot)
+    Aligned(_, inner) =>
+      append_vertex_attribs(inner, attribs, offset, location, buffer_slot)
     Sized(n, inner) => {
       let (end, next_location) = append_vertex_attribs(
         inner, attribs, offset, location, buffer_slot,
@@ -981,7 +1041,9 @@ fn make_vertex_info(
 /// Derive a packed vertex layout for `layout` (pure, no device):
 /// struct fields (including nested structs/`UnstructOf`) become
 /// sequential attributes at packed offsets with sequential shader
-/// locations; a plain scalar/vector layout is a single attribute;
+/// locations (`base_location~` offsets the first location and
+/// `buffer_slot~` sets every attribute's `buffer_slot`, for
+/// multi-buffer declarations); a plain scalar/vector layout is a single attribute;
 /// a top-level `ArrayOf(StructOf)`/`DisarrayOf(StructOf)` treats
 /// the element fields as attributes with `stride` = packed element
 /// size (the upstream `schemaForCount` shape). `Aligned` wrappers
@@ -995,16 +1057,22 @@ pub fn vertex_layout_for(
   buffer_slot~ : UInt32 = 0U,
 ) -> VertexLayoutInfo {
   match layout {
-    Aligned(_, inner) => vertex_layout_for(inner, step_mode~, base_location~, buffer_slot~)
-    Sized(_, inner) => vertex_layout_for(inner, step_mode~, base_location~, buffer_slot~)
+    Aligned(_, inner) =>
+      vertex_layout_for(inner, step_mode~, base_location~, buffer_slot~)
+    Sized(_, inner) =>
+      vertex_layout_for(inner, step_mode~, base_location~, buffer_slot~)
     ArrayOf(StructOf(_, fields), _) => {
       let attribs : Array[VertexAttrib] = []
-      let (end, _) = append_vertex_fields(fields, attribs, 0, base_location, buffer_slot)
+      let (end, _) = append_vertex_fields(
+        fields, attribs, 0, base_location, buffer_slot,
+      )
       make_vertex_info(attribs, end, step_mode)
     }
     DisarrayOf(StructOf(_, fields), _) => {
       let attribs : Array[VertexAttrib] = []
-      let (end, _) = append_vertex_fields(fields, attribs, 0, base_location, buffer_slot)
+      let (end, _) = append_vertex_fields(
+        fields, attribs, 0, base_location, buffer_slot,
+      )
       make_vertex_info(attribs, end, step_mode)
     }
     ArrayOf(_, _) =>
@@ -1019,7 +1087,9 @@ pub fn vertex_layout_for(
       )
     _ => {
       let attribs : Array[VertexAttrib] = []
-      let (end, _) = append_vertex_attribs(layout, attribs, 0, base_location, buffer_slot)
+      let (end, _) = append_vertex_attribs(
+        layout, attribs, 0, base_location, buffer_slot,
+      )
       make_vertex_info(attribs, end, step_mode)
     }
   }
@@ -1041,13 +1111,6 @@ pub fn vertex_buffer_layout(info : VertexLayoutInfo) -> @gpu.VertexBufferLayout 
       }
     }),
   }
-}
-
-///|
-/// Round `v` up to a multiple of `align` (align <= 0 means 1);
-/// local mirror of `schema.mbt`'s private `round_up`.
-fn decl_round_up(v : Int32, align : Int32) -> Int32 {
-  round_up(v, align)
 }
 
 ///|

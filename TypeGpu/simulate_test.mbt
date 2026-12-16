@@ -967,7 +967,6 @@ test "simulate frexp/modf parts" {
   }
 }
 
-
 ///|
 test "simulate tail expr + u32 wrap + first bits + ties-even" {
   // tail expression statement becomes the return value (value-returning fn)
@@ -1007,13 +1006,10 @@ test "simulate tail expr + u32 wrap + first bits + ties-even" {
     ]),
   )
   assert_eq(
-    @TypeGpu.simulate(
-      m,
-      [
-        @TypeGpu.SimValue::UInt(0xFFFFFFFFU),
-        @TypeGpu.SimValue::UInt(0xFFFFFFFFU),
-      ],
-    ),
+    @TypeGpu.simulate(m, [
+      @TypeGpu.SimValue::UInt(0xFFFFFFFFU),
+      @TypeGpu.SimValue::UInt(0xFFFFFFFFU),
+    ]),
     @TypeGpu.SimValue::UInt(1U),
   )
   // firstLeadingBit(0) = 0xFFFFFFFF (index semantics, WGSL)

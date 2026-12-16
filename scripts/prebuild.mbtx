@@ -179,7 +179,9 @@ fn tokenize(src : String) -> Array[Token] {
       let start = i
       if c == '0' && i + 1 < chars.length() && (chars[i + 1] == 'x' || chars[i + 1] == 'X') {
         i += 2
-        while i < chars.length() && (chars[i].is_ascii_alphabetic() || chars[i].is_numeric()) {
+        while i < chars.length() &&
+          (chars[i].is_ascii_alphabetic() || chars[i].is_numeric() ||
+            chars[i] == '_') {
           i += 1
         }
       } else {
@@ -187,6 +189,13 @@ fn tokenize(src : String) -> Array[Token] {
           (chars[i].is_numeric() || chars[i] == '.' ||
             chars[i] == 'e' || chars[i] == 'E' || chars[i] == '+' ||
             chars[i] == '-' || chars[i] == '_') {
+          // '+'/'-' belong to the literal only as an exponent sign
+          // (prev consumed char is 'e'/'E'); otherwise they are the
+          // binary operator (`1-2`, `1-x` must not be swallowed).
+          if (chars[i] == '+' || chars[i] == '-') && i > start &&
+            chars[i - 1] != 'e' && chars[i - 1] != 'E' {
+            break
+          }
           // stop '.' when it's really ".." range or member access on int literal
           if chars[i] == '.' && i + 1 < chars.length() &&
             (chars[i + 1] == '.' || chars[i + 1].is_ascii_alphabetic()) {
@@ -194,6 +203,13 @@ fn tokenize(src : String) -> Array[Token] {
           }
           i += 1
         }
+      }
+      // One optional directly-adjacent suffix (`42U`, `1.5f`); the
+      // hex loop above already consumes alphabetic suffixes.
+      if i < chars.length() &&
+        (chars[i] == 'u' || chars[i] == 'U' || chars[i] == 'f' ||
+          chars[i] == 'F') {
+        i += 1
       }
       let b = StringBuilder()
       for j in start..<i {
@@ -860,6 +876,20 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
     let is_pub = parser.at_ident("pub")
     if is_pub {
       ignore(parser.next())
+      // `pub(all)` / `pub(open)` modifier: skip the balanced
+      // parenthesized group before checking for `fn`/`let`.
+      if parser.at_sym("(") {
+        ignore(parser.next())
+        let mut pub_depth = 1
+        while pub_depth > 0 {
+          match parser.next().tok {
+            Sym("(") => pub_depth += 1
+            Sym(")") => pub_depth -= 1
+            Eof => pub_depth = 0
+            _ => ()
+          }
+        }
+      }
     }
     if parser.at_ident("fn") {
       ignore(parser.next())
@@ -870,6 +900,10 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
       let param_attrs : Array[ParamAttrJ] = []
       if !parser.at_sym(")") {
         for ;; {
+          // Leading-line attrs (`// @location(0)` on its own line
+          // above the param) decorate this param; consume them
+          // before expect_ident or they would crash it.
+          let leading_attrs = parser.parse_param_attrs()
           let pname = parser.expect_ident()
           parser.expect_sym(":")
           let ty = parser.parse_type()
@@ -877,7 +911,8 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
           // Attrs trailing the type (before the comma in token
           // order) and attrs trailing the comma on the same line
           // (`pos : Vec3f, // @location(0)`) both decorate this param.
-          param_attrs.push(parser.parse_param_attrs())
+          let trailing_attrs = parser.parse_param_attrs()
+          param_attrs.push(merge_param_attr(leading_attrs, trailing_attrs))
           let comma_line = parser.line()
           if !parser.eat_sym(",") {
             break
@@ -1001,6 +1036,8 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
             }
           }
           first = false
+          // Leading-line attrs above this param (see fn params).
+          let leading_attrs = parser.parse_param_attrs()
           match parser.peek() {
             Ident(_) => ()
             _ => {
@@ -1014,7 +1051,10 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
             pty = wgsl_type_of(parser.parse_type())
           }
           arrow_params.push((pname, pty))
-          arrow_param_attrs.push(parser.parse_param_attrs())
+          let trailing_attrs = parser.parse_param_attrs()
+          arrow_param_attrs.push(
+            merge_param_attr(leading_attrs, trailing_attrs),
+          )
         }
         if shaped {
           if parser.eat_sym("->") {
@@ -1073,6 +1113,23 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
       if !is_arrow {
         let init = parser.parse_expr(0)
         ignore(parser.eat_sym(";"))
+        // A @gpu/@vertex/@fragment/@compute marker on a plain let
+        // consumes nothing (only fn/arrow-let/storage lets use it).
+        let plain_entry = match entry_at(marked_entries, start_line) {
+          Some(e) => Some(e)
+          None => entry_at(marked_entries, name_line)
+        }
+        match plain_entry {
+          Some(_) =>
+            match storage_elem {
+              Some(_) => ()
+              None =>
+                eprintln(
+                  "gen_typegpu: warning: GPU marker attached to plain let '\{name}' at line \{name_line}; ignoring marker",
+                )
+            }
+          None => ()
+        }
         lets.push({ name, init, storage_elem, })
       }
     } else {
@@ -1158,9 +1215,11 @@ fn is_fn_let_line(line : String) -> Bool {
   t.has_prefix("fn ") ||
   t.has_prefix("pub fn ") ||
   t.has_prefix("pub(all) fn ") ||
+  t.has_prefix("pub(open) fn ") ||
   t.has_prefix("let ") ||
   t.has_prefix("pub let ") ||
-  t.has_prefix("pub(all) let ")
+  t.has_prefix("pub(all) let ") ||
+  t.has_prefix("pub(open) let ")
 }
 
 ///|
@@ -1202,6 +1261,10 @@ fn doc_marker_of(line : String) -> (Array[Int32], String)? {
         content.has_prefix("@fragment ") ||
         content.has_prefix("@fragment\t") {
         Some(([], "fragment"))
+      } else if content == "@compute" ||
+        content.has_prefix("@compute ") ||
+        content.has_prefix("@compute\t") {
+        Some(([1, 1, 1], "compute"))
       } else if content.has_prefix("@compute(") {
         Some((parse_compute_size(line), "compute"))
       } else {
@@ -1623,11 +1686,23 @@ fn collect_free_stmt(s : StmtJ, bound : Map[String, Bool], out : Map[String, Boo
   }
 }
 
+/// Signed numeric literal text for a comptime-constant expression:
+/// a bare number or a negated number (`-1.5`, `-4`, `-0x10`).
+/// `_` separators / suffixes are stripped downstream by
+/// `parse_int64_literal` (and `normalize_number` at runtime).
+fn const_num_literal(e : ExprJ) -> String? {
+  match e {
+    NumJ(t) => Some(t)
+    UnJ("-", NumJ(t)) => Some("-" + t)
+    _ => None
+  }
+}
+
 fn head_comptime_code(name : String, lets : Array[TopLet]) -> String? {
   for l in lets {
     if l.name == name {
-      match l.init {
-        NumJ(text) => {
+      match const_num_literal(l.init) {
+        Some(text) => {
           let n = text.trim()
           if n.contains(".") || n.contains("e") || n.contains("E") {
             let okd = Ref(true)
@@ -1646,35 +1721,38 @@ fn head_comptime_code(name : String, lets : Array[TopLet]) -> String? {
             None => ()
           }
         }
-        BoolJ(b) => return Some("@TypeGpu.External::Bool(\{b.to_string()})")
-        CallJ(VarJ("vec4f"), args) if args.length() == 4 => {
-          let parts = args.map(a =>
-            match a {
-              NumJ(t) => t
-              _ => abort("gen_typegpu: non-literal vec4f component")
+        None =>
+          match l.init {
+            BoolJ(b) => return Some("@TypeGpu.External::Bool(\{b.to_string()})")
+            CallJ(VarJ("vec4f"), args) if args.length() == 4 => {
+              let parts = args.map(a =>
+                match const_num_literal(a) {
+                  Some(t) => t
+                  None => abort("gen_typegpu: non-literal vec4f component")
+                }
+              )
+              return Some("@TypeGpu.External::Vec4F(\{parts.join(", ")})")
             }
-          )
-          return Some("@TypeGpu.External::Vec4F(\{parts.join(", ")})")
-        }
-        CallJ(VarJ("vec2f"), args) if args.length() == 2 => {
-          let parts = args.map(a =>
-            match a {
-              NumJ(t) => t
-              _ => abort("gen_typegpu: non-literal vec2f component")
+            CallJ(VarJ("vec2f"), args) if args.length() == 2 => {
+              let parts = args.map(a =>
+                match const_num_literal(a) {
+                  Some(t) => t
+                  None => abort("gen_typegpu: non-literal vec2f component")
+                }
+              )
+              return Some("@TypeGpu.External::Vec2F(\{parts.join(", ")})")
             }
-          )
-          return Some("@TypeGpu.External::Vec2F(\{parts.join(", ")})")
-        }
-        CallJ(VarJ("vec3f"), args) if args.length() == 3 => {
-          let parts = args.map(a =>
-            match a {
-              NumJ(t) => t
-              _ => abort("gen_typegpu: non-literal vec3f component")
+            CallJ(VarJ("vec3f"), args) if args.length() == 3 => {
+              let parts = args.map(a =>
+                match const_num_literal(a) {
+                  Some(t) => t
+                  None => abort("gen_typegpu: non-literal vec3f component")
+                }
+              )
+              return Some("@TypeGpu.External::Vec3F(\{parts.join(", ")})")
             }
-          )
-          return Some("@TypeGpu.External::Vec3F(\{parts.join(", ")})")
-        }
-        _ => ()
+            _ => ()
+          }
       }
     }
   }
@@ -1707,11 +1785,13 @@ fn parse_int64_literal(text : StringView) -> Int64? {
   }
   let cleaned = cleaned_b.to_string()
   let final_chars : Array[Char] = cleaned.iter().collect()
-  if final_chars.length() > 2 &&
-    final_chars[0] == '0' &&
-    (final_chars[1] == 'x' || final_chars[1] == 'X') {
+  let neg = final_chars.length() > 0 && final_chars[0] == '-'
+  let hex_off = if neg { 1 } else { 0 }
+  if final_chars.length() > hex_off + 2 &&
+    final_chars[hex_off] == '0' &&
+    (final_chars[hex_off + 1] == 'x' || final_chars[hex_off + 1] == 'X') {
     let mut v : Int64 = 0L
-    for i in 2..<final_chars.length() {
+    for i in (hex_off + 2)..<final_chars.length() {
       let d : Int64 = match final_chars[i] {
         '0' => 0L
         '1' => 1L
@@ -1733,7 +1813,7 @@ fn parse_int64_literal(text : StringView) -> Int64? {
       }
       v = v * 16L + d
     }
-    Some(v)
+    Some(if neg { -v } else { v })
   } else {
     let ok = Ref(true)
     let v = @string.parse_int64(cleaned) catch {
@@ -1766,8 +1846,8 @@ fn head_vec_components(name : String, lets : Array[TopLet]) -> Array[Double]? {
         CallJ(VarJ(fname), args) if fname == "vec2f" || fname == "vec3f" || fname == "vec4f" => {
           let comps : Array[Double] = []
           for a in args {
-            match a {
-              NumJ(t) => {
+            match const_num_literal(a) {
+              Some(t) => {
                 let ok = Ref(true)
                 let v = @string.parse_double(t.trim()) catch {
                   _ => {
@@ -1780,7 +1860,7 @@ fn head_vec_components(name : String, lets : Array[TopLet]) -> Array[Double]? {
                 }
                 comps.push(v)
               }
-              _ => return None
+              None => return None
             }
           }
           return Some(comps)

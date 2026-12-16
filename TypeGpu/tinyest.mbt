@@ -56,26 +56,76 @@ fn key_of(s : String) -> String {
 /// Normalize a numeric literal the way JS `Number#toString` would:
 /// hex → decimal, exponents expanded, integral floats lose `.0`.
 pub fn normalize_number(text : String) -> String {
-  let t = text
-  let chars : Array[Char] = t.iter().collect()
-  if chars.length() > 2 &&
-    chars[0] == '0' &&
-    (chars[1] == 'x' || chars[1] == 'X') {
-    let mut v = 0.0
-    for i in 2..<chars.length() {
-      let c = chars[i]
-      let d = match c {
-        '0'..<='9' => (c.to_int() - '0'.to_int()).to_double()
-        'a'..<='f' => (c.to_int() - 'a'.to_int() + 10).to_double()
-        'A'..<='F' => (c.to_int() - 'A'.to_int() + 10).to_double()
-        _ => 0.0
-      }
-      v = v * 16.0 + d
+  // Strip `_` separators first (valid in both decimal and hex
+  // literals), then one trailing suffix char. For decimal literals
+  // the suffix may be `u`/`U`/`f`/`F`; for hex literals only
+  // `u`/`U` can be a suffix, because `f`/`F` are hex digits there
+  // (e.g. `0xFF` and `0xFF_FF` must not lose their last digit).
+  let no_us = StringBuilder()
+  for c in text {
+    if c != '_' {
+      no_us.write_char(c)
     }
-    return format_number(v)
   }
+  let t = no_us.to_string()
+  let chars : Array[Char] = t.iter().collect()
+  if chars.is_empty() {
+    return text
+  }
+  let mut start = 0
+  let mut neg = false
+  if chars[0] == '-' {
+    neg = true
+    start = 1
+  } else if chars[0] == '+' {
+    start = 1
+  }
+  if start >= chars.length() {
+    return text
+  }
+  let is_hex = chars.length() > start + 2 &&
+    chars[start] == '0' &&
+    (chars[start + 1] == 'x' || chars[start + 1] == 'X')
+  let mut end = chars.length()
+  if end > start + 1 {
+    let last = chars[end - 1]
+    let is_suffix = if is_hex {
+      last == 'u' || last == 'U'
+    } else {
+      last == 'u' || last == 'U' || last == 'f' || last == 'F'
+    }
+    if is_suffix {
+      end -= 1
+    }
+  }
+  if is_hex {
+    if end <= start + 2 {
+      return text
+    }
+    let mut v : UInt64 = 0UL
+    for i in (start + 2)..<end {
+      let c = chars[i]
+      let d : UInt64 = match c {
+        '0'..<='9' => (c.to_int() - '0'.to_int()).to_uint64()
+        'a'..<='f' => (c.to_int() - 'a'.to_int() + 10).to_uint64()
+        'A'..<='F' => (c.to_int() - 'A'.to_int() + 10).to_uint64()
+        _ => return text
+      }
+      v = v * 16UL + d
+    }
+    if neg {
+      return "-" + v.to_string()
+    } else {
+      return v.to_string()
+    }
+  }
+  let cleaned_b = StringBuilder()
+  for i in 0..<end {
+    cleaned_b.write_char(chars[i])
+  }
+  let cleaned = cleaned_b.to_string()
   let ok = Ref(true)
-  let v = @string.parse_double(t) catch {
+  let v = @string.parse_double(cleaned) catch {
     _ => {
       ok.val = false
       0.0
@@ -84,7 +134,7 @@ pub fn normalize_number(text : String) -> String {
   if ok.val {
     format_number(v)
   } else {
-    t
+    text
   }
 }
 
@@ -270,8 +320,7 @@ pub fn GpuFn::to_tinyest(self : GpuFn) -> String {
   match self.entry {
     Vertex => extra = extra + ",entry:\"vertex\""
     Fragment => ()
-    Compute(x, y, z) =>
-      extra = extra + ",entry:\"compute(\{x},\{y},\{z})\""
+    Compute(x, y, z) => extra = extra + ",entry:\"compute(\{x},\{y},\{z})\""
   }
   if self.storage.length() > 0 {
     let parts : Array[String] = []

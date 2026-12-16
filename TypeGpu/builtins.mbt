@@ -43,8 +43,16 @@
 ///   constructors/transforms `translate4`..., `allEq`, `isCloseTo`,
 ///   `copy`): `name == wgsl` is the registry key, NOT a literal
 ///   WGSL call. Lowering expands them (e.g. `allEq(a, b)` ->
-///   `all(a == b)`, `translate4(m, v)` -> `(translation4(v) * m)`);
-///   again a lowering concern, recorded here so the names resolve.
+///   `all(a == b)`; the matrix transforms left-multiply the
+///   transform onto `m` — verified against upstream TypeGPU
+///   0.12.7 `std/matrix` (`mul(transform, matrix)` /
+///   `(transform * matrix)` codegen): `translate4(m, v)` ->
+///   `(translation4(v) * m)`, `scale4(m, v)` ->
+///   `(scaling4(v) * m)`, `rotateX4(m, a)` ->
+///   `(rotationX4(a) * m)`, and likewise `rotateY4`/`rotateZ4`.
+///   So a point is transformed by `m` first, then by the
+///   translation/scaling/rotation); again a lowering concern,
+///   recorded here so the names resolve.
 ///
 /// Placeholder signatures (honest approximations, to revisit when
 /// the missing `WgslType` variants land):
@@ -236,7 +244,11 @@ pub fn all_builtins() -> Array[BuiltinSig] {
     sigw("bitShiftRight", ">>", I32, [I32, U32]),
     // ---- Matrix constructors/transforms (TypeGPU-only helpers;
     // no WGSL builtin: lowering expands them, see header). ----
-    // translate4/scale4/rotateXN4 post-multiply: (M, v|angle) -> M.
+    // translate4/scale4/rotateXN4 pre-multiply (transform on the
+    // left): translate4(M, v) = translation4(v) * M,
+    // scale4(M, v) = scaling4(v) * M,
+    // rotateXN4(M, a) = rotationXN4(a) * M (upstream TypeGPU 0.12.7
+    // std/matrix; see the file header).
     sig1("translate4", Mat4f, [Mat4f, Vec3f]),
     sig1("scale4", Mat4f, [Mat4f, Vec3f]),
     sig1("rotateX4", Mat4f, [Mat4f, F32]),
@@ -263,6 +275,8 @@ pub fn all_builtins() -> Array[BuiltinSig] {
     sigw("ge", ">=", Bool, [F32, F32]),
     sigw("not", "!", Bool, [Bool]),
     // Upstream TypeGPU emits `|`/`&` on bool vectors; recorded as-is.
+    // WGSL `&&`/`||` are scalar-bool only: `vecNb` operands must
+    // lower with `&`/`|` (never `&&`/`||`).
     sigw("or", "|", Bool, [Bool, Bool]),
     sigw("and", "&", Bool, [Bool, Bool]),
     // WGSL all/any take vecN<bool> and return bool; the scalar Bool
@@ -272,7 +286,8 @@ pub fn all_builtins() -> Array[BuiltinSig] {
     // TypeGPU-only: allEq(a, b) expands to `all(a == b)`.
     sig1("allEq", Bool, [F32, F32]),
     // TypeGPU-only: isCloseTo(a, b[, precision]) -> bool; the TS
-    // precision parameter has a default, the explicit 3-arg form
+    // precision parameter defaults to 0.01 (upstream TypeGPU 0.12.7
+    // std/boolean: `precision = 0.01`), and the explicit 3-arg form
     // is recorded here.
     sig1("isCloseTo", Bool, [F32, F32, F32]),
     // Selection (scalar form; WGSL also has vector overloads).
@@ -352,13 +367,7 @@ pub fn all_builtins() -> Array[BuiltinSig] {
     sig1("textureSample", Vec4f, [Texture2d, SamplerT, Vec2f]),
     sig1("textureSampleBias", Vec4f, [Texture2d, SamplerT, Vec2f, F32]),
     sig1("textureSampleLevel", Vec4f, [Texture2d, SamplerT, Vec2f, F32]),
-    sig1("textureSampleGrad", Vec4f, [
-      Texture2d,
-      SamplerT,
-      Vec2f,
-      Vec2f,
-      Vec2f,
-    ]),
+    sig1("textureSampleGrad", Vec4f, [Texture2d, SamplerT, Vec2f, Vec2f, Vec2f]),
     sig1("textureSampleCompare", F32, [
       TextureDepth2d,
       ComparisonSamplerT,
