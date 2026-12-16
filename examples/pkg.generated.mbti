@@ -1,0 +1,44 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/typegpu/examples"
+
+import {
+  "opraying/typegpu/TypeGpu",
+}
+
+// Values
+pub fn holt_reveal_angular(Double, Double, Double, Double, Double, Double, Double) -> Double
+
+pub let holt_reveal_angular_holt_reveal_angular_gpu_fn : @TypeGpu.GpuFn
+
+pub fn holt_uv_transform(Double, Double, Double, Double, Double, Double, Double, Double, Double) -> Vec2f
+
+pub let holt_uv_transform_holt_uv_transform_gpu_fn : @TypeGpu.GpuFn
+
+pub fn holt_warp_bulge(Double, Double, Double, Double, Double, Double, Double, Double) -> Vec2f
+
+pub let holt_warp_bulge_holt_warp_bulge_gpu_fn : @TypeGpu.GpuFn
+
+pub fn workbench_circles(Double, Double, Double, Double, Double, Double) -> Double
+
+pub let workbench_circles_workbench_circles_gpu_fn : @TypeGpu.GpuFn
+
+pub fn workbench_disco(Double, Double, Double, Double) -> Double
+
+pub let workbench_disco_workbench_disco_gpu_fn : @TypeGpu.GpuFn
+
+pub fn workbench_noise(Double, Double, Double, Double) -> Double
+
+pub let workbench_noise_workbench_noise_gpu_fn : @TypeGpu.GpuFn
+
+// Errors
+
+// Types and methods
+pub struct Vec2f {
+  x : Double
+  y : Double
+}
+pub fn Vec2f::Vec2f(Double, Double) -> Self
+
+// Type aliases
+
+// Traits

@@ -1,0 +1,1251 @@
+///|
+/// TypeGPU prebuild generator (`moon.mod` `--moonbit-unstable-prebuild`).
+///
+/// Scans `TypeGpu/fixtures/*.mbt` for functions marked with a
+/// `/// @gpu` doc line (or `/// @compute(x, y, z)` for compute
+/// entries; top-level `StorageArray[T]` lets referenced by a marked
+/// fn become storage-buffer externals), parses the MoonBit subset, and emits
+/// `TypeGpu/fixtures_gen/<base>.gpu.mbt` registration files
+/// (`@TypeGpu.GpuFn` values with tinyest ASTs) plus `<base>.wgsl`
+/// snapshots. Run standalone with explicit files:
+/// `moonx scripts/prebuild.mbtx <file.mbt>...`
+/// (outputs are then written next to each input as `<base>.gpu.mbt`).
+///
+/// Prebuild mode (no args) prints exactly one JSON object on stdout.
+
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/async/fs" @fs,
+  "moonbitlang/core/string" @string,
+}
+
+///|
+#derive(Eq, Debug)
+enum Tok {
+  Ident(String)
+  Num(String)
+  Str(String)
+  Sym(String)
+  Eof
+}
+
+///|
+struct Token {
+  tok : Tok
+  line : Int32
+}
+
+///|
+fn is_ident_start(c : Char) -> Bool {
+  c.is_ascii_alphabetic() || c == '_'
+}
+
+///|
+fn is_ident_char(c : Char) -> Bool {
+  c.is_ascii_alphabetic() || c.is_numeric() || c == '_'
+}
+
+fn tokenize(src : String) -> Array[Token] {
+  let chars : Array[Char] = src.iter().collect()
+  let toks : Array[Token] = []
+  let mut i = 0
+  let mut line = 1
+  while i < chars.length() {
+    let c = chars[i]
+    if c == '\n' {
+      line += 1
+      i += 1
+      continue
+    }
+    if c.is_whitespace() {
+      i += 1
+      continue
+    }
+    if c == '/' && i + 1 < chars.length() && chars[i + 1] == '/' {
+      while i < chars.length() && chars[i] != '\n' {
+        i += 1
+      }
+      continue
+    }
+    if is_ident_start(c) {
+      let start = i
+      while i < chars.length() && is_ident_char(chars[i]) {
+        i += 1
+      }
+      let b = StringBuilder()
+      for j in start..<i {
+        b.write_char(chars[j])
+      }
+      toks.push({ tok: Ident(b.to_string()), line, })
+      continue
+    }
+    if c.is_numeric() {
+      let start = i
+      if c == '0' && i + 1 < chars.length() && (chars[i + 1] == 'x' || chars[i + 1] == 'X') {
+        i += 2
+        while i < chars.length() && (chars[i].is_ascii_alphabetic() || chars[i].is_numeric()) {
+          i += 1
+        }
+      } else {
+        while i < chars.length() &&
+          (chars[i].is_numeric() || chars[i] == '.' ||
+            chars[i] == 'e' || chars[i] == 'E' || chars[i] == '+' ||
+            chars[i] == '-' || chars[i] == '_') {
+          // stop '.' when it's really ".." range or member access on int literal
+          if chars[i] == '.' && i + 1 < chars.length() &&
+            (chars[i + 1] == '.' || chars[i + 1].is_ascii_alphabetic()) {
+            break
+          }
+          i += 1
+        }
+      }
+      let b = StringBuilder()
+      for j in start..<i {
+        b.write_char(chars[j])
+      }
+      toks.push({ tok: Num(b.to_string()), line, })
+      continue
+    }
+    if c == '"' {
+      i += 1
+      let b = StringBuilder()
+      while i < chars.length() && chars[i] != '"' {
+        if chars[i] == '\\' && i + 1 < chars.length() {
+          i += 1
+          match chars[i] {
+            'n' => b.write_char('\n')
+            't' => b.write_char('\t')
+            'r' => b.write_char('\r')
+            other => b.write_char(other)
+          }
+          i += 1
+        } else {
+          b.write_char(chars[i])
+          i += 1
+        }
+      }
+      i += 1
+      toks.push({ tok: Str(b.to_string()), line, })
+      continue
+    }
+    // multi-char symbols, longest first
+    let three = if i + 2 < chars.length() {
+      let t = StringBuilder()
+      t.write_char(chars[i])
+      t.write_char(chars[i + 1])
+      t.write_char(chars[i + 2])
+      t.to_string()
+    } else {
+      ""
+    }
+    if three == "..<" {
+      toks.push({ tok: Sym("..<"), line, })
+      i += 3
+      continue
+    }
+    let two = if i + 1 < chars.length() {
+      let t = StringBuilder()
+      t.write_char(chars[i])
+      t.write_char(chars[i + 1])
+      t.to_string()
+    } else {
+      ""
+    }
+    if ["..", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "++", "--", "->", "=>"].contains(two) {
+      toks.push({ tok: Sym(two), line, })
+      i += 2
+      continue
+    }
+    if "(){}[],:.;=<>+-*/%!~?".contains(c.to_string()) {
+      toks.push({ tok: Sym(c.to_string()), line, })
+      i += 1
+      continue
+    }
+    abort("gen_typegpu: unexpected character '\{c}' at line \{line}")
+  }
+  toks.push({ tok: Eof, line, })
+  toks
+}
+
+///|
+struct Parser {
+  toks : Array[Token]
+  mut pos : Int32
+}
+
+///|
+fn Parser::peek(self : Parser) -> Tok {
+  self.toks[self.pos].tok
+}
+
+///|
+fn Parser::line(self : Parser) -> Int32 {
+  self.toks[self.pos].line
+}
+
+///|
+fn Parser::next(self : Parser) -> Token {
+  let t = self.toks[self.pos]
+  if self.pos < self.toks.length() - 1 {
+    self.pos += 1
+  }
+  t
+}
+
+///|
+fn Parser::at_sym(self : Parser, s : String) -> Bool {
+  match self.peek() {
+    Sym(x) => x == s
+    _ => false
+  }
+}
+
+///|
+fn Parser::at_ident(self : Parser, s : String) -> Bool {
+  match self.peek() {
+    Ident(x) => x == s
+    _ => false
+  }
+}
+
+///|
+fn Parser::eat_sym(self : Parser, s : String) -> Bool {
+  if self.at_sym(s) {
+    ignore(self.next())
+    true
+  } else {
+    false
+  }
+}
+
+///|
+fn Parser::expect_sym(self : Parser, s : String) -> Unit {
+  if !self.eat_sym(s) {
+    abort("gen_typegpu: expected '\{s}' at line \{self.line()}")
+  }
+}
+
+///|
+fn Parser::expect_ident(self : Parser) -> String {
+  match self.next().tok {
+    Ident(name) => name
+    _ => abort("gen_typegpu: expected identifier at line \{self.line()}")
+  }
+}
+
+///|
+struct MarkedFn {
+  name : String
+  params : Array[(String, String)] // name, wgsl type text
+  ret : String?
+  body : Array[StmtJ]
+  entry : Array[Int32] // [] for `/// @gpu`, [x, y, z] for `/// @compute(x, y, z)`
+}
+
+///|
+enum ExprJ {
+  NumJ(String)
+  BoolJ(Bool)
+  NullJ
+  StrJ(String)
+  VarJ(String)
+  BinJ(String, ExprJ, ExprJ)
+  LogJ(String, ExprJ, ExprJ)
+  UnJ(String, ExprJ)
+  TernaryJ(ExprJ, ExprJ, ExprJ)
+  IndexJ(ExprJ, ExprJ)
+  MemberJ(ExprJ, String)
+  CallJ(ExprJ, Array[ExprJ])
+  ArrayJ(Array[ExprJ])
+}
+
+///|
+enum StmtJ {
+  LetJ(String, Bool, ExprJ)
+  AssignJ(ExprJ, String, ExprJ)
+  ExprStmtJ(ExprJ)
+  ReturnJ(ExprJ?)
+  IfJ(ExprJ, Array[StmtJ], Array[StmtJ]?)
+  ForJ(StmtJ, ExprJ, StmtJ, Array[StmtJ])
+  ForOfJ(String, Bool, ExprJ, Array[StmtJ])
+  BreakJ
+  ContinueJ
+  SwitchJ(ExprJ, Array[(ExprJ?, Array[StmtJ])])
+  PostfixJ(String, ExprJ)
+}
+
+fn wgsl_type_of(mbt_type : String) -> String {
+  if mbt_type.has_prefix("ArrayOf(") && mbt_type.has_suffix(")") {
+    let chars : Array[Char] = mbt_type.iter().collect()
+    let inner = StringBuilder()
+    let mut i = 8
+    while i < chars.length() - 1 {
+      inner.write_char(chars[i])
+      i += 1
+    }
+    return "@TypeGpu.WgslType::ArrayOf(" + wgsl_type_of(inner.to_string()) + ")"
+  }
+  match mbt_type {
+    "Float" | "Double" => "@TypeGpu.WgslType::F32"
+    "Int" | "Int64" | "Int32" => "@TypeGpu.WgslType::I32"
+    "UInt" | "UInt32" => "@TypeGpu.WgslType::U32"
+    "Bool" => "@TypeGpu.WgslType::Bool"
+    "Vec2f" => "@TypeGpu.WgslType::Vec2f"
+    "Vec3f" => "@TypeGpu.WgslType::Vec3f"
+    "Vec4f" => "@TypeGpu.WgslType::Vec4f"
+    "Vec2" => "@TypeGpu.WgslType::Vec2f"
+    "Vec3" => "@TypeGpu.WgslType::Vec3f"
+    "Vec4" => "@TypeGpu.WgslType::Vec4f"
+    "Vec2u" => "@TypeGpu.WgslType::Vec2u"
+    "Vec3u" => "@TypeGpu.WgslType::Vec3u"
+    "Vec4u" => "@TypeGpu.WgslType::Vec4u"
+    "Vec2i" => "@TypeGpu.WgslType::Vec2i"
+    "Vec3i" => "@TypeGpu.WgslType::Vec3i"
+    "Vec4i" => "@TypeGpu.WgslType::Vec4i"
+    "Array[Float]" => "@TypeGpu.WgslType::ArrayOf(@TypeGpu.WgslType::F32)"
+    "Array[Int]" => "@TypeGpu.WgslType::ArrayOf(@TypeGpu.WgslType::I32)"
+    _ => abort("gen_typegpu: unsupported param type \{mbt_type}")
+  }
+}
+
+fn Parser::parse_type(self : Parser) -> String {
+  let base = self.expect_ident()
+  if self.eat_sym("[") {
+    let inner = self.parse_type()
+    self.expect_sym("]")
+    return "ArrayOf(\{inner})"
+  }
+  base
+}
+
+fn Parser::parse_block(self : Parser) -> Array[StmtJ] {
+  self.expect_sym("{")
+  let stmts : Array[StmtJ] = []
+  while !self.at_sym("}") {
+    match self.peek() {
+      Eof => abort("gen_typegpu: unterminated block at line \{self.line()}")
+      _ => stmts.push(self.parse_stmt())
+    }
+  }
+  self.expect_sym("}")
+  stmts
+}
+
+fn Parser::parse_stmt(self : Parser) -> StmtJ {
+  if self.at_ident("let") {
+    ignore(self.next())
+    let mutable = self.at_ident("mut")
+    if mutable {
+      ignore(self.next())
+    }
+    let name = self.expect_ident()
+    if self.eat_sym(":") {
+      ignore(self.parse_type())
+    }
+    self.expect_sym("=")
+    let init = self.parse_expr(0)
+    return LetJ(name, mutable, init)
+  }
+  if self.at_ident("return") {
+    ignore(self.next())
+    match self.peek() {
+      Sym("}") | Eof => ReturnJ(None)
+      _ => ReturnJ(Some(self.parse_expr(0)))
+    }
+  } else if self.at_ident("if") {
+    ignore(self.next())
+    let cond = self.parse_expr(0)
+    let then_block = self.parse_block()
+    let else_block = if self.at_ident("else") {
+      ignore(self.next())
+      if self.at_ident("if") {
+        Some([self.parse_stmt()])
+      } else {
+        Some(self.parse_block())
+      }
+    } else {
+      None
+    }
+    IfJ(cond, then_block, else_block)
+  } else if self.at_ident("for") {
+    ignore(self.next())
+    let var_name = self.expect_ident()
+    if !self.at_ident("in") {
+      abort("gen_typegpu: expected 'in' in for at line \{self.line()}")
+    }
+    ignore(self.next())
+    let first = self.parse_expr(0)
+    if self.at_sym("..<") || self.at_sym("..") {
+      let inclusive = self.at_sym("..")
+      ignore(self.next())
+      let last = self.parse_expr(0)
+      let body = self.parse_block()
+      let init = LetJ(var_name, true, first)
+      let cond = if inclusive {
+        BinJ("<=", VarJ(var_name), last)
+      } else {
+        BinJ("<", VarJ(var_name), last)
+      }
+      ForJ(init, cond, PostfixJ("++", VarJ(var_name)), body)
+    } else {
+      let body = self.parse_block()
+      ForOfJ(var_name, false, first, body)
+    }
+  } else if self.at_ident("break") {
+    ignore(self.next())
+    BreakJ
+  } else if self.at_ident("continue") {
+    ignore(self.next())
+    ContinueJ
+  } else if self.at_ident("match") {
+    ignore(self.next())
+    let disc = self.parse_expr(0)
+    self.expect_sym("{")
+    let cases : Array[(ExprJ?, Array[StmtJ])] = []
+    while !self.at_sym("}") {
+      let pat : ExprJ? = if self.at_ident("_") {
+        ignore(self.next())
+        None
+      } else {
+        Some(self.parse_expr(0))
+      }
+      self.expect_sym("=>")
+      let body = if self.at_sym("{") {
+        self.parse_block()
+      } else {
+        [self.parse_stmt()]
+      }
+      cases.push((pat, body))
+      ignore(self.eat_sym(","))
+    }
+    self.expect_sym("}")
+    SwitchJ(disc, cases)
+  } else {
+    let target = self.parse_expr(0)
+    match self.peek() {
+      Sym(op) if ["=", "+=", "-=", "*=", "/=", "%="].contains(op) => {
+        ignore(self.next())
+        let value = self.parse_expr(0)
+        AssignJ(target, op, value)
+      }
+      Sym(op) if op == "++" || op == "--" => {
+        ignore(self.next())
+        PostfixJ(op, target)
+      }
+      _ => ExprStmtJ(target)
+    }
+  }
+}
+
+fn Parser::parse_expr(self : Parser, min_prec : Int32) -> ExprJ {
+  let mut lhs = self.parse_unary()
+  for ;; {
+    let found : (Int32, Bool, String)? = match self.peek() {
+      Sym("||") => Some((1, true, "||"))
+      Sym("&&") => Some((2, true, "&&"))
+      Sym("==") | Sym("===") => Some((3, false, "=="))
+      Sym("!=") | Sym("!==") => Some((3, false, "!="))
+      Sym("<") => Some((4, false, "<"))
+      Sym("<=") => Some((4, false, "<="))
+      Sym(">") => Some((4, false, ">"))
+      Sym(">=") => Some((4, false, ">="))
+      Sym("+") => Some((5, false, "+"))
+      Sym("-") => Some((5, false, "-"))
+      Sym("*") => Some((6, false, "*"))
+      Sym("/") => Some((6, false, "/"))
+      Sym("%") => Some((6, false, "%"))
+      Sym("??") => Some((1, true, "??"))
+      _ => None
+    }
+    if found is None {
+      break
+    }
+    let (prec, is_log, op_text) = found.unwrap()
+    if prec < min_prec {
+      break
+    }
+    ignore(self.next())
+    let rhs = self.parse_expr(prec + 1)
+    lhs = if is_log {
+      LogJ(op_text, lhs, rhs)
+    } else {
+      BinJ(op_text, lhs, rhs)
+    }
+  }
+  lhs
+}
+
+fn Parser::parse_unary(self : Parser) -> ExprJ {
+  match self.peek() {
+    Sym(op) if ["-", "!", "~", "+"].contains(op) => {
+      ignore(self.next())
+      UnJ(op, self.parse_unary())
+    }
+    _ => self.parse_postfix()
+  }
+}
+
+fn Parser::parse_postfix(self : Parser) -> ExprJ {
+  let mut expr = self.parse_primary()
+  for ;; {
+    if self.at_sym("(") {
+      ignore(self.next())
+      let args : Array[ExprJ] = []
+      if !self.at_sym(")") {
+        for ;; {
+          args.push(self.parse_expr(0))
+          if !self.eat_sym(",") {
+            break
+          }
+        }
+      }
+      self.expect_sym(")")
+      expr = CallJ(expr, args)
+    } else if self.at_sym("[") {
+      ignore(self.next())
+      let idx = self.parse_expr(0)
+      self.expect_sym("]")
+      expr = IndexJ(expr, idx)
+    } else if self.at_sym(".") {
+      ignore(self.next())
+      let name = self.expect_ident()
+      expr = MemberJ(expr, name)
+    } else {
+      break
+    }
+  }
+  expr
+}
+
+fn Parser::parse_primary(self : Parser) -> ExprJ {
+  match self.next().tok {
+    Num(text) => NumJ(text)
+    Str(s) => StrJ(s)
+    Ident(name) =>
+      match name {
+        "true" => BoolJ(true)
+        "false" => BoolJ(false)
+        "null" => NullJ
+        "if" => {
+          let cond = self.parse_expr(0)
+          let then_block = self.parse_block()
+          if !self.at_ident("else") {
+            abort("gen_typegpu: if-expr requires else at line \{self.line()}")
+          }
+          ignore(self.next())
+          let else_block = self.parse_block()
+          let pick = (stmts : Array[StmtJ]) =>
+            match stmts {
+              [ExprStmtJ(e)] => e
+              [ReturnJ(Some(e))] => e
+              _ => abort("gen_typegpu: if-expr branches must be single expressions")
+            }
+          TernaryJ(cond, pick(then_block), pick(else_block))
+        }
+        _ => VarJ(name)
+      }
+    Sym("(") => {
+      let e = self.parse_expr(0)
+      self.expect_sym(")")
+      e
+    }
+    Sym("[") => {
+      let elems : Array[ExprJ] = []
+      if !self.at_sym("]") {
+        for ;; {
+          elems.push(self.parse_expr(0))
+          if !self.eat_sym(",") {
+            break
+          }
+        }
+      }
+      self.expect_sym("]")
+      ArrayJ(elems)
+    }
+    _ => abort("gen_typegpu: unexpected token at line \{self.line()}")
+  }
+}
+
+///|
+struct TopLet {
+  name : String
+  init : ExprJ
+  // WGSL element-type code when annotated `StorageArray[T]`
+  // (e.g. "@TypeGpu.WgslType::U32" for StorageArray[UInt]); the
+  // annotation is intercepted before parse_type() can fold the
+  // `StorageArray[T]` spelling into a plain ArrayOf(T) type text.
+  storage_elem : String?
+}
+
+fn skip_item(self : Parser) -> Unit {
+  // Skip a single top-level item we don't model: consume tokens until
+  // a balanced closing brace at depth 0 or a newline-free item end.
+  let mut depth = 0
+  let mut seen_open = false
+  for ;; {
+    match self.next().tok {
+      Eof => return
+      Sym("{") => {
+        depth += 1
+        seen_open = true
+      }
+      Sym("}") => {
+        depth -= 1
+        if seen_open && depth == 0 {
+          return
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
+  // Split doc-marked functions by scanning lines for `/// @gpu`
+  // followed (eventually) by a fn item — instead of tokenizing the
+  // whole file, we tokenize once and walk items at the token level,
+  // tracking doc comments from the raw source lines.
+  let marked_entries = marked_fn_entries(src)
+  let toks = tokenize(src)
+  let parser = Parser::{ toks, pos: 0, }
+  let fns : Array[MarkedFn] = []
+  let lets : Array[TopLet] = []
+  while parser.peek() != Eof {
+    let start_line = parser.line()
+    let is_pub = parser.at_ident("pub")
+    if is_pub {
+      ignore(parser.next())
+    }
+    if parser.at_ident("fn") {
+      ignore(parser.next())
+      let name = parser.expect_ident()
+      parser.expect_sym("(")
+      let params : Array[(String, String)] = []
+      if !parser.at_sym(")") {
+        for ;; {
+          let pname = parser.expect_ident()
+          parser.expect_sym(":")
+          let ty = parser.parse_type()
+          let _ = params.push((pname, wgsl_type_of(ty)))
+          if !parser.eat_sym(",") {
+            break
+          }
+        }
+      }
+      parser.expect_sym(")")
+      let ret = if parser.eat_sym("->") {
+        let rt = parser.parse_type()
+        if rt == "Unit" { None } else { Some(wgsl_type_of(rt)) }
+      } else {
+        None
+      }
+      if parser.at_sym("{") {
+        let body = parser.parse_block()
+        let entry = match entry_at(marked_entries, start_line) {
+          Some(e) => Some(e)
+          None => entry_at(marked_entries, parser.line())
+        }
+        match entry {
+          Some(e) => fns.push({ name, params, ret, body, entry: e, })
+          None => ()
+        }
+      } else {
+        // declaration without body (shell): skip to ;
+        while parser.peek() != Eof && !parser.at_sym(";") {
+          if parser.at_sym("{") {
+            ignore(parser.parse_block())
+          } else {
+            ignore(parser.next())
+          }
+        }
+        ignore(parser.eat_sym(";"))
+      }
+    } else if parser.at_ident("let") {
+      ignore(parser.next())
+      let name = parser.expect_ident()
+      let mut storage_elem : String? = None
+      if parser.eat_sym(":") {
+        if parser.at_ident("StorageArray") {
+          // Storage convention (`pub let cells : StorageArray[UInt] = []`):
+          // intercept before parse_type() folds `StorageArray[T]` into
+          // a plain ArrayOf(T) text; the initializer is never evaluated
+          // (fixture sources are scanned, not compiled).
+          ignore(parser.next())
+          parser.expect_sym("[")
+          let elem_ty = parser.parse_type()
+          parser.expect_sym("]")
+          storage_elem = Some(wgsl_type_of(elem_ty))
+        } else {
+          ignore(parser.parse_type())
+        }
+      }
+      parser.expect_sym("=")
+      let init = parser.parse_expr(0)
+      ignore(parser.eat_sym(";"))
+      lets.push({ name, init, storage_elem, })
+    } else {
+      parser.skip_item()
+    }
+  }
+  (fns, lets)
+}
+
+///|
+/// Parse `@compute(x, y, z)` sizes from a marker line: 1-3 integer
+/// literals inside the parentheses, missing dimensions default to
+/// 1 (`@compute(8)` is `[8, 1, 1]`, bare `@compute` is `[1, 1, 1]`).
+fn parse_compute_size(line : String) -> Array[Int32] {
+  let chars : Array[Char] = line.iter().collect()
+  let vals : Array[Int32] = []
+  let mut in_parens = false
+  let mut cur = -1
+  for c in chars {
+    if c == '(' {
+      in_parens = true
+    } else if c == ')' {
+      if in_parens && cur >= 0 {
+        vals.push(cur)
+        cur = -1
+      }
+      in_parens = false
+    } else if in_parens {
+      if c.is_numeric() {
+        let d = c.to_int() - '0'.to_int()
+        cur = if cur < 0 { d } else { cur * 10 + d }
+      } else if (c == ',' || c.is_whitespace()) && cur >= 0 {
+        vals.push(cur)
+        cur = -1
+      }
+    }
+  }
+  if cur >= 0 {
+    vals.push(cur)
+  }
+  if vals.length() > 3 {
+    abort("gen_typegpu: @compute takes at most 3 workgroup sizes in: \{line}")
+  }
+  let out : Array[Int32] = [1, 1, 1]
+  for i in 0..<vals.length() {
+    out[i] = vals[i]
+  }
+  out
+}
+
+///|
+/// `(fn line, entry)` pairs for `fn` items preceded by a doc marker:
+/// `/// @gpu` records an empty entry (fragment default) and
+/// `/// @compute(x, y, z)` records `[x, y, z]` (marker may be up to
+/// 3 doc lines above the fn, allowing `pub`).
+fn marked_fn_entries(src : String) -> Array[(Int32, Array[Int32])] {
+  let lines : Array[String] = src.split("\n").map(v => v.to_string()).collect()
+  let marked : Array[(Int32, Array[Int32])] = []
+  for i in 0..<lines.length() {
+    let is_compute = lines[i].contains("@compute")
+    let is_gpu = lines[i].contains("@gpu")
+    if (is_compute || is_gpu) && lines[i].trim().has_prefix("//") {
+      let entry = if is_compute {
+        parse_compute_size(lines[i])
+      } else {
+        []
+      }
+      // find next fn line within 4 lines
+      let mut j = i + 1
+      while j < i + 5 && j < lines.length() {
+        let t = lines[j].trim()
+        if t.has_prefix("pub fn ") || t.has_prefix("fn ") {
+          marked.push((j + 1, entry))
+          break
+        }
+        j += 1
+      }
+    }
+  }
+  marked
+}
+
+///|
+fn entry_at(
+  entries : Array[(Int32, Array[Int32])],
+  line : Int32,
+) -> Array[Int32]? {
+  for (l, e) in entries {
+    if l == line {
+      return Some(e)
+    }
+  }
+  None
+}
+
+fn callee_name(e : ExprJ) -> String {
+  match e {
+    VarJ(name) => name
+    MemberJ(obj, prop) => callee_name(obj) + "." + prop
+    _ => abort("gen_typegpu: unsupported callee expression")
+  }
+}
+
+fn expr_code(e : ExprJ) -> String {
+  match e {
+    NumJ(text) => "@TypeGpu.Expr::Num(\{esc_str(text)})"
+    BoolJ(b) => "@TypeGpu.Expr::Bool(\{b.to_string()})"
+    NullJ => "@TypeGpu.Expr::Null"
+    StrJ(s) => "@TypeGpu.Expr::Str(\{esc_str(s)})"
+    VarJ(name) => "@TypeGpu.Expr::Var(\{esc_str(name)})"
+    BinJ(op, l, r) =>
+      "@TypeGpu.Expr::Bin(@TypeGpu.BinOp::\{bin_variant(op)}, \{expr_code(l)}, \{expr_code(r)})"
+    LogJ(op, l, r) =>
+      "@TypeGpu.Expr::Log(@TypeGpu.LogOp::\{log_variant(op)}, \{expr_code(l)}, \{expr_code(r)})"
+    UnJ(op, inner) =>
+      "@TypeGpu.Expr::Un(@TypeGpu.UnOp::\{un_variant(op)}, \{expr_code(inner)})"
+    TernaryJ(c, a, b) =>
+      "@TypeGpu.Expr::Ternary(\{expr_code(c)}, \{expr_code(a)}, \{expr_code(b)})"
+    IndexJ(obj, idx) =>
+      "@TypeGpu.Expr::Index(\{expr_code(obj)}, \{expr_code(idx)})"
+    MemberJ(obj, prop) =>
+      "@TypeGpu.Expr::Member(\{expr_code(obj)}, \{esc_str(prop)})"
+    CallJ(callee, args) =>
+      "@TypeGpu.Expr::Call(\{esc_str(callee_name(callee))}, [\{args.map(a => expr_code(a)).join(", ")}])"
+    ArrayJ(elems) =>
+      "@TypeGpu.Expr::ArrayLit([\{elems.map(e => expr_code(e)).join(", ")}])"
+  }
+}
+
+fn bin_variant(op : String) -> String {
+  match op {
+    "+" => "Add"
+    "-" => "Sub"
+    "*" => "Mul"
+    "/" => "Div"
+    "%" => "Mod"
+    "==" | "===" => "Eq"
+    "!=" | "!==" => "NotEq"
+    "<" => "Lt"
+    "<=" => "LtEq"
+    ">" => "Gt"
+    ">=" => "GtEq"
+    _ => abort("gen_typegpu: bad binop \{op}")
+  }
+}
+
+fn log_variant(op : String) -> String {
+  match op {
+    "&&" => "And"
+    "||" => "Or"
+    "??" => "Coalesce"
+    _ => abort("gen_typegpu: bad logop \{op}")
+  }
+}
+
+fn un_variant(op : String) -> String {
+  match op {
+    "-" => "Neg"
+    "!" => "Not"
+    "~" => "BitNot"
+    "+" => "Plus"
+    _ => abort("gen_typegpu: bad unop \{op}")
+  }
+}
+
+fn esc_str(s : String) -> String {
+  let b = StringBuilder()
+  b.write_char('"')
+  for c in s {
+    match c {
+      '"' => b.write_string("\\\"")
+      '\\' => b.write_string("\\\\")
+      '\n' => b.write_string("\\n")
+      '\r' => b.write_string("\\r")
+      '\t' => b.write_string("\\t")
+      _ => b.write_char(c)
+    }
+  }
+  b.write_char('"')
+  b.to_string()
+}
+
+fn stmt_code(s : StmtJ) -> String {
+  match s {
+    LetJ(name, mutable, init) =>
+      "@TypeGpu.Stmt::Let(\{esc_str(name)}, \{mutable.to_string()}, \{expr_code(init)})"
+    AssignJ(target, op, value) =>
+      "@TypeGpu.Stmt::Assign(\{expr_code(target)}, \{esc_str(op)}, \{expr_code(value)})"
+    ExprStmtJ(e) => "@TypeGpu.Stmt::ExprStmt(\{expr_code(e)})"
+    ReturnJ(Some(e)) => "@TypeGpu.Stmt::Return(Some(\{expr_code(e)}))"
+    ReturnJ(None) => "@TypeGpu.Stmt::Return(None)"
+    IfJ(cond, then_block, else_block) => {
+      let else_code = match else_block {
+        Some(b) =>
+          "Some(@TypeGpu.Stmt::Block([\{b.map(x => stmt_code(x)).join(", ")}]))"
+        None => "None"
+      }
+      "@TypeGpu.Stmt::If(\{expr_code(cond)}, @TypeGpu.Stmt::Block([\{then_block.map(x => stmt_code(x)).join(", ")}]), \{else_code})"
+    }
+    ForJ(init, cond, update, body) =>
+      "@TypeGpu.Stmt::For(\{stmt_code(init)}, \{expr_code(cond)}, \{stmt_code(update)}, @TypeGpu.Stmt::Block([\{body.map(x => stmt_code(x)).join(", ")}]))"
+    ForOfJ(name, mutable, iter, body) =>
+      "@TypeGpu.Stmt::ForOf(\{esc_str(name)}, \{mutable.to_string()}, \{expr_code(iter)}, @TypeGpu.Stmt::Block([\{body.map(x => stmt_code(x)).join(", ")}]))"
+    BreakJ => "@TypeGpu.Stmt::Break"
+    ContinueJ => "@TypeGpu.Stmt::Continue"
+    SwitchJ(disc, cases) => {
+      let case_strs = cases.map(fn(pair) {
+        let (pat, body) = pair
+        let pat_code = match pat {
+          Some(e) => "Some(\{expr_code(e)})"
+          None => "None"
+        }
+        "(\{pat_code}, @TypeGpu.Stmt::Block([\{body.map(x => stmt_code(x)).join(", ")}]))"
+      })
+      "@TypeGpu.Stmt::Switch(\{expr_code(disc)}, [\{case_strs.join(", ")}])"
+    }
+    PostfixJ(op, target) =>
+      "@TypeGpu.Stmt::Postfix(\{esc_str(op)}, \{expr_code(target)})"
+  }
+}
+
+fn collect_free(e : ExprJ, bound : Map[String, Bool], out : Map[String, Bool]) -> Unit {
+  match e {
+    VarJ(name) => {
+      if !bound.contains(name) {
+        out[name] = true
+      }
+    }
+    BinJ(_, l, r) => {
+      collect_free(l, bound, out)
+      collect_free(r, bound, out)
+    }
+    LogJ(_, l, r) => {
+      collect_free(l, bound, out)
+      collect_free(r, bound, out)
+    }
+    UnJ(_, inner) => collect_free(inner, bound, out)
+    TernaryJ(c, a, b) => {
+      collect_free(c, bound, out)
+      collect_free(a, bound, out)
+      collect_free(b, bound, out)
+    }
+    IndexJ(obj, idx) => {
+      collect_free(obj, bound, out)
+      collect_free(idx, bound, out)
+    }
+    MemberJ(obj, _) => collect_free(obj, bound, out)
+    CallJ(callee, args) => {
+      collect_free(callee, bound, out)
+      for a in args {
+        collect_free(a, bound, out)
+      }
+    }
+    ArrayJ(elems) => {
+      for a in elems {
+        collect_free(a, bound, out)
+      }
+    }
+    _ => ()
+  }
+}
+
+fn collect_free_stmt(s : StmtJ, bound : Map[String, Bool], out : Map[String, Bool]) -> Unit {
+  match s {
+    LetJ(name, _, init) => {
+      collect_free(init, bound, out)
+      bound[name] = true
+    }
+    AssignJ(target, _, value) => {
+      collect_free(target, bound, out)
+      collect_free(value, bound, out)
+    }
+    ExprStmtJ(e) => collect_free(e, bound, out)
+    ReturnJ(Some(e)) => collect_free(e, bound, out)
+    ReturnJ(None) => ()
+    IfJ(cond, then_block, else_block) => {
+      collect_free(cond, bound, out)
+      let inner_bound : Map[String, Bool] = Map([])
+      for (k, v) in bound {
+        inner_bound[k] = v
+      }
+      for x in then_block {
+        collect_free_stmt(x, inner_bound, out)
+      }
+      match else_block {
+        Some(stmts) => {
+          let b2 : Map[String, Bool] = Map([])
+          for (k, v) in bound {
+            b2[k] = v
+          }
+          for x in stmts {
+            collect_free_stmt(x, b2, out)
+          }
+        }
+        None => ()
+      }
+    }
+    ForJ(init, cond, update, body) => {
+      collect_free_stmt(init, bound, out)
+      collect_free(cond, bound, out)
+      collect_free_stmt(update, bound, out)
+      for x in body {
+        collect_free_stmt(x, bound, out)
+      }
+    }
+    ForOfJ(name, _, iter, body) => {
+      collect_free(iter, bound, out)
+      bound[name] = true
+      for x in body {
+        collect_free_stmt(x, bound, out)
+      }
+    }
+    SwitchJ(disc, cases) => {
+      collect_free(disc, bound, out)
+      for (pat, body) in cases {
+        match pat {
+          Some(e) => collect_free(e, bound, out)
+          None => ()
+        }
+        for x in body {
+          collect_free_stmt(x, bound, out)
+        }
+      }
+    }
+    PostfixJ(_, target) => collect_free(target, bound, out)
+    _ => ()
+  }
+}
+
+fn external_of(name : String, lets : Array[TopLet]) -> String {
+  for l in lets {
+    if l.name == name {
+      match l.init {
+        NumJ(text) => {
+          let n = text.trim()
+          if n.contains(".") || n.contains("e") || n.contains("E") {
+            let okd = Ref(true)
+            let dv = @string.parse_double(n) catch {
+              _ => {
+                okd.val = false
+                0.0
+              }
+            }
+            if okd.val {
+              return "@TypeGpu.External::F64(\{dv.to_string()})"
+            }
+          }
+          let oki = Ref(true)
+          let iv = @string.parse_int(n) catch {
+            _ => {
+              oki.val = false
+              0
+            }
+          }
+          if oki.val {
+            return "@TypeGpu.External::I64(\{iv})"
+          }
+        }
+        BoolJ(b) => return "@TypeGpu.External::Bool(\{b.to_string()})"
+        CallJ(VarJ("vec4f"), args) if args.length() == 4 => {
+          let parts = args.map(a =>
+            match a {
+              NumJ(t) => t
+              _ => abort("gen_typegpu: non-literal vec4f component")
+            }
+          )
+          return "@TypeGpu.External::Vec4F(\{parts.join(", ")})"
+        }
+        CallJ(VarJ("vec2f"), args) if args.length() == 2 => {
+          let parts = args.map(a =>
+            match a {
+              NumJ(t) => t
+              _ => abort("gen_typegpu: non-literal vec2f component")
+            }
+          )
+          return "@TypeGpu.External::Vec2F(\{parts.join(", ")})"
+        }
+        CallJ(VarJ("vec3f"), args) if args.length() == 3 => {
+          let parts = args.map(a =>
+            match a {
+              NumJ(t) => t
+              _ => abort("gen_typegpu: non-literal vec3f component")
+            }
+          )
+          return "@TypeGpu.External::Vec3F(\{parts.join(", ")})"
+        }
+        _ => ()
+      }
+    }
+  }
+  "@TypeGpu.External::FnRef(\{esc_str(name)})"
+}
+
+fn storage_elem_of(name : String, lets : Array[TopLet]) -> String? {
+  for l in lets {
+    if l.name == name {
+      return l.storage_elem
+    }
+  }
+  None
+}
+
+async fn emit_for_file(src_path : String, out_mbt : String, out_wgsl : String) -> Unit {
+  let src = @fs.read_text(src_path)
+  let (fns, lets) = parse_file(src)
+  let b = StringBuilder()
+  b.write_string(
+    "///|\n/// Generated by `scripts/prebuild.mbtx` (gen_typegpu) — do not edit.\n\n",
+  )
+  for f in fns {
+    let bound : Map[String, Bool] = Map([])
+    for (pname, _) in f.params {
+      bound[pname] = true
+    }
+    let free : Map[String, Bool] = Map([])
+    for s in f.body {
+      collect_free_stmt(s, bound, free)
+    }
+    // Storage buffers referenced by this fn, in fixture declaration
+    // order (== binding order). Referenced storage names are emitted
+    // via the `storage=` field, not the externals map; a referenced
+    // name without a StorageArray annotation falls back to FnRef.
+    let storage_parts : Array[String] = []
+    for l in lets {
+      match l.storage_elem {
+        Some(code) =>
+          if free.contains(l.name) && !bound.contains(l.name) {
+            storage_parts.push("(\{esc_str(l.name)}, \{code})")
+          }
+        None => ()
+      }
+    }
+    let ext_parts : Array[String] = []
+    for name in free.keys() {
+      // Scalar conversion callees (u32(...), i32(...), f32(...)) are
+      // WGSL builtins handled by lowering, not captured externals.
+      if !bound.contains(name) && storage_elem_of(name, lets) is None &&
+        name != "u32" && name != "i32" && name != "f32" {
+        ext_parts.push("\{esc_str(name)}: \{external_of(name, lets)}")
+      }
+    }
+    let param_parts = f.params.map(fn(p) {
+      "{ name: \{esc_str(p.0)}, ty: \{p.1}, }"
+    })
+    let ret_code = match f.ret {
+      Some(r) => "Some(\{r})"
+      None => "None"
+    }
+    let body_code = "@TypeGpu.Stmt::Block([\{f.body.map(x => stmt_code(x)).join(", ")}])"
+    // Entry/storage args are emitted only when present, so existing
+    // @gpu registrations stay byte-identical (ci.sh freshness).
+    let entry_part = if f.entry.length() == 3 {
+      ", entry=@TypeGpu.EntryKind::Compute(\{f.entry[0]}, \{f.entry[1]}, \{f.entry[2]})"
+    } else {
+      ""
+    }
+    let storage_part = if storage_parts.is_empty() {
+      ""
+    } else {
+      ", storage=[\{storage_parts.join(", ")}]"
+    }
+    b.write_string(
+      "pub let \{stem_of(base_name(src_path))}_\{f.name}_gpu_fn : @TypeGpu.GpuFn = @TypeGpu.GpuFn::new(\{esc_str(f.name)}, params=[\{param_parts.join(", ")}], ret=\{ret_code}\{entry_part}, body=\{body_code}, externals={\{ext_parts.join(", ")}}\{storage_part})\n\n",
+    )
+  }
+  @fs.write_text(out_mbt, b.to_string())
+  // WGSL snapshot is produced by the MoonBit test harness import of the
+  // generated registrations; the generator also writes a placeholder
+  // header so standalone runs show the file was produced here.
+  @fs.write_text(out_wgsl, "// wgsl snapshots are asserted in TypeGpu snapshot tests (see fixtures_gen)\n")
+  eprintln("gen_typegpu: \{fns.length()} marked fn(s) from \{src_path} -> \{out_mbt}")
+}
+
+async fn module_root() -> String {
+  let mut dir = @env.current_dir().unwrap_or(".")
+  for _ in 0..<12 {
+    if @fs.exists(dir + "/moon.mod") {
+      let text = @fs.read_text(dir + "/moon.mod") catch { _ => "" }
+      if text.contains("opraying/typegpu") {
+        return dir
+      }
+    }
+    dir = dir + "/.."
+  }
+  @env.current_dir().unwrap_or(".")
+}
+
+async fn main {
+  let args = @env.args()
+  let root = module_root()
+  if args.length() > 1 {
+    for i in 1..<args.length() {
+      let path = args[i]
+      let base = {
+        let pcs : Array[Char] = path.iter().collect()
+        let seg = StringBuilder()
+        let mut start = 0
+        for pi in 0..<pcs.length() {
+          if pcs[pi] == '/' {
+            start = pi + 1
+          }
+        }
+        for pi in start..<pcs.length() {
+          seg.write_char(pcs[pi])
+        }
+        seg.to_string()
+      }
+      let mut dir = ""
+      {
+        let pcs2 : Array[Char] = path.iter().collect()
+        let mut last = 0
+        for pi in 0..<pcs2.length() {
+          if pcs2[pi] == '/' {
+            last = pi + 1
+          }
+        }
+        let seg2 = StringBuilder()
+        for pi in 0..<last {
+          seg2.write_char(pcs2[pi])
+        }
+        dir = seg2.to_string()
+      }
+      let stem = stem_of(base)
+      emit_for_file(path, dir + stem + ".gpu.mbt", dir + stem + ".wgsl")
+    }
+  } else {
+    let fixtures = root + "/TypeGpu/fixtures"
+    for name in @fs.readdir(fixtures) {
+      if name.has_suffix(".mbt") {
+        let stem = stem_of(name)
+        emit_for_file(
+          fixtures + "/" + name,
+          root + "/TypeGpu/fixtures_gen/" + stem + ".gpu.mbt",
+          root + "/TypeGpu/fixtures_gen/" + stem + ".wgsl",
+        )
+      }
+    }
+    println("{}")
+  }
+}
+
+fn base_name(path : String) -> String {
+  let chars : Array[Char] = path.iter().collect()
+  let seg = StringBuilder()
+  let mut start = 0
+  for pi in 0..<chars.length() {
+    if chars[pi] == '/' {
+      start = pi + 1
+    }
+  }
+  let mut i = start
+  while i < chars.length() {
+    seg.write_char(chars[i])
+    i += 1
+  }
+  seg.to_string()
+}
+
+fn stem_of(s : String) -> String {
+  let chars : Array[Char] = s.iter().collect()
+  let b = StringBuilder()
+  let mut i = 0
+  while i < chars.length() - 4 {
+    b.write_char(chars[i])
+    i += 1
+  }
+  b.to_string()
+}

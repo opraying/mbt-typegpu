@@ -1,0 +1,45 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/typegpu/TypeGpu/fixtures_gen"
+
+import {
+  "opraying/typegpu/TypeGpu",
+}
+
+// Values
+pub let break_continue_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let compute_game_of_life_life_step_gpu_fn : @TypeGpu.GpuFn
+
+pub let externals_calls_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let index_access_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let literals_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let logical_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let numeric_ops_main_gpu_fn : @TypeGpu.GpuFn
+
+pub let switch_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_array_forof_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_array_forof_g_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_externals_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_externals_g_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_index_chain_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_literals_edge_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let unary_f_gpu_fn : @TypeGpu.GpuFn
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

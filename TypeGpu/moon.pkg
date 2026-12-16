@@ -1,0 +1,6 @@
+import {
+  "opraying/webgpu/WebGPU" @gpu,
+  "moonbitlang/core/string",
+}
+
+supported_targets = "native+js"

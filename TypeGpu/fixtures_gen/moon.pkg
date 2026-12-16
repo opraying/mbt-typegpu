@@ -1,0 +1,5 @@
+import {
+  "opraying/typegpu/TypeGpu" @TypeGpu,
+}
+
+supported_targets = "native+js"

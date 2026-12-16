@@ -1,0 +1,79 @@
+///|
+/// TSRS snapshot parity tests for categories not covered by
+/// `snapshot_test.mbt`: externals with args / comptime scalars /
+/// repeated usages / computed access (`externals-calls`,
+/// `externals-multiple-usages-of-one-external`,
+/// `externals-computed-prop-access`), array literals and for-of
+/// (`tinyest-ast-array`, `tinyest-ast-for-of`), nested index /
+/// swizzle-member chains (`tinyest-ast-index-access`), and literal
+/// edges (`tinyest-ast-literals`, `tinyest-ast-unary`).
+/// `assert_tinyest` / `strip_ws` are reused from
+/// `snapshot_test.mbt` (same package).
+
+///|
+test "tsrs externals f: calls with args + comptime inlining (wgsl)" {
+  assert_eq(
+    @fixtures_gen.tsrs_externals_f_gpu_fn.to_wgsl(),
+    "fn f(a: f32) -> f32 {\n  let a1 = sin(a);\n  let b = cos((a * 2.5));\n  let c = vec3f(1.0, 2.0, 3.0).z;\n  let d = 7;\n  return ((((a1 + b) + c) + f32(d)) + 2.5);\n}\n",
+  )
+}
+
+///|
+test "tsrs externals g: repeated nested member usages + computed access" {
+  assert_tinyest(
+    @fixtures_gen.tsrs_externals_g_gpu_fn,
+    "{v:2,name:\"g\",ast:{params:[{type:\"i\",name:\"o\"}],body:[0,[[13,\"a\",[7,\"cfg\",\"multiplier\"]],[13,\"b\",[7,\"cfg\",\"zero\"]],[13,\"c\",[7,\"cfg\",\"multiplier\"]],[13,\"d\",[8,\"o\",[103,\"k\"]]],[10,[1,[1,[1,\"a\",\"+\",\"b\"],\"+\",\"c\"],\"+\",\"d\"]]]]},externals:{\"cfg\":() => cfg}}",
+  )
+  assert_eq(
+    @fixtures_gen.tsrs_externals_g_gpu_fn.to_wgsl(),
+    "fn g(o: vec2f) -> f32 {\n  let a = cfg.multiplier;\n  let b = cfg.zero;\n  let c = cfg.multiplier;\n  let d = o.k;\n  return (((a + b) + c) + d);\n}\n",
+  )
+}
+
+///|
+test "tsrs array literal (tinyest-ast-array): tinyest + wgsl" {
+  assert_tinyest(
+    @fixtures_gen.tsrs_array_forof_f_gpu_fn,
+    "{v:2,name:\"f\",ast:{params:[{type:\"i\",name:\"a\"}],body:[0,[[13,\"v\",[100,[\"a\",[5,\"2\"],[5,\"3\"]]]],[10,[1,[1,[8,\"v\",[5,\"0\"]],\"+\",[8,\"v\",[5,\"1\"]]],\"+\",[8,\"v\",[5,\"2\"]]]]]]},externals:{}}",
+  )
+  assert_eq(
+    @fixtures_gen.tsrs_array_forof_f_gpu_fn.to_wgsl(),
+    "fn f(a: f32) -> f32 {\n  let v = array<f32, 3>(a, f32(2), f32(3));\n  return ((v[0] + v[1]) + v[2]);\n}\n",
+  )
+}
+
+///|
+test "tsrs for-of (tinyest-ast-for-of): tinyest + wgsl" {
+  assert_tinyest(
+    @fixtures_gen.tsrs_array_forof_g_gpu_fn,
+    "{v:2,name:\"g\",ast:{params:[{type:\"i\",name:\"a\"}],body:[0,[[12,\"s\",[5,\"0\"]],[18,[13,\"x\"],\"a\",[0,[[2,\"s\",\"+=\",\"x\"]]]],[10,\"s\"]]]},externals:{}}",
+  )
+  assert_eq(
+    @fixtures_gen.tsrs_array_forof_g_gpu_fn.to_wgsl(),
+    "fn g(a: array<f32>) -> f32 {\n  var s = 0.0;\n  for (var _idx = 0u; _idx < arrayLength(a); _idx++) {\n    let x = a[_idx];\n    s += x;\n  }\n  return s;\n}\n",
+  )
+}
+
+///|
+test "tsrs index chain: alias + nested index + swizzles" {
+  assert_tinyest(
+    @fixtures_gen.tsrs_index_chain_f_gpu_fn,
+    "{v:2,name:\"f\",ast:{params:[{type:\"i\",name:\"a\"},{type:\"i\",name:\"i\"},{type:\"i\",name:\"o\"}],body:[0,[[13,\"p\",\"a\"],[13,\"x\",[8,\"p\",\"i\"]],[13,\"y\",[7,\"o\",\"xy\"]],[13,\"z\",[7,\"o\",\"zw\"]],[13,\"n\",[8,[8,\"a\",\"i\"],\"i\"]],[10,[1,[1,[1,\"x\",\"+\",[7,\"y\",\"x\"]],\"+\",[7,\"z\",\"y\"]],\"+\",\"n\"]]]]},externals:{}}",
+  )
+  assert_eq(
+    @fixtures_gen.tsrs_index_chain_f_gpu_fn.to_wgsl(),
+    "fn f(a: array<f32>, i: i32, o: vec4f) -> f32 {\n  let p = a;\n  let x = p[i];\n  let y = o.xy;\n  let z = o.zw;\n  let n = a[i][i];\n  return (((x + y.x) + z.y) + n);\n}\n",
+  )
+}
+
+///|
+test "tsrs literals edge: negative + hex + negative exponent" {
+  assert_tinyest(
+    @fixtures_gen.tsrs_literals_edge_f_gpu_fn,
+    "{v:2,name:\"f\",ast:{params:[],body:[0,[[13,\"a\",[4,\"-\",[5,\"1\"]]],[13,\"b\",[4,\"-\",[5,\"1.5\"]]],[13,\"c\",[5,\"255\"]],[13,\"d\",[5,\"0.02\"]],[13,\"e\",[4,\"-\",[5,\"16\"]]],[10,[1,[1,[1,[1,\"a\",\"+\",\"b\"],\"+\",\"c\"],\"+\",\"d\"],\"+\",\"e\"]]]]},externals:{}}",
+  )
+  assert_eq(
+    @fixtures_gen.tsrs_literals_edge_f_gpu_fn.to_wgsl(),
+    "fn f() -> f32 {\n  let a = -(1);\n  let b = -(1.5);\n  let c = 255;\n  let d = 0.02;\n  let e = -(16);\n  return ((((f32(a) + b) + f32(c)) + d) + f32(e));\n}\n",
+  )
+}

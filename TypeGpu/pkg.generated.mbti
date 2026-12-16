@@ -1,0 +1,223 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/typegpu/TypeGpu"
+
+import {
+  "moonbitlang/core/debug",
+  "opraying/webgpu/WebGPU",
+}
+
+// Values
+pub fn all_builtins() -> Array[BuiltinSig]
+
+pub fn buffer_bytes(Layout, Value, space? : AddressSpace) -> Bytes
+
+pub fn buffer_size(Layout, space? : AddressSpace) -> Int32
+
+pub fn builtin_sig(String) -> BuiltinSig?
+
+pub fn create_storage_buffer(@WebGPU.GpuDevice, Layout, Value, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
+
+pub fn create_uniform_buffer(@WebGPU.GpuDevice, Layout, Value, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
+
+pub fn declare_bind_group(@WebGPU.GpuDevice, Array[(UInt32, DeclaredBinding)], visibility? : UInt32, label? : String) -> (@WebGPU.GpuBindGroupLayout, @WebGPU.GpuBindGroup) raise @WebGPU.GpuError
+
+pub fn declare_pipeline_layout(@WebGPU.GpuDevice, Array[@WebGPU.GpuBindGroupLayout], label? : String) -> @WebGPU.GpuPipelineLayout raise @WebGPU.GpuError
+
+pub fn f32_array_layout(Int32) -> Layout
+
+pub fn field_offsets(Array[(String, Layout)], AddressSpace) -> Array[Int32]
+
+pub fn is_constructor_name(String) -> Bool
+
+pub fn lower_module(Array[GpuFn]) -> String
+
+pub fn normalize_number(String) -> String
+
+pub fn pack(Layout, Value, space? : AddressSpace) -> Bytes
+
+pub fn size_of(Layout, AddressSpace) -> Int32
+
+pub fn uniform_struct_wgsl(String, Layout) -> String
+
+pub fn update_buffer(@WebGPU.GpuBuffer, Layout, Value, space? : AddressSpace) -> Unit raise @WebGPU.GpuError
+
+pub fn wgsl_builtin_name(String) -> String?
+
+pub fn wgsl_method_name(String) -> String?
+
+pub fn wgsl_struct(Layout) -> String
+
+pub fn wgsl_type(Layout) -> String
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum AddressSpace {
+  Uniform
+  Storage
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum BinOp {
+  Add
+  Sub
+  Mul
+  Div
+  Mod
+  Eq
+  NotEq
+  Lt
+  LtEq
+  Gt
+  GtEq
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct BuiltinSig {
+  name : String
+  wgsl : String
+  ret : WgslType
+  params : Array[WgslType]
+}
+
+pub(all) enum DeclaredBinding {
+  UniformBuffer(@WebGPU.GpuBuffer, Layout)
+  StorageBuffer(@WebGPU.GpuBuffer, Layout)
+  TextureView(@WebGPU.GpuTextureView)
+  Sampler(@WebGPU.GpuSampler)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum EntryKind {
+  Vertex
+  Fragment
+  Compute(Int32, Int32, Int32)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Expr {
+  Num(String)
+  Bool(Bool)
+  Null
+  Str(String)
+  Var(String)
+  Bin(BinOp, Expr, Expr)
+  Log(LogOp, Expr, Expr)
+  Un(UnOp, Expr)
+  Ternary(Expr, Expr, Expr)
+  Index(Expr, Expr)
+  Member(Expr, String)
+  Call(String, Array[Expr])
+  ArrayLit(Array[Expr])
+  ObjectLit(Array[(String, Expr)])
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum External {
+  F64(Double)
+  I64(Int64)
+  Bool(Bool)
+  Vec2F(Double, Double)
+  Vec3F(Double, Double, Double)
+  Vec4F(Double, Double, Double, Double)
+  FnRef(String)
+}
+
+pub struct GpuFn {
+  name : String
+  params : Array[Param]
+  ret : WgslType?
+  entry : EntryKind
+  body : Stmt
+  externals : Map[String, External]
+  storage : Array[(String, WgslType)]
+}
+pub fn GpuFn::new(String, params? : Array[Param], ret? : WgslType?, entry? : EntryKind, body~ : Stmt, externals? : Map[String, External], storage? : Array[(String, WgslType)]) -> Self
+pub fn GpuFn::to_tinyest(Self) -> String
+pub fn GpuFn::to_wgsl(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Layout {
+  F32
+  I32
+  U32
+  Bool
+  Vec2f
+  Vec3f
+  Vec4f
+  Mat4f
+  ArrayOf(Layout, Int32)
+  StructOf(String, Array[(String, Layout)])
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum LogOp {
+  And
+  Or
+  Coalesce
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Param {
+  name : String
+  ty : WgslType
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Stmt {
+  Block(Array[Stmt])
+  Let(String, Bool, Expr)
+  Assign(Expr, String, Expr)
+  ExprStmt(Expr)
+  Return(Expr?)
+  If(Expr, Stmt, Stmt?)
+  For(Stmt, Expr, Stmt, Stmt)
+  ForOf(String, Bool, Expr, Stmt)
+  Break
+  Continue
+  Switch(Expr, Array[(Expr?, Stmt)])
+  Postfix(String, Expr)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum UnOp {
+  Neg
+  Not
+  BitNot
+  Plus
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Value {
+  ScalarF(Double)
+  ScalarI(Int64)
+  ScalarU(UInt32)
+  ScalarB(Bool)
+  VecOf(Array[Double])
+  FieldsOf(Array[Value])
+  ElemsOf(Array[Value])
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum WgslType {
+  F32
+  I32
+  U32
+  Bool
+  Vec2f
+  Vec3f
+  Vec4f
+  Mat4f
+  ArrayOf(WgslType)
+  Vec2u
+  Vec3u
+  Vec4u
+  Vec2i
+  Vec3i
+  Vec4i
+}
+
+// Type aliases
+
+// Traits

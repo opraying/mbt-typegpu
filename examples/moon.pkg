@@ -1,0 +1,6 @@
+import {
+  "opraying/typegpu/TypeGpu" @TypeGpu,
+  "moonbitlang/core/math" @libm,
+}
+
+supported_targets = "native+js"
