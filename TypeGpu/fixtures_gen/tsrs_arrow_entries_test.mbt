@@ -9,8 +9,7 @@
 ///|
 test "tsrs arrow add_scaled (no explicit ret): tinyest + wgsl" {
   assert_tinyest(
-    @fixtures_gen.tsrs_arrow_add_scaled_gpu_fn,
-    "{v:2,name:\"add_scaled\",ast:{params:[{type:\"i\",name:\"a\"},{type:\"i\",name:\"b\"}],body:[0,[[13,\"s\",[1,\"a\",\"+\",\"b\"]],[10,[1,\"s\",\"*\",[5,\"2\"]]]]]},externals:{}}",
+    @fixtures_gen.tsrs_arrow_add_scaled_gpu_fn, "{v:2,name:\"add_scaled\",ast:{params:[{type:\"i\",name:\"a\"},{type:\"i\",name:\"b\"}],body:[0,[[13,\"s\",[1,\"a\",\"+\",\"b\"]],[10,[1,\"s\",\"*\",[5,\"2\"]]]]]},externals:{}}",
   )
   assert_eq(
     @fixtures_gen.tsrs_arrow_add_scaled_gpu_fn.to_wgsl(),
@@ -21,8 +20,7 @@ test "tsrs arrow add_scaled (no explicit ret): tinyest + wgsl" {
 ///|
 test "tsrs arrow halve (explicit -> Float ret): tinyest + wgsl" {
   assert_tinyest(
-    @fixtures_gen.tsrs_arrow_halve_gpu_fn,
-    "{v:2,name:\"halve\",ast:{params:[{type:\"i\",name:\"a\"}],body:[0,[[10,[1,\"a\",\"/\",[5,\"2\"]]]]]},externals:{}}",
+    @fixtures_gen.tsrs_arrow_halve_gpu_fn, "{v:2,name:\"halve\",ast:{params:[{type:\"i\",name:\"a\"}],body:[0,[[10,[1,\"a\",\"/\",[5,\"2\"]]]]]},externals:{}}",
   )
   assert_eq(
     @fixtures_gen.tsrs_arrow_halve_gpu_fn.to_wgsl(),
@@ -33,8 +31,7 @@ test "tsrs arrow halve (explicit -> Float ret): tinyest + wgsl" {
 ///|
 test "tsrs arrow control_scale (plain fn control): tinyest + wgsl" {
   assert_tinyest(
-    @fixtures_gen.tsrs_arrow_control_scale_gpu_fn,
-    "{v:2,name:\"control_scale\",ast:{params:[{type:\"i\",name:\"a\"}],body:[0,[[10,[1,\"a\",\"*\",[5,\"3\"]]]]]},externals:{}}",
+    @fixtures_gen.tsrs_arrow_control_scale_gpu_fn, "{v:2,name:\"control_scale\",ast:{params:[{type:\"i\",name:\"a\"}],body:[0,[[10,[1,\"a\",\"*\",[5,\"3\"]]]]]},externals:{}}",
   )
   assert_eq(
     @fixtures_gen.tsrs_arrow_control_scale_gpu_fn.to_wgsl(),
@@ -49,8 +46,7 @@ test "tsrs entries vs_main (@vertex): entry kind + tinyest + wgsl" {
     @TypeGpu.EntryKind::Vertex,
   )
   assert_tinyest(
-    @fixtures_gen.tsrs_entries_vs_main_gpu_fn,
-    "{v:2,name:\"vs_main\",ast:{params:[{type:\"i\",name:\"pos\"}],body:[0,[[10,[6,\"vec4f\",[[7,\"pos\",\"x\"],[7,\"pos\",\"y\"],[7,\"pos\",\"z\"],[5,\"1\"]]]]]]},externals:{\"vec4f\":() => vec4f},entry:\"vertex\"}",
+    @fixtures_gen.tsrs_entries_vs_main_gpu_fn, "{v:2,name:\"vs_main\",ast:{params:[{type:\"i\",name:\"pos\"}],body:[0,[[10,[6,\"vec4f\",[[7,\"pos\",\"x\"],[7,\"pos\",\"y\"],[7,\"pos\",\"z\"],[5,\"1\"]]]]]]},externals:{\"vec4f\":() => vec4f},entry:\"vertex\"}",
   )
   assert_eq(
     @fixtures_gen.tsrs_entries_vs_main_gpu_fn.to_wgsl(),
@@ -65,8 +61,7 @@ test "tsrs entries fs_main (@fragment): entry kind + tinyest + wgsl" {
     @TypeGpu.EntryKind::Fragment,
   )
   assert_tinyest(
-    @fixtures_gen.tsrs_entries_fs_main_gpu_fn,
-    "{v:2,name:\"fs_main\",ast:{params:[{type:\"i\",name:\"color\"}],body:[0,[[13,\"r\",[1,[7,\"color\",\"x\"],\"+\",[7,\"color\",\"y\"]]],[10,[6,\"vec4f\",[\"r\",[7,\"color\",\"z\"],[7,\"color\",\"w\"],[5,\"1\"]]]]]]},externals:{\"vec4f\":() => vec4f}}",
+    @fixtures_gen.tsrs_entries_fs_main_gpu_fn, "{v:2,name:\"fs_main\",ast:{params:[{type:\"i\",name:\"color\"}],body:[0,[[13,\"r\",[1,[7,\"color\",\"x\"],\"+\",[7,\"color\",\"y\"]]],[10,[6,\"vec4f\",[\"r\",[7,\"color\",\"z\"],[7,\"color\",\"w\"],[5,\"1\"]]]]]]},externals:{\"vec4f\":() => vec4f}}",
   )
   assert_eq(
     @fixtures_gen.tsrs_entries_fs_main_gpu_fn.to_wgsl(),

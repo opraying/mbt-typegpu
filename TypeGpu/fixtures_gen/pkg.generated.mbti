@@ -44,6 +44,8 @@ pub let tsrs_attrs_attrs_vs_main_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_coalesce_f_gpu_fn : @TypeGpu.GpuFn
 
+pub let tsrs_computed_ext_computed_gpu_fn : @TypeGpu.GpuFn
+
 pub let tsrs_entries_fs_main_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_entries_vs_main_gpu_fn : @TypeGpu.GpuFn
@@ -52,13 +54,25 @@ pub let tsrs_externals_f_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_externals_g_gpu_fn : @TypeGpu.GpuFn
 
+pub let tsrs_index_access_f_gpu_fn : @TypeGpu.GpuFn
+
 pub let tsrs_index_chain_f_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_literals_edge_f_gpu_fn : @TypeGpu.GpuFn
 
+pub let tsrs_logical_coalesce_f_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_method_geo_geo_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_method_geo_multi_gpu_fn : @TypeGpu.GpuFn
+
 pub let tsrs_object_f_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_object_g_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_sibling_helper_gpu_fn : @TypeGpu.GpuFn
+
+pub let tsrs_sibling_main_fn_gpu_fn : @TypeGpu.GpuFn
 
 pub let tsrs_types_atomic_add_gpu_fn : @TypeGpu.GpuFn
 

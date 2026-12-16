@@ -28,19 +28,15 @@ fn strip_ws(s : String) -> String {
 
 ///|
 fn assert_tinyest(f : @TypeGpu.GpuFn, expected : String) -> Unit {
-  try {
-    assert_eq(strip_ws(f.to_tinyest()), strip_ws(expected))
-  } catch {
+  assert_eq(strip_ws(f.to_tinyest()), strip_ws(expected)) catch {
     err => abort(err.to_string())
   }
 }
 
-
 ///|
 test "snapshot logical: tinyest + wgsl" {
   assert_tinyest(
-    @fixtures_gen.logical_f_gpu_fn,
-    "{v:2,name:\"f\",ast:{params:[{type:\"i\",name:\"a\"},{type:\"i\",name:\"b\"},{type:\"i\",name:\"c\"}],body:[0,[[10,[3,[3,\"a\",\"&&\",\"b\"],\"||\",\"c\"]]]]},externals:{}}",
+    @fixtures_gen.logical_f_gpu_fn, "{v:2,name:\"f\",ast:{params:[{type:\"i\",name:\"a\"},{type:\"i\",name:\"b\"},{type:\"i\",name:\"c\"}],body:[0,[[10,[3,[3,\"a\",\"&&\",\"b\"],\"||\",\"c\"]]]]},externals:{}}",
   )
   assert_eq(
     @fixtures_gen.logical_f_gpu_fn.to_wgsl(),
@@ -51,8 +47,7 @@ test "snapshot logical: tinyest + wgsl" {
 ///|
 test "snapshot unary: tinyest + wgsl" {
   assert_tinyest(
-    @fixtures_gen.unary_f_gpu_fn,
-    "{v:2,name:\"f\",ast:{params:[{type:\"i\",name:\"a\"},{type:\"i\",name:\"b\"}],body:[0,[[13,\"x\",[4,\"-\",\"a\"]],[13,\"y\",[4,\"!\",\"b\"]],[13,\"z\",[4,\"~\",\"a\"]],[13,\"w\",[4,\"+\",\"a\"]],[10,[1,[1,[1,\"x\",\"+\",[105,\"y\",[5,\"1\"],[5,\"0\"]]],\"+\",\"z\"],\"+\",\"w\"]]]]},externals:{}}",
+    @fixtures_gen.unary_f_gpu_fn, "{v:2,name:\"f\",ast:{params:[{type:\"i\",name:\"a\"},{type:\"i\",name:\"b\"}],body:[0,[[13,\"x\",[4,\"-\",\"a\"]],[13,\"y\",[4,\"!\",\"b\"]],[13,\"z\",[4,\"~\",\"a\"]],[13,\"w\",[4,\"+\",\"a\"]],[10,[1,[1,[1,\"x\",\"+\",[105,\"y\",[5,\"1\"],[5,\"0\"]]],\"+\",\"z\"],\"+\",\"w\"]]]]},externals:{}}",
   )
   assert_eq(
     @fixtures_gen.unary_f_gpu_fn.to_wgsl(),
@@ -63,8 +58,7 @@ test "snapshot unary: tinyest + wgsl" {
 ///|
 test "snapshot literals: tinyest + wgsl" {
   assert_tinyest(
-    @fixtures_gen.literals_f_gpu_fn,
-    "{v:2,name:\"f\",ast:{params:[],body:[0,[[13,\"a\",[5,\"1\"]],[13,\"b\",[5,\"1.5\"]],[13,\"c\",[5,\"16\"]],[13,\"d\",[5,\"1000\"]],[13,\"e\",true],[13,\"g\",false],[13,\"h\",[106]],[10,[1,[1,[1,\"a\",\"+\",\"b\"],\"+\",\"c\"],\"+\",\"d\"]]]]},externals:{}}",
+    @fixtures_gen.literals_f_gpu_fn, "{v:2,name:\"f\",ast:{params:[],body:[0,[[13,\"a\",[5,\"1\"]],[13,\"b\",[5,\"1.5\"]],[13,\"c\",[5,\"16\"]],[13,\"d\",[5,\"1000\"]],[13,\"e\",true],[13,\"g\",false],[13,\"h\",[106]],[10,[1,[1,[1,\"a\",\"+\",\"b\"],\"+\",\"c\"],\"+\",\"d\"]]]]},externals:{}}",
   )
   assert_eq(
     @fixtures_gen.literals_f_gpu_fn.to_wgsl(),
@@ -115,16 +109,13 @@ test "snapshot externals_calls: wgsl" {
 ///|
 test "snapshot break_continue: tinyest" {
   assert_tinyest(
-    @fixtures_gen.break_continue_f_gpu_fn,
-    "{v:2,name:\"f\",ast:{params:[{type:\"i\",name:\"a\"}],body:[0,[[12,\"s\",[5,\"0\"]],[14,[12,\"i\",[5,\"0\"]],[1,\"i\",\"<\",\"a\"],[102,\"++\",\"i\"],[0,[[11,[1,\"i\",\"===\",[5,\"2\"]],[0,[[16]]]],[11,[1,\"i\",\"===\",[5,\"5\"]],[0,[[17]]]],[2,\"s\",\"+=\",\"i\"]]]],[10,\"s\"]]]},externals:{}}",
+    @fixtures_gen.break_continue_f_gpu_fn, "{v:2,name:\"f\",ast:{params:[{type:\"i\",name:\"a\"}],body:[0,[[12,\"s\",[5,\"0\"]],[14,[12,\"i\",[5,\"0\"]],[1,\"i\",\"<\",\"a\"],[102,\"++\",\"i\"],[0,[[11,[1,\"i\",\"===\",[5,\"2\"]],[0,[[16]]]],[11,[1,\"i\",\"===\",[5,\"5\"]],[0,[[17]]]],[2,\"s\",\"+=\",\"i\"]]]],[10,\"s\"]]]},externals:{}}",
   )
 }
 
 ///|
 test "snapshot switch: tinyest" {
   assert_tinyest(
-    @fixtures_gen.switch_f_gpu_fn,
-    "{v:2,name:\"f\",ast:{params:[{type:\"i\",name:\"a\"}],body:[0,[[19,\"a\",[[[5,\"1\"],[[10,[5,\"10\"]]]],[[5,\"2\"],[[10,[5,\"20\"]]]],[null,[[10,[5,\"0\"]]]]]]]]},externals:{}}",
+    @fixtures_gen.switch_f_gpu_fn, "{v:2,name:\"f\",ast:{params:[{type:\"i\",name:\"a\"}],body:[0,[[19,\"a\",[[[5,\"1\"],[[10,[5,\"10\"]]]],[[5,\"2\"],[[10,[5,\"20\"]]]],[null,[[10,[5,\"0\"]]]]]]]]},externals:{}}",
   )
 }
-

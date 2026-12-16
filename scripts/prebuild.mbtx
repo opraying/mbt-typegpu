@@ -780,7 +780,17 @@ fn Parser::parse_primary(self : Parser) -> ExprJ {
             }
           TernaryJ(cond, pick(then_block), pick(else_block))
         }
-        _ => VarJ(name)
+        _ =>
+          if is_upper_ident(name) && self.at_sym("{") {
+            abort(
+              "gen_typegpu: named record construction `" + name +
+              " { ... }` at line \{self.line()} is not supported; " +
+              "use an object literal `{ field: value }` for entry " +
+              "returns, or a plain constructor call (see docs/TSRS_PARITY.md)",
+            )
+          } else {
+            VarJ(name)
+          }
       }
     Sym("(") => {
       let e = self.parse_expr(0)
@@ -1405,11 +1415,22 @@ fn entry_at(
   None
 }
 
+fn is_upper_ident(name : String) -> Bool {
+  let cs : Array[Char] = name.iter().collect()
+  cs.length() > 0 && cs[0] >= 'A' && cs[0] <= 'Z'
+}
+
+///|
 fn callee_name(e : ExprJ) -> String {
   match e {
     VarJ(name) => name
     MemberJ(obj, prop) => callee_name(obj) + "." + prop
-    _ => abort("gen_typegpu: unsupported callee expression")
+    _ =>
+      abort(
+        "gen_typegpu: unsupported callee expression (method chains on " +
+        "call results, e.g. `x.abs().ceil()`, are not supported; bind " +
+        "the receiver first: `let t = x.abs()` then `t.ceil()`)",
+      )
   }
 }
 
