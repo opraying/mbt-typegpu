@@ -1,0 +1,264 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/typegpu/Shaders/Kit"
+
+import {
+  "moonbitlang/core/debug",
+  "opraying/typegpu/TypeGpu",
+  "opraying/webgpu/WebGPU",
+}
+
+// Values
+pub fn aa_mask_fn() -> @TypeGpu.GpuFn
+
+pub fn aa_step_fn() -> @TypeGpu.GpuFn
+
+pub fn adjust_brightness_contrast_fn() -> @TypeGpu.GpuFn
+
+pub fn adjust_exposure_fn() -> @TypeGpu.GpuFn
+
+pub fn all_fns() -> Array[@TypeGpu.GpuFn]
+
+pub fn apply_inverse_uv_transform_fn() -> @TypeGpu.GpuFn
+
+pub fn apply_rect_clip_mask_fn() -> @TypeGpu.GpuFn
+
+pub fn apply_uv_transform_fn() -> @TypeGpu.GpuFn
+
+pub fn aspect_of_fn() -> @TypeGpu.GpuFn
+
+pub fn bevel_lighting_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_color_burn_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_color_dodge_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_color_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_darken_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_difference_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_exclusion_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_fn_for(BlendMode) -> @TypeGpu.GpuFn
+
+pub fn blend_hard_light_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_hue_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_lighten_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_linear_burn_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_linear_dodge_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_luminosity_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_multiply_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_normal_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_normal_oklab_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_normal_oklch_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_overlay_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_saturation_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_screen_fn() -> @TypeGpu.GpuFn
+
+pub fn blend_soft_light_fn() -> @TypeGpu.GpuFn
+
+pub fn blur_active_half(Double, half_kernel? : Int32) -> Int32
+
+pub fn blur_h_compute_fn() -> @TypeGpu.GpuFn
+
+pub fn blur_v_compute_fn() -> @TypeGpu.GpuFn
+
+pub fn build_fixed_weights(Int32) -> Array[Double]
+
+pub fn build_truncated_weights(Double, half_kernel? : Int32) -> Array[Double]
+
+pub fn chromatic_aberration_offset_fn() -> @TypeGpu.GpuFn
+
+pub fn color_stop_layout() -> @TypeGpu.Layout
+
+pub fn crt_scanline_fn() -> @TypeGpu.GpuFn
+
+pub fn curl_noise_2d_fn() -> @TypeGpu.GpuFn
+
+pub fn default_transform() -> TransformConfig
+
+pub fn dither_bayer4_fn() -> @TypeGpu.GpuFn
+
+pub fn dither_bayer8_fn() -> @TypeGpu.GpuFn
+
+pub fn duotone_fn() -> @TypeGpu.GpuFn
+
+pub fn emboss_fn() -> @TypeGpu.GpuFn
+
+pub fn fbm_2d_fn() -> @TypeGpu.GpuFn
+
+pub fn fbm_3d_fn() -> @TypeGpu.GpuFn
+
+pub fn film_grain_fn() -> @TypeGpu.GpuFn
+
+pub fn glass_composite_fn() -> @TypeGpu.GpuFn
+
+pub fn grayscale_fn() -> @TypeGpu.GpuFn
+
+pub fn hsl_to_rgb_fn() -> @TypeGpu.GpuFn
+
+pub fn luminance_fn() -> @TypeGpu.GpuFn
+
+pub fn mask_alpha_fn() -> @TypeGpu.GpuFn
+
+pub fn mask_alpha_inverted_fn() -> @TypeGpu.GpuFn
+
+pub fn mask_fn_for(MaskType) -> @TypeGpu.GpuFn
+
+pub fn mask_luminance_fn() -> @TypeGpu.GpuFn
+
+pub fn mask_luminance_inverted_fn() -> @TypeGpu.GpuFn
+
+pub fn needs_transformation(TransformConfig) -> Bool
+
+pub fn neon_glow_fn() -> @TypeGpu.GpuFn
+
+pub fn oklab_to_oklch_fn() -> @TypeGpu.GpuFn
+
+pub fn oklch_to_oklab_fn() -> @TypeGpu.GpuFn
+
+pub fn p3_to_srgb_fn() -> @TypeGpu.GpuFn
+
+pub fn pack_stops(ArrayView[ColorStop]) -> Array[@TypeGpu.Value]
+
+pub fn rgb_to_hsl_fn() -> @TypeGpu.GpuFn
+
+pub fn sample_color_stops_fn() -> @TypeGpu.GpuFn
+
+pub fn sdf_space_uv_fn() -> @TypeGpu.GpuFn
+
+pub fn srgb_to_p3_fn() -> @TypeGpu.GpuFn
+
+pub fn thin_film_fn() -> @TypeGpu.GpuFn
+
+pub fn tile_brick_fn() -> @TypeGpu.GpuFn
+
+pub fn tile_grid_fn() -> @TypeGpu.GpuFn
+
+pub fn tile_hex_fn() -> @TypeGpu.GpuFn
+
+pub fn tonemap_agx_fn() -> @TypeGpu.GpuFn
+
+pub fn tonemap_cineon_fn() -> @TypeGpu.GpuFn
+
+pub fn tonemap_fn_for(ToneMappingMode) -> @TypeGpu.GpuFn
+
+pub fn tonemap_linear_fn() -> @TypeGpu.GpuFn
+
+pub fn tonemap_unreal_fn() -> @TypeGpu.GpuFn
+
+pub fn unpremultiply_alpha_fn() -> @TypeGpu.GpuFn
+
+pub fn viewport_coord_fn() -> @TypeGpu.GpuFn
+
+pub fn vignette_factor_fn() -> @TypeGpu.GpuFn
+
+pub fn voronoi_2d_fn() -> @TypeGpu.GpuFn
+
+pub fn wave_stack_fn() -> @TypeGpu.GpuFn
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum BlendMode {
+  Normal
+  NormalOklch
+  NormalOklab
+  Multiply
+  Screen
+  LinearDodge
+  Overlay
+  Difference
+  ColorDodge
+  Exclusion
+  Color
+  Luminosity
+  Darken
+  Lighten
+  ColorBurn
+  LinearBurn
+  SoftLight
+  HardLight
+  Hue
+  Saturation
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ColorStop {
+  position : Double
+  r : Double
+  g : Double
+  b : Double
+  a : Double
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum EdgeMode {
+  Stretch
+  Transparent
+  Mirror
+  Wrap
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum MaskType {
+  Alpha
+  AlphaInverted
+  Luminance
+  LuminanceInverted
+}
+
+pub struct SeparableBlurRunner {
+  width : Int32
+  height : Int32
+  half_kernel : Int32
+  inter_tex : @TypeGpu.TypedTexture
+  out_tex : @TypeGpu.TypedTexture
+  weights_buf : @TypeGpu.TypedBuffer
+  params_buf : @TypeGpu.TypedBuffer
+  // private fields
+}
+pub fn SeparableBlurRunner::dispose(Self) -> Unit
+pub fn SeparableBlurRunner::new(@TypeGpu.Root, Int32, Int32, half_kernel? : Int32, label? : String) -> Self raise @WebGPU.GpuError
+pub fn SeparableBlurRunner::run(Self, @TypeGpu.Root, @TypeGpu.TypedTexture, radius? : Double) -> @TypeGpu.TypedTexture raise @WebGPU.GpuError
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ToneMappingMode {
+  Linear
+  Reinhard
+  Cineon
+  Aces
+  Agx
+  Neutral
+  Hable
+  Unreal
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TransformConfig {
+  offset_x : Double
+  offset_y : Double
+  rotation : Double
+  scale : Double
+  anchor_x : Double
+  anchor_y : Double
+  edges : EdgeMode
+}
+
+// Type aliases
+
+// Traits

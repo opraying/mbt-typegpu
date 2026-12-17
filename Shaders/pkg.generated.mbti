@@ -1,0 +1,283 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/typegpu/Shaders"
+
+import {
+  "moonbitlang/core/debug",
+  "opraying/typegpu/Shaders/Kit",
+  "opraying/typegpu/TypeGpu",
+  "opraying/webgpu/WebGPU",
+}
+
+// Values
+pub fn add(ShaderExpr, ShaderExpr) -> ShaderExpr
+
+pub fn apply_easing(EasingKind, Double) -> Double
+
+pub fn apply_spring(Double, Double, Double, Double, Double, Double) -> (Double, Double)
+
+pub fn as_local(String, ShaderExpr) -> ShaderExpr
+
+pub fn build_combined_uniform_schema(ArrayView[NodeUniformSpec], system? : SystemUniformValues) -> (@TypeGpu.Layout, @TypeGpu.WgslType, @TypeGpu.Value)
+
+pub fn call(String, ArrayView[ShaderExpr]) -> ShaderExpr
+
+pub fn call_fn(@TypeGpu.GpuFn, ArrayView[ShaderExpr]) -> ShaderExpr
+
+pub fn clamp_to_texture_cap(Int32, Int32, Int32) -> (Int32, Int32)
+
+pub fn combined_uniform_layout(ArrayView[NodeUniformSpec]) -> @TypeGpu.Layout
+
+pub fn combined_uniform_wgsl_ty(ArrayView[NodeUniformSpec]) -> @TypeGpu.WgslType
+
+pub fn compose_graph(ArrayView[ShaderNode], options? : ComposeOptions) -> CompositionIR
+
+pub fn default_compose_options() -> ComposeOptions
+
+pub fn default_system_uniforms() -> SystemUniformValues
+
+pub fn derive_elapsed_time(Double, Double, Double, max_dt? : Double) -> Double
+
+pub fn div(ShaderExpr, ShaderExpr) -> ShaderExpr
+
+pub fn emit_shader_expr(ShaderExpr) -> (Array[@TypeGpu.Stmt], @TypeGpu.Expr, Array[@TypeGpu.GpuFn], Array[String], Array[SharedSamplerKind])
+
+pub fn full_screen_triangle_vs_fn(flip_y? : Bool) -> @TypeGpu.GpuFn
+
+pub fn gt(ShaderExpr, ShaderExpr) -> ShaderExpr
+
+pub fn lit_bool(Bool) -> ShaderExpr
+
+pub fn lit_f(Double) -> ShaderExpr
+
+pub fn lit_i(Int32) -> ShaderExpr
+
+pub fn lit_u(UInt32) -> ShaderExpr
+
+pub fn mul(ShaderExpr, ShaderExpr) -> ShaderExpr
+
+pub fn neg(ShaderExpr) -> ShaderExpr
+
+pub fn node_struct_key(String) -> String
+
+pub fn prop(ShaderExpr, String) -> ShaderExpr
+
+pub fn raw_expr(@TypeGpu.Expr) -> ShaderExpr
+
+pub fn sampler_binding_name(SharedSamplerKind) -> String
+
+pub fn sanitize_field_name(String) -> String
+
+pub fn sanitize_id(String) -> String
+
+pub fn sub(ShaderExpr, ShaderExpr) -> ShaderExpr
+
+pub fn sys(String) -> ShaderExpr
+
+pub fn system_uniform_layout() -> @TypeGpu.Layout
+
+pub fn system_uniform_wgsl_ty() -> @TypeGpu.WgslType
+
+pub fn tex_sample(String, SharedSamplerKind, ShaderExpr) -> ShaderExpr
+
+pub fn texture_binding_name(String) -> String
+
+pub fn uniform(String, String) -> ShaderExpr
+
+pub fn var_(String) -> ShaderExpr
+
+pub fn vec2(ShaderExpr, ShaderExpr) -> ShaderExpr
+
+pub fn vec3(ShaderExpr, ShaderExpr, ShaderExpr) -> ShaderExpr
+
+pub fn vec4(ShaderExpr, ShaderExpr, ShaderExpr, ShaderExpr) -> ShaderExpr
+
+pub fn vec4_rgb_a(ShaderExpr, ShaderExpr) -> ShaderExpr
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct ComposeOptions {
+  tone_mapping : @Kit.ToneMappingMode
+  output_srgb : Bool
+  flip_y : Bool
+  premultiply_alpha : Bool
+}
+
+pub struct CompositionIR {
+  passes : Array[PassSpec]
+  rtt_keys : Array[String]
+  structural_hash : String
+  uniform_specs : Array[NodeUniformSpec]
+  combined_uniform_ty : @TypeGpu.WgslType
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum EasingKind {
+  Linear
+  EaseIn
+  EaseOut
+  EaseInOut
+  CubicOut
+}
+
+pub(all) struct NodeFragmentCtx {
+  node_id : String
+  uv : ShaderExpr
+  child : ShaderExpr?
+  child_tex_key : String?
+  aspect : ShaderExpr
+}
+
+pub(all) struct NodeUniformSpec {
+  node_id : String
+  struct_key : String
+  fields : Array[UniformFieldSpec]
+}
+
+pub struct PassManager {
+  root : @TypeGpu.Root
+  canvas_format : @WebGPU.TextureFormat
+  rtt_format : @WebGPU.TextureFormat
+  samplers : SharedSamplers
+  // private fields
+}
+pub fn PassManager::dispose(Self) -> Unit
+pub fn PassManager::new(@TypeGpu.Root, width? : Int32, height? : Int32, canvas_format? : @WebGPU.TextureFormat, rtt_format? : @WebGPU.TextureFormat) -> Self raise @WebGPU.GpuError
+pub fn PassManager::pass_count(Self) -> Int32
+pub fn PassManager::pipeline_count(Self) -> Int32
+pub fn PassManager::render(Self, @WebGPU.GpuTextureView, clear_color? : @WebGPU.Color?) -> Unit raise @WebGPU.GpuError
+pub fn PassManager::repaint_rtt(Self) -> Unit raise @WebGPU.GpuError
+pub fn PassManager::resize(Self, Int32, Int32) -> Bool raise @WebGPU.GpuError
+pub fn PassManager::rtt_texture(Self, String) -> @TypeGpu.TypedTexture?
+pub fn PassManager::rtt_view(Self, String) -> @WebGPU.GpuTextureView?
+pub fn PassManager::set_composition(Self, CompositionIR, UniformStore, media_views? : Map[String, @WebGPU.GpuTextureView]) -> Unit raise @WebGPU.GpuError
+pub fn PassManager::texture_count(Self) -> Int32
+
+pub struct PassSpec {
+  id : String
+  target : PassTarget
+  fragment_fn : @TypeGpu.GpuFn
+  reads : Array[String]
+  samplers : Array[SharedSamplerKind]
+  wgsl_hash : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum PassTarget {
+  Rtt(String)
+  Canvas
+}
+
+pub(all) struct ShaderDef {
+  name : String
+  requires_rtt : Bool
+  requires_child : Bool
+  accepts_uv : Bool
+  uniform_fields : Array[UniformFieldSpec]
+  build_fragment : (NodeFragmentCtx) -> ShaderExpr
+}
+pub fn ShaderDef::new(String, requires_rtt? : Bool, requires_child? : Bool, accepts_uv? : Bool, uniform_fields? : ArrayView[UniformFieldSpec], build_fragment~ : (NodeFragmentCtx) -> ShaderExpr) -> Self
+
+pub struct ShaderEmitCtx {
+  preamble : Array[@TypeGpu.Stmt]
+  deps : Array[@TypeGpu.GpuFn]
+  reads : Array[String]
+  samplers : Array[SharedSamplerKind]
+  mut next_id : Int32
+  // private fields
+}
+pub fn ShaderEmitCtx::fresh_id(Self) -> Int32
+pub fn ShaderEmitCtx::fresh_local(Self, String) -> String
+pub fn ShaderEmitCtx::new() -> Self
+pub fn ShaderEmitCtx::register_dep(Self, @TypeGpu.GpuFn) -> Unit
+pub fn ShaderEmitCtx::register_read(Self, String) -> Unit
+pub fn ShaderEmitCtx::register_sampler(Self, SharedSamplerKind) -> Unit
+
+pub struct ShaderExpr {
+  // private fields
+}
+pub fn ShaderExpr::add(Self, Self) -> Self
+pub fn ShaderExpr::div(Self, Self) -> Self
+pub fn ShaderExpr::emit(Self, ShaderEmitCtx) -> @TypeGpu.Expr
+pub fn ShaderExpr::mul(Self, Self) -> Self
+pub fn ShaderExpr::prop(Self, String) -> Self
+pub fn ShaderExpr::sub(Self, Self) -> Self
+
+pub(all) struct ShaderNode {
+  id : String
+  def : ShaderDef
+  visible : Bool
+  opacity : Double
+  blend_mode : @Kit.BlendMode
+  mask_type : @Kit.MaskType?
+  transform : @Kit.TransformConfig
+  uniform_values : Map[String, @TypeGpu.Value]
+  children : Array[ShaderNode]
+}
+pub fn ShaderNode::new(String, ShaderDef, visible? : Bool, opacity? : Double, blend_mode? : @Kit.BlendMode, mask_type? : @Kit.MaskType?, transform? : @Kit.TransformConfig, uniform_values? : Map[String, @TypeGpu.Value], children? : ArrayView[Self]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SharedSamplerKind {
+  LinearClamp
+  NearestClamp
+  LinearRepeat
+  NearestRepeat
+}
+
+pub struct SharedSamplers {
+  linear_clamp : @WebGPU.GpuSampler
+  nearest_clamp : @WebGPU.GpuSampler
+  linear_repeat : @WebGPU.GpuSampler
+  nearest_repeat : @WebGPU.GpuSampler
+}
+pub fn SharedSamplers::for_kind(Self, SharedSamplerKind) -> @WebGPU.GpuSampler
+pub fn SharedSamplers::new(@TypeGpu.Root) -> Self raise @WebGPU.GpuError
+
+pub(all) struct SystemUniformValues {
+  mut time : Double
+  mut viewport_w : Double
+  mut viewport_h : Double
+  mut logical_w : Double
+  mut logical_h : Double
+  mut aspect : Double
+  mut pointer_x : Double
+  mut pointer_y : Double
+  mut pointer_active : Double
+}
+pub fn SystemUniformValues::to_value(Self) -> @TypeGpu.Value
+
+pub(all) struct UniformFieldSpec {
+  name : String
+  ty : UniformFieldType
+  default_value : @TypeGpu.Value
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum UniformFieldType {
+  F32
+  Vec2f
+  Vec3f
+  Vec4f
+}
+pub fn UniformFieldType::default_value(Self) -> @TypeGpu.Value
+pub fn UniformFieldType::to_layout(Self) -> @TypeGpu.Layout
+pub fn UniformFieldType::to_wgsl(Self) -> @TypeGpu.WgslType
+
+pub struct UniformStore {
+  layout : @TypeGpu.Layout
+  wgsl_ty : @TypeGpu.WgslType
+  buffer : @TypeGpu.TypedBuffer
+  // private fields
+}
+pub fn UniformStore::as_binding(Self) -> @WebGPU.BindingResource
+pub fn UniformStore::flush(Self) -> Unit raise @WebGPU.GpuError
+pub fn UniformStore::is_dirty(Self) -> Bool
+pub fn UniformStore::new(@TypeGpu.Root, ArrayView[NodeUniformSpec], initial_system? : SystemUniformValues, label? : String) -> Self raise @WebGPU.GpuError
+pub fn UniformStore::set_field(Self, String, String, @TypeGpu.Value) -> Unit
+pub fn UniformStore::set_system(Self, SystemUniformValues) -> Unit
+pub fn UniformStore::system(Self) -> SystemUniformValues
+
+// Type aliases
+
+// Traits

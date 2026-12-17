@@ -1,0 +1,10 @@
+import {
+  "moonbitlang/core/math",
+  "opraying/typegpu/Noise",
+  "opraying/typegpu/Sdf",
+  "opraying/typegpu/Shaders",
+  "opraying/typegpu/Shaders/Kit" @kit,
+  "opraying/typegpu/TypeGpu",
+}
+
+supported_targets = "native+js"

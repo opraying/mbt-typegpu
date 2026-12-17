@@ -111,7 +111,7 @@ if [[ ! -f "${STAGE}/Prelude/prelude.mbt" ]]; then
   echo "error: staged SDK missing required Prelude/prelude.mbt" >&2
   exit 1
 fi
-for eco_req in Color/color.mbt Sdf/sdf.mbt Sdf/jump_flood.mbt Noise/noise.mbt Geometry/geometry.mbt; do
+for eco_req in Color/color.mbt Sdf/sdf.mbt Sdf/jump_flood.mbt Noise/noise.mbt Geometry/geometry.mbt Shaders/Kit/blend.mbt Shaders/composer.mbt Shaders/Effects/registry.mbt; do
   if [[ ! -f "${STAGE}/${eco_req}" ]]; then
     echo "error: staged SDK missing required ${eco_req}" >&2
     exit 1
@@ -137,7 +137,7 @@ if [[ "${DO_CHECK}" -eq 1 ]]; then
   (
     cd "${STAGE}"
     unset MOON_WORK
-    moon check --deny-warn --target native TypeGpu Prelude Color Sdf Noise Geometry
-    moon check --deny-warn --target js TypeGpu Prelude Color Sdf Noise Geometry
+    moon check --deny-warn --target native TypeGpu Prelude Color Sdf Noise Geometry Shaders/Kit Shaders Shaders/Effects
+    moon check --deny-warn --target js TypeGpu Prelude Color Sdf Noise Geometry Shaders/Kit Shaders Shaders/Effects
   )
 fi

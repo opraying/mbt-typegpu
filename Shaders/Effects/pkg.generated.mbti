@@ -1,0 +1,141 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/typegpu/Shaders/Effects"
+
+import {
+  "moonbitlang/core/debug",
+  "opraying/typegpu/Shaders",
+  "opraying/typegpu/Shaders/Kit",
+}
+
+// Values
+pub fn all_effects() -> Array[EffectEntry]
+
+pub fn all_generator_defs() -> Array[@Shaders.ShaderDef]
+
+pub fn aurora_def() -> @Shaders.ShaderDef
+
+pub fn aurora_node(String, color_a? : ArrayView[Double], color_b? : ArrayView[Double], color_c? : ArrayView[Double], speed? : Double, intensity? : Double, curtain_count? : Double, visible? : Bool, opacity? : Double, blend_mode? : @Kit.BlendMode, mask_type? : @Kit.MaskType?, transform? : @Kit.TransformConfig, children? : ArrayView[@Shaders.ShaderNode]) -> @Shaders.ShaderNode
+
+pub fn blur_def() -> @Shaders.ShaderDef
+
+pub fn brightness_contrast_def() -> @Shaders.ShaderDef
+
+pub fn checkerboard_def() -> @Shaders.ShaderDef
+
+pub fn checkerboard_node(String, scale? : Double, color_a? : ArrayView[Double], color_b? : ArrayView[Double], visible? : Bool, opacity? : Double, blend_mode? : @Kit.BlendMode, mask_type? : @Kit.MaskType?, transform? : @Kit.TransformConfig, children? : ArrayView[@Shaders.ShaderNode]) -> @Shaders.ShaderNode
+
+pub fn chromatic_aberration_def() -> @Shaders.ShaderDef
+
+pub fn color_wheel_def() -> @Shaders.ShaderDef
+
+pub fn color_wheel_node(String, center? : ArrayView[Double], radius? : Double, rotation? : Double, visible? : Bool, opacity? : Double, blend_mode? : @Kit.BlendMode, mask_type? : @Kit.MaskType?, transform? : @Kit.TransformConfig, children? : ArrayView[@Shaders.ShaderNode]) -> @Shaders.ShaderNode
+
+pub fn conic_gradient_def() -> @Shaders.ShaderDef
+
+pub fn conic_gradient_node(String, center? : ArrayView[Double], angle? : Double, color_a? : ArrayView[Double], color_b? : ArrayView[Double], color_c? : ArrayView[Double], visible? : Bool, opacity? : Double, blend_mode? : @Kit.BlendMode, mask_type? : @Kit.MaskType?, transform? : @Kit.TransformConfig, children? : ArrayView[@Shaders.ShaderNode]) -> @Shaders.ShaderNode
+
+pub fn contour_lines_def() -> @Shaders.ShaderDef
+
+pub fn contour_lines_node(String, scale? : Double, levels? : Double, line_width? : Double, fg_color? : ArrayView[Double], bg_color? : ArrayView[Double], visible? : Bool, opacity? : Double, blend_mode? : @Kit.BlendMode, mask_type? : @Kit.MaskType?, transform? : @Kit.TransformConfig, children? : ArrayView[@Shaders.ShaderNode]) -> @Shaders.ShaderNode
+
+pub fn crt_screen_def() -> @Shaders.ShaderDef
+
+pub fn diamond_gradient_def() -> @Shaders.ShaderDef
+
+pub fn diamond_gradient_node(String, center? : ArrayView[Double], scale? : Double, color_a? : ArrayView[Double], color_b? : ArrayView[Double], visible? : Bool, opacity? : Double, blend_mode? : @Kit.BlendMode, mask_type? : @Kit.MaskType?, transform? : @Kit.TransformConfig, children? : ArrayView[@Shaders.ShaderNode]) -> @Shaders.ShaderNode
+
+pub fn dither_def(use_bayer8? : Bool) -> @Shaders.ShaderDef
+
+pub fn dot_grid_def() -> @Shaders.ShaderDef
+
+pub fn dot_grid_node(String, scale? : Double, dot_radius? : Double, fg_color? : ArrayView[Double], bg_color? : ArrayView[Double], visible? : Bool, opacity? : Double, blend_mode? : @Kit.BlendMode, mask_type? : @Kit.MaskType?, transform? : @Kit.TransformConfig, children? : ArrayView[@Shaders.ShaderNode]) -> @Shaders.ShaderNode
+
+pub fn drop_shadow_def() -> @Shaders.ShaderDef
+
+pub fn duotone_def() -> @Shaders.ShaderDef
+
+pub fn effect_names() -> Array[String]
+
+pub fn effects_by_category(EffectCategory) -> Array[EffectEntry]
+
+pub fn film_grain_def() -> @Shaders.ShaderDef
+
+pub fn find_effect(String) -> EffectEntry?
+
+pub fn flowing_gradient_def() -> @Shaders.ShaderDef
+
+pub fn flowing_gradient_node(String, angle? : Double, speed? : Double, scale? : Double, color_a? : ArrayView[Double], color_b? : ArrayView[Double], color_c? : ArrayView[Double], visible? : Bool, opacity? : Double, blend_mode? : @Kit.BlendMode, mask_type? : @Kit.MaskType?, transform? : @Kit.TransformConfig, children? : ArrayView[@Shaders.ShaderNode]) -> @Shaders.ShaderNode
+
+pub fn fluted_glass_def() -> @Shaders.ShaderDef
+
+pub fn fractal_noise_def() -> @Shaders.ShaderDef
+
+pub fn fractal_noise_node(String, scale? : Double, speed? : Double, contrast? : Double, color_a? : ArrayView[Double], color_b? : ArrayView[Double], visible? : Bool, opacity? : Double, blend_mode? : @Kit.BlendMode, mask_type? : @Kit.MaskType?, transform? : @Kit.TransformConfig, children? : ArrayView[@Shaders.ShaderNode]) -> @Shaders.ShaderNode
+
+pub fn frost_def() -> @Shaders.ShaderDef
+
+pub fn glass_def() -> @Shaders.ShaderDef
+
+pub fn glow_def() -> @Shaders.ShaderDef
+
+pub fn godrays_def() -> @Shaders.ShaderDef
+
+pub fn goo_def() -> @Shaders.ShaderDef
+
+pub fn mesh_gradient_def() -> @Shaders.ShaderDef
+
+pub fn mesh_gradient_node(String, color_a? : ArrayView[Double], color_b? : ArrayView[Double], color_c? : ArrayView[Double], color_d? : ArrayView[Double], speed? : Double, warp? : Double, visible? : Bool, opacity? : Double, blend_mode? : @Kit.BlendMode, mask_type? : @Kit.MaskType?, transform? : @Kit.TransformConfig, children? : ArrayView[@Shaders.ShaderNode]) -> @Shaders.ShaderNode
+
+pub fn plasma_noise_def() -> @Shaders.ShaderDef
+
+pub fn plasma_noise_node(String, scale? : Double, speed? : Double, intensity? : Double, color_a? : ArrayView[Double], color_b? : ArrayView[Double], visible? : Bool, opacity? : Double, blend_mode? : @Kit.BlendMode, mask_type? : @Kit.MaskType?, transform? : @Kit.TransformConfig, children? : ArrayView[@Shaders.ShaderNode]) -> @Shaders.ShaderNode
+
+pub fn sdf_shape_def(kind? : SdfShapeKind) -> @Shaders.ShaderDef
+
+pub fn vignette_def() -> @Shaders.ShaderDef
+
+pub fn voronoi_cells_def() -> @Shaders.ShaderDef
+
+pub fn voronoi_cells_node(String, scale? : Double, jitter? : Double, speed? : Double, color_a? : ArrayView[Double], color_b? : ArrayView[Double], visible? : Bool, opacity? : Double, blend_mode? : @Kit.BlendMode, mask_type? : @Kit.MaskType?, transform? : @Kit.TransformConfig, children? : ArrayView[@Shaders.ShaderNode]) -> @Shaders.ShaderNode
+
+pub fn wipe_transition_def(kind? : WipeKind) -> @Shaders.ShaderDef
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum EffectCategory {
+  Generators
+  Lighting
+  Glass
+  Shapes
+  Filters
+  Transitions
+}
+
+pub(all) struct EffectEntry {
+  name : String
+  category : EffectCategory
+  def : () -> @Shaders.ShaderDef
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SdfShapeKind {
+  Circle
+  RoundedBox
+  Arc
+  Hexagon
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum WipeKind {
+  Linear
+  Radial
+  Diamond
+  Checker
+  BlockDissolve
+}
+
+// Type aliases
+
+// Traits

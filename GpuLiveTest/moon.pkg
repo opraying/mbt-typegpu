@@ -9,6 +9,9 @@ import {
 import {
   "opraying/typegpu/Color",
   "opraying/typegpu/Sdf",
+  "opraying/typegpu/Shaders",
+  "opraying/typegpu/Shaders/Effects",
+  "opraying/typegpu/Shaders/Kit" @shaders_kit,
 } for "test"
 
 supported_targets = "native"

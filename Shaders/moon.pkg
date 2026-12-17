@@ -1,0 +1,9 @@
+import {
+  "moonbitlang/core/math",
+  "opraying/typegpu/Color",
+  "opraying/typegpu/Shaders/Kit" @kit,
+  "opraying/typegpu/TypeGpu",
+  "opraying/webgpu/WebGPU" @gpu,
+}
+
+supported_targets = "native+js"

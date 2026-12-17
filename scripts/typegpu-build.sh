@@ -32,7 +32,7 @@ Core commands:
   generate [Pkg ...] [--with-deps] [-j N|--jobs N] [--force] [--check]
                            Regenerate `TypeGpu/fixtures_gen/*.gpu.mbt` and `examples/*.gpu.mbt` via prebuild.mbtx.
   check [Pkg ...]          Run ONE `moon check --deny-warn` per target (`native` and `js`, or `MOON_TARGET`).
-  test [args...]           Run `moon test` on `native` (`TypeGpu`, `TypeGpu/fixtures_gen`, `GpuLiveTest`, `Prelude`, `Color`, `Sdf`, `Noise`, `Geometry`) and `js` (all except `GpuLiveTest`).
+  test [args...]           Run `moon test` on `native` (`TypeGpu`, `TypeGpu/fixtures_gen`, `GpuLiveTest`, `Prelude`, `Color`, `Sdf`, `Noise`, `Geometry`, `Shaders/Kit`, `Shaders`, `Shaders/Effects`) and `js` (all except `GpuLiveTest`).
   build <path> [args...]   Run `moon build <path> --target <native|js>`.
   run <path> [-- args...]  Run `moon run <path> --target <native|js>`.
   pack [--generate] [--check] [-j N]
@@ -140,13 +140,13 @@ case "${cmd}" in
     else
       if [[ -n "${MOON_TARGET:-}" ]]; then
         if [[ "${MOON_TARGET}" == "native" ]]; then
-          moon check --deny-warn --target native TypeGpu TypeGpu/fixtures_gen examples GpuLiveTest Prelude Color Sdf Noise Geometry
+          moon check --deny-warn --target native TypeGpu TypeGpu/fixtures_gen examples GpuLiveTest Prelude Color Sdf Noise Geometry Shaders/Kit Shaders Shaders/Effects
         else
-          moon check --deny-warn --target "${MOON_TARGET}" TypeGpu TypeGpu/fixtures_gen examples Prelude Color Sdf Noise Geometry
+          moon check --deny-warn --target "${MOON_TARGET}" TypeGpu TypeGpu/fixtures_gen examples Prelude Color Sdf Noise Geometry Shaders/Kit Shaders Shaders/Effects
         fi
       else
-        moon check --deny-warn --target native TypeGpu TypeGpu/fixtures_gen examples GpuLiveTest Prelude Color Sdf Noise Geometry
-        moon check --deny-warn --target js TypeGpu TypeGpu/fixtures_gen examples Prelude Color Sdf Noise Geometry
+        moon check --deny-warn --target native TypeGpu TypeGpu/fixtures_gen examples GpuLiveTest Prelude Color Sdf Noise Geometry Shaders/Kit Shaders Shaders/Effects
+        moon check --deny-warn --target js TypeGpu TypeGpu/fixtures_gen examples Prelude Color Sdf Noise Geometry Shaders/Kit Shaders Shaders/Effects
       fi
     fi
     ;;
@@ -160,12 +160,12 @@ case "${cmd}" in
       fi
     else
       if [[ "${MOON_TARGET:-}" == "js" ]]; then
-        moon test --target js TypeGpu TypeGpu/fixtures_gen Prelude Color Sdf Noise Geometry
+        moon test --target js TypeGpu TypeGpu/fixtures_gen Prelude Color Sdf Noise Geometry Shaders/Kit Shaders Shaders/Effects
       elif [[ "${MOON_TARGET:-}" == "native" ]]; then
-        moon test --target native TypeGpu TypeGpu/fixtures_gen GpuLiveTest Prelude Color Sdf Noise Geometry
+        moon test --target native TypeGpu TypeGpu/fixtures_gen GpuLiveTest Prelude Color Sdf Noise Geometry Shaders/Kit Shaders Shaders/Effects
       else
-        moon test --target native TypeGpu TypeGpu/fixtures_gen GpuLiveTest Prelude Color Sdf Noise Geometry
-        moon test --target js TypeGpu TypeGpu/fixtures_gen Prelude Color Sdf Noise Geometry
+        moon test --target native TypeGpu TypeGpu/fixtures_gen GpuLiveTest Prelude Color Sdf Noise Geometry Shaders/Kit Shaders Shaders/Effects
+        moon test --target js TypeGpu TypeGpu/fixtures_gen Prelude Color Sdf Noise Geometry Shaders/Kit Shaders Shaders/Effects
       fi
     fi
     ;;
@@ -211,7 +211,7 @@ case "${cmd}" in
       echo "error: archive is missing required Prelude package files" >&2
       exit 1
     fi
-    for eco_req in Color/color.mbt Color/moon.pkg Sdf/sdf.mbt Sdf/jump_flood.mbt Sdf/moon.pkg Noise/noise.mbt Noise/moon.pkg Geometry/geometry.mbt Geometry/moon.pkg; do
+    for eco_req in Color/color.mbt Color/moon.pkg Sdf/sdf.mbt Sdf/jump_flood.mbt Sdf/moon.pkg Noise/noise.mbt Noise/moon.pkg Geometry/geometry.mbt Geometry/moon.pkg Shaders/Kit/moon.pkg Shaders/Kit/blend.mbt Shaders/Kit/blur.mbt Shaders/moon.pkg Shaders/composer.mbt Shaders/pass_manager.mbt Shaders/Effects/moon.pkg Shaders/Effects/registry.mbt; do
       if ! grep -qx "${eco_req}" <<<"${list}"; then
         echo "error: archive is missing required ecosystem file ${eco_req}" >&2
         exit 1

@@ -1839,3 +1839,269 @@ test "m4 live: Sdf JumpFloodRunner computes GPU distance map on Metal" {
   assert_true((corner_d - expected_corner).abs() <= 2.5)
   assert_eq(device.take_uncaptured_errors(), [])
 }
+
+///|
+test "shaders live: multi-pass ShaderGraph (Aurora + SdfShape mask + Glass RTT + ACES) on Metal" {
+  let exec = @GpuLiveTest.new_executor()
+  defer exec.destroy()
+  let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
+
+  let aurora_bg = @Shaders.ShaderNode::new("aurora_bg", @Effects.aurora_def())
+  let shape_mask = @Shaders.ShaderNode::new(
+    "shape_mask",
+    @Effects.sdf_shape_def(kind=Circle),
+  )
+  let glass_root = @Shaders.ShaderNode::new(
+    "glass_top",
+    @Effects.glass_def(),
+    mask_type=Some(@shaders_kit.MaskType::Alpha),
+    children=[aurora_bg, shape_mask],
+  )
+  let opts : @Shaders.ComposeOptions = {
+    ..@Shaders.default_compose_options(),
+    tone_mapping: @shaders_kit.ToneMappingMode::Aces,
+    output_srgb: true,
+  }
+  let ir = @Shaders.compose_graph([glass_root], options=opts)
+  assert_true(ir.rtt_keys.length() >= 2)
+  assert_true(ir.passes.length() >= 3)
+
+  let sys_vals = @Shaders.default_system_uniforms()
+  sys_vals.time = 1.25
+  sys_vals.viewport_w = 32.0
+  sys_vals.viewport_h = 32.0
+  sys_vals.logical_w = 32.0
+  sys_vals.logical_h = 32.0
+  sys_vals.aspect = 1.0
+
+  let store = @Shaders.UniformStore::new(
+    root,
+    ir.uniform_specs[:],
+    initial_system=sys_vals,
+    label="live-shaders-u",
+  )
+  let pm = @Shaders.PassManager::new(
+    root,
+    width=32,
+    height=32,
+    canvas_format=@gpu.TextureFormat::RGBA8Unorm,
+    rtt_format=@gpu.TextureFormat::RGBA8Unorm,
+  )
+  defer pm.dispose()
+  pm.set_composition(ir, store)
+  assert_eq(device.take_uncaptured_errors(), [])
+  assert_true(pm.pass_count() >= 3)
+  assert_true(pm.texture_count() >= 2)
+
+  let dst_tex = root.typed_texture(
+    32,
+    32,
+    @gpu.TextureFormat::RGBA8Unorm,
+    usages=@gpu.TEXTURE_USAGE_RENDER_ATTACHMENT | @gpu.TEXTURE_USAGE_COPY_SRC,
+    label="live-shaders-dst",
+  )
+  pm.render(
+    dst_tex.view(),
+    clear_color=Some({ r: 0.0, g: 0.0, b: 0.0, a: 1.0, }),
+  )
+
+  let rgba = dst_tex.raw.read_rgba8()
+  assert_eq(rgba.length(), 32 * 32 * 4)
+  let mut min_lum = 999
+  let mut max_lum = 0
+  for i in 0..<(32 * 32) {
+    let off = i * 4
+    let lum = rgba[off].to_int() +
+      rgba[off + 1].to_int() +
+      rgba[off + 2].to_int()
+    if lum < min_lum {
+      min_lum = lum
+    }
+    if lum > max_lum {
+      max_lum = lum
+    }
+  }
+  assert_true(max_lum > min_lum + 10)
+  assert_eq(device.take_uncaptured_errors(), [])
+}
+
+///|
+test "shaders live: SeparableBlurRunner Gaussian H+V compute pass on Metal" {
+  let exec = @GpuLiveTest.new_executor()
+  defer exec.destroy()
+  let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
+
+  let w = 32
+  let h = 32
+  let src_bytes = FixedArray::make(w * h * 4, b'\x00')
+  for y in 0..<h {
+    for x in 0..<w {
+      let off = (y * w + x) * 4
+      if x >= 14 && x < 18 && y >= 14 && y < 18 {
+        src_bytes[off] = b'\xff'
+        src_bytes[off + 1] = b'\xff'
+        src_bytes[off + 2] = b'\xff'
+      }
+      src_bytes[off + 3] = b'\xff'
+    }
+  }
+  let src_tex = root.typed_texture(
+    w,
+    h,
+    @gpu.TextureFormat::RGBA8Unorm,
+    usages=@gpu.TEXTURE_USAGE_TEXTURE_BINDING | @gpu.TEXTURE_USAGE_COPY_DST,
+    label="live-blur-src",
+  )
+  src_tex.write(src_bytes.unsafe_reinterpret_as_bytes(), bytes_per_row=128U)
+
+  let runner = @shaders_kit.SeparableBlurRunner::new(
+    root,
+    w,
+    h,
+    half_kernel=12,
+    label="live-blur",
+  )
+  defer runner.dispose()
+  let out_tex = runner.run(root, src_tex, radius=4.0)
+  let out_tex2 = runner.run(root, src_tex, radius=4.0)
+  let rgba = out_tex2.raw.read_rgba8()
+  assert_eq(out_tex.width, w)
+  assert_eq(rgba.length(), w * h * 4)
+
+  let center_r = rgba[(16 * w + 16) * 4].to_int()
+  let near_r = rgba[(16 * w + 19) * 4].to_int()
+  let corner_r = rgba[0].to_int()
+  assert_true(center_r > 40)
+  assert_true(near_r > 5 && near_r < center_r)
+  assert_true(corner_r < 5)
+  assert_eq(device.take_uncaptured_errors(), [])
+}
+
+///|
+test "shaders live: asymmetric RTT orientation, scalar uniforms, set_field/flush, resize & dispose on Metal" {
+  let exec = @GpuLiveTest.new_executor()
+  defer exec.destroy()
+  let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
+
+  // Top-half red (y < 0.5 in top-left UV space), bottom-half blue (y >= 0.5).
+  let asym_def = @Shaders.ShaderDef::new("AsymSplit", accepts_uv=true, build_fragment=fn(
+    ctx,
+  ) {
+    let is_bottom = @Shaders.gt(@Shaders.prop(ctx.uv, "y"), @Shaders.lit_f(0.5))
+    @Shaders.call("select", [
+      @Shaders.vec4(
+        @Shaders.lit_f(1.0),
+        @Shaders.lit_f(0.0),
+        @Shaders.lit_f(0.0),
+        @Shaders.lit_f(1.0),
+      ),
+      @Shaders.vec4(
+        @Shaders.lit_f(0.0),
+        @Shaders.lit_f(0.0),
+        @Shaders.lit_f(1.0),
+        @Shaders.lit_f(1.0),
+      ),
+      is_bottom,
+    ])
+  })
+  // Chain through scalar-uniform RTT blur (radius=0) and scalar-uniform vignette (intensity=0).
+  let src_node = @Shaders.ShaderNode::new("asym_src", asym_def)
+  let blur_node = @Shaders.ShaderNode::new(
+    "fx_blur",
+    @Effects.blur_def(),
+    uniform_values=Map([("radius", @TypeGpu.Value::ScalarF(0.0))]),
+    children=[src_node],
+  )
+  let vig_node = @Shaders.ShaderNode::new(
+    "fx_vig",
+    @Effects.vignette_def(),
+    uniform_values=Map([
+      ("radius", @TypeGpu.Value::ScalarF(0.8)),
+      ("intensity", @TypeGpu.Value::ScalarF(0.0)),
+    ]),
+    children=[blur_node],
+  )
+  let ir = @Shaders.compose_graph([vig_node])
+  assert_eq(ir.rtt_keys.length(), 1)
+  assert_eq(ir.passes.length(), 2)
+
+  let sys_vals = @Shaders.default_system_uniforms()
+  sys_vals.viewport_w = 32.0
+  sys_vals.viewport_h = 32.0
+  sys_vals.logical_w = 32.0
+  sys_vals.logical_h = 32.0
+  sys_vals.aspect = 1.0
+
+  let store = @Shaders.UniformStore::new(
+    root,
+    ir.uniform_specs[:],
+    initial_system=sys_vals,
+    label="live-asym-u",
+  )
+  let pm = @Shaders.PassManager::new(
+    root,
+    width=32,
+    height=32,
+    canvas_format=@gpu.TextureFormat::RGBA8Unorm,
+    rtt_format=@gpu.TextureFormat::RGBA8Unorm,
+  )
+  defer pm.dispose()
+  pm.set_composition(ir, store)
+  assert_eq(device.take_uncaptured_errors(), [])
+
+  let dst32 = root.typed_texture(
+    32,
+    32,
+    @gpu.TextureFormat::RGBA8Unorm,
+    usages=@gpu.TEXTURE_USAGE_RENDER_ATTACHMENT | @gpu.TEXTURE_USAGE_COPY_SRC,
+    label="live-asym-dst32",
+  )
+  pm.render(dst32.view(), clear_color=Some({ r: 0.0, g: 0.0, b: 0.0, a: 1.0, }))
+  let rgba0 = dst32.raw.read_rgba8()
+  assert_eq(rgba0.length(), 32 * 32 * 4)
+  // Row 2 must stay RED and Row 29 must stay BLUE across RTT boundary (flip_y=true default).
+  let top_off = (2 * 32 + 16) * 4
+  let bot_off = (29 * 32 + 16) * 4
+  assert_true(rgba0[top_off].to_int() > 200 && rgba0[top_off + 2].to_int() < 30)
+  assert_true(rgba0[bot_off + 2].to_int() > 200 && rgba0[bot_off].to_int() < 30)
+  let corner_before = rgba0[0].to_int()
+
+  // Update scalar-only node uniforms via set_field + flush and verify corner darkens cleanly.
+  store.set_field("fx_vig", "radius", @TypeGpu.Value::ScalarF(1.0))
+  store.set_field("fx_vig", "intensity", @TypeGpu.Value::ScalarF(1.0))
+  assert_true(store.is_dirty())
+  store.flush()
+  pm.render(dst32.view(), clear_color=Some({ r: 0.0, g: 0.0, b: 0.0, a: 1.0, }))
+  let rgba1 = dst32.raw.read_rgba8()
+  let corner_after = rgba1[0].to_int()
+  assert_true(corner_before > 200)
+  assert_true(corner_after < corner_before - 100)
+
+  // Resize RTT targets to 16x16 and verify clean orientation + dispose.
+  assert_true(pm.resize(16, 16))
+  let dst16 = root.typed_texture(
+    16,
+    16,
+    @gpu.TextureFormat::RGBA8Unorm,
+    usages=@gpu.TEXTURE_USAGE_RENDER_ATTACHMENT | @gpu.TEXTURE_USAGE_COPY_SRC,
+    label="live-asym-dst16",
+  )
+  pm.render(dst16.view(), clear_color=Some({ r: 0.0, g: 0.0, b: 0.0, a: 1.0, }))
+  let rgba16 = dst16.raw.read_rgba8()
+  let top16 = (6 * 16 + 8) * 4
+  let bot16 = (9 * 16 + 8) * 4
+  assert_true(
+    rgba16[top16].to_int() > 200 &&
+    rgba16[top16 + 2].to_int() < 30 &&
+    rgba16[bot16 + 2].to_int() > 200 &&
+    rgba16[bot16].to_int() < 30 &&
+    rgba16[0].to_int() < 30,
+  )
+  assert_eq(device.take_uncaptured_errors(), [])
+}

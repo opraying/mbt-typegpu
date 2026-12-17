@@ -46,7 +46,7 @@ if [[ ! -f "${WORK}/${SDK}/Prelude/prelude.mbt" ]]; then
   echo "error: packed SDK missing Prelude/prelude.mbt" >&2
   exit 1
 fi
-for eco_req in Color/color.mbt Sdf/sdf.mbt Sdf/jump_flood.mbt Noise/noise.mbt Geometry/geometry.mbt; do
+for eco_req in Color/color.mbt Sdf/sdf.mbt Sdf/jump_flood.mbt Noise/noise.mbt Geometry/geometry.mbt Shaders/Kit/blend.mbt Shaders/composer.mbt Shaders/Effects/registry.mbt; do
   if [[ ! -f "${WORK}/${SDK}/${eco_req}" ]]; then
     echo "error: packed SDK missing ${eco_req}" >&2
     exit 1
@@ -81,6 +81,9 @@ import {
   "opraying/typegpu/Sdf",
   "opraying/typegpu/Noise",
   "opraying/typegpu/Geometry",
+  "opraying/typegpu/Shaders/Kit" @shaders_kit,
+  "opraying/typegpu/Shaders",
+  "opraying/typegpu/Shaders/Effects",
 }
 
 pkgtype(kind: "executable")
@@ -248,13 +251,33 @@ fn main {
     abort("expected sd_disk(3,4, 2) == 3.0")
   }
   println("typegpu eco consumer: ok")
+
+  let sg = @Shaders.ShaderNode::new(
+    "glass",
+    @Effects.glass_def(),
+    blend_mode=@shaders_kit.BlendMode::Normal,
+    children=[@Effects.aurora_node("bg")],
+  )
+  let ir = @Shaders.compose_graph([sg])
+  if ir.passes.length() < 2 {
+    abort("expected multi-pass shaders IR")
+  }
+  let canvas_pass = ir.passes[ir.passes.length() - 1]
+  let shaders_wgsl = @TypeGpu.resolve_module([
+    @Shaders.full_screen_triangle_vs_fn(),
+    canvas_pass.fragment_fn,
+  ])
+  if !shaders_wgsl.contains("fn frag_pass_canvas(") {
+    abort("expected frag_pass_canvas in shaders consumer WGSL")
+  }
+  println("typegpu shaders consumer: ok")
 }
 EOF
 
 echo "==> native consumer check + run"
 NATIVE_OUT="$(cd "${DEMO}" && moon check . --target native --deny-warn >/dev/null && moon run . --target native)"
 case "${NATIVE_OUT}" in
-  *"typegpu sdk consumer: ok ("*"typegpu prelude consumer: ok (3)"*"typegpu eco consumer: ok"*) ;;
+  *"typegpu sdk consumer: ok ("*"typegpu prelude consumer: ok (3)"*"typegpu eco consumer: ok"*"typegpu shaders consumer: ok"*) ;;
   *)
     echo "error: native output mismatch: ${NATIVE_OUT}" >&2
     exit 1
@@ -265,7 +288,7 @@ echo "    ${NATIVE_OUT}"
 echo "==> js consumer check + run"
 JS_OUT="$(cd "${DEMO}" && moon check . --target js --deny-warn >/dev/null && moon run . --target js)"
 case "${JS_OUT}" in
-  *"typegpu sdk consumer: ok ("*"typegpu prelude consumer: ok (3)"*"typegpu eco consumer: ok"*) ;;
+  *"typegpu sdk consumer: ok ("*"typegpu prelude consumer: ok (3)"*"typegpu eco consumer: ok"*"typegpu shaders consumer: ok"*) ;;
   *)
     echo "error: js output mismatch: ${JS_OUT}" >&2
     exit 1
