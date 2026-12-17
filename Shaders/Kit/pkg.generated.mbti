@@ -235,6 +235,7 @@ pub struct SeparableBlurRunner {
 pub fn SeparableBlurRunner::dispose(Self) -> Unit
 pub fn SeparableBlurRunner::new(@TypeGpu.Root, Int32, Int32, half_kernel? : Int32, label? : String) -> Self raise @WebGPU.GpuError
 pub fn SeparableBlurRunner::run(Self, @TypeGpu.Root, @TypeGpu.TypedTexture, radius? : Double) -> @TypeGpu.TypedTexture raise @WebGPU.GpuError
+pub fn SeparableBlurRunner::run_into(Self, @WebGPU.GpuCommandEncoder, @TypeGpu.TypedTexture, radius? : Double) -> @TypeGpu.TypedTexture raise @WebGPU.GpuError
 
 #derive(Eq, @debug.Debug)
 pub(all) enum ToneMappingMode {

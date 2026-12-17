@@ -199,6 +199,7 @@ pub struct ComputePipelineHandle {
   layouts : Array[NamedLayout]
   // private fields
 }
+pub fn ComputePipelineHandle::dispatch_into(Self, @WebGPU.GpuCommandEncoder, UInt32, y? : UInt32, z? : UInt32, label? : String) -> Unit raise @WebGPU.GpuError
 pub fn ComputePipelineHandle::dispatch_workgroups(Self, UInt32, y? : UInt32, z? : UInt32, label? : String) -> Unit raise @WebGPU.GpuError
 pub fn ComputePipelineHandle::with_bind_group(Self, UInt32, @WebGPU.GpuBindGroup) -> Self
 pub fn ComputePipelineHandle::with_named_group(Self, Root, NamedLayout, ArrayView[(String, @WebGPU.BindingResource)], label? : String) -> Self raise @WebGPU.GpuError
@@ -392,7 +393,9 @@ pub struct RenderPipelineHandle {
   pipeline : @WebGPU.GpuRenderPipeline
   // private fields
 }
+pub fn RenderPipelineHandle::draw_indexed_into(Self, @WebGPU.GpuCommandEncoder, @WebGPU.GpuTextureView, clear_color? : @WebGPU.Color?, index_count~ : UInt32, instance_count? : UInt32, label? : String) -> Unit raise @WebGPU.GpuError
 pub fn RenderPipelineHandle::draw_indexed_once(Self, @WebGPU.GpuTextureView, clear_color? : @WebGPU.Color?, index_count~ : UInt32, instance_count? : UInt32, label? : String) -> Unit raise @WebGPU.GpuError
+pub fn RenderPipelineHandle::draw_into(Self, @WebGPU.GpuCommandEncoder, @WebGPU.GpuTextureView, clear_color? : @WebGPU.Color?, vertex_count~ : UInt32, instance_count? : UInt32, label? : String) -> Unit raise @WebGPU.GpuError
 pub fn RenderPipelineHandle::draw_once(Self, @WebGPU.GpuTextureView, clear_color? : @WebGPU.Color?, vertex_count~ : UInt32, instance_count? : UInt32, label? : String) -> Unit raise @WebGPU.GpuError
 pub fn RenderPipelineHandle::with_bind_group(Self, UInt32, @WebGPU.GpuBindGroup) -> Self
 pub fn RenderPipelineHandle::with_index(Self, TypedBuffer, @WebGPU.IndexFormat) -> Self

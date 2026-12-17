@@ -810,16 +810,17 @@ pub fn ComputePipelineHandle::with_bind_group(
 }
 
 ///|
-/// Encode a compute pass setting bound groups in ascending group order and
-/// submit `dispatch_workgroups(x, y, z)`.
-pub fn ComputePipelineHandle::dispatch_workgroups(
+/// Encode a compute pass into a caller-owned command encoder, setting bound
+/// groups in ascending group order and dispatching `dispatch_workgroups(x, y, z)`.
+/// The caller owns the encoder lifecycle (one `submit` per frame).
+pub fn ComputePipelineHandle::dispatch_into(
   self : ComputePipelineHandle,
+  enc : @gpu.GpuCommandEncoder,
   x : UInt32,
   y~ : UInt32 = 1U,
   z~ : UInt32 = 1U,
   label~ : String = "",
 ) -> Unit raise @gpu.GpuError {
-  let enc = self.device.create_command_encoder(label~)
   let pass = enc.begin_compute_pass(label~)
   pass.set_pipeline(self.pipeline)
   let idxs : Array[UInt32] = Array(capacity=self.groups.length())
@@ -835,6 +836,20 @@ pub fn ComputePipelineHandle::dispatch_workgroups(
   }
   pass.dispatch_workgroups(x, y~, z~)
   pass.end()
+}
+
+///|
+/// Encode a compute pass setting bound groups in ascending group order and
+/// submit `dispatch_workgroups(x, y, z)` as its own command buffer.
+pub fn ComputePipelineHandle::dispatch_workgroups(
+  self : ComputePipelineHandle,
+  x : UInt32,
+  y~ : UInt32 = 1U,
+  z~ : UInt32 = 1U,
+  label~ : String = "",
+) -> Unit raise @gpu.GpuError {
+  let enc = self.device.create_command_encoder(label~)
+  self.dispatch_into(enc, x, y~, z~, label~)
   let cmd = enc.finish()
   ignore(self.device.submit([cmd]))
 }
@@ -1237,11 +1252,14 @@ fn RenderPipelineHandle::encode_common(
 }
 
 ///|
-/// Execute one single-attachment render pass (`LoadOp::Clear` when `clear_color`
-/// is `Some`, else `LoadOp::Load`) and draw `vertex_count` vertices x
-/// `instance_count` instances.
-pub fn RenderPipelineHandle::draw_once(
+/// Encode one single-attachment render pass into a caller-owned command
+/// encoder (`LoadOp::Clear` when `clear_color` is `Some`, else `LoadOp::Load`)
+/// and draw `vertex_count` vertices x `instance_count` instances. The caller
+/// owns the encoder lifecycle (`finish` + one `submit` per frame), so many
+/// passes can be batched into a single submission.
+pub fn RenderPipelineHandle::draw_into(
   self : RenderPipelineHandle,
+  enc : @gpu.GpuCommandEncoder,
   color_view : @gpu.GpuTextureView,
   clear_color~ : @gpu.Color? = None,
   vertex_count~ : UInt32,
@@ -1252,28 +1270,55 @@ pub fn RenderPipelineHandle::draw_once(
     Some(c) => (@gpu.LoadOp::Clear, c)
     None => (@gpu.LoadOp::Load, { r: 0.0, g: 0.0, b: 0.0, a: 0.0, })
   }
-  let enc = self.device.create_command_encoder(label~)
-  let pass = enc.begin_render_pass([
-    Some({
-      view: color_view.handle,
-      resolve_target: None,
-      load,
-      store: @gpu.StoreOp::Store,
-      clear,
-    }),
-  ])
+  let pass = enc.begin_render_pass(
+    [
+      Some({
+        view: color_view.handle,
+        resolve_target: None,
+        load,
+        store: @gpu.StoreOp::Store,
+        clear,
+      }),
+    ],
+    label~,
+  )
   self.encode_common(pass)
   pass.draw(vertex_count, instance_count~)
   pass.end()
+}
+
+///|
+/// Execute one single-attachment render pass (`LoadOp::Clear` when `clear_color`
+/// is `Some`, else `LoadOp::Load`) and draw `vertex_count` vertices x
+/// `instance_count` instances, submitting it as its own command buffer.
+/// Prefer `draw_into` with a shared frame encoder when batching passes.
+pub fn RenderPipelineHandle::draw_once(
+  self : RenderPipelineHandle,
+  color_view : @gpu.GpuTextureView,
+  clear_color~ : @gpu.Color? = None,
+  vertex_count~ : UInt32,
+  instance_count~ : UInt32 = 1U,
+  label~ : String = "",
+) -> Unit raise @gpu.GpuError {
+  let enc = self.device.create_command_encoder(label~)
+  self.draw_into(
+    enc,
+    color_view,
+    clear_color~,
+    vertex_count~,
+    instance_count~,
+    label~,
+  )
   let cmd = enc.finish()
   ignore(self.device.submit([cmd]))
 }
 
 ///|
-/// Execute one single-attachment indexed render pass (aborts if no index buffer
-/// was attached via `with_index`).
-pub fn RenderPipelineHandle::draw_indexed_once(
+/// Encode one single-attachment indexed render pass into a caller-owned
+/// command encoder (aborts if no index buffer was attached via `with_index`).
+pub fn RenderPipelineHandle::draw_indexed_into(
   self : RenderPipelineHandle,
+  enc : @gpu.GpuCommandEncoder,
   color_view : @gpu.GpuTextureView,
   clear_color~ : @gpu.Color? = None,
   index_count~ : UInt32,
@@ -1282,26 +1327,50 @@ pub fn RenderPipelineHandle::draw_indexed_once(
 ) -> Unit raise @gpu.GpuError {
   if self.index_buf is None {
     abort(
-      "TypeGpu RenderPipelineHandle::draw_indexed_once: no index buffer set",
+      "TypeGpu RenderPipelineHandle::draw_indexed_into: no index buffer set",
     )
   }
   let (load, clear) = match clear_color {
     Some(c) => (@gpu.LoadOp::Clear, c)
     None => (@gpu.LoadOp::Load, { r: 0.0, g: 0.0, b: 0.0, a: 0.0, })
   }
-  let enc = self.device.create_command_encoder(label~)
-  let pass = enc.begin_render_pass([
-    Some({
-      view: color_view.handle,
-      resolve_target: None,
-      load,
-      store: @gpu.StoreOp::Store,
-      clear,
-    }),
-  ])
+  let pass = enc.begin_render_pass(
+    [
+      Some({
+        view: color_view.handle,
+        resolve_target: None,
+        load,
+        store: @gpu.StoreOp::Store,
+        clear,
+      }),
+    ],
+    label~,
+  )
   self.encode_common(pass)
   pass.draw_indexed(index_count, instance_count~)
   pass.end()
+}
+
+///|
+/// Execute one single-attachment indexed render pass (aborts if no index buffer
+/// was attached via `with_index`), submitting it as its own command buffer.
+pub fn RenderPipelineHandle::draw_indexed_once(
+  self : RenderPipelineHandle,
+  color_view : @gpu.GpuTextureView,
+  clear_color~ : @gpu.Color? = None,
+  index_count~ : UInt32,
+  instance_count~ : UInt32 = 1U,
+  label~ : String = "",
+) -> Unit raise @gpu.GpuError {
+  let enc = self.device.create_command_encoder(label~)
+  self.draw_indexed_into(
+    enc,
+    color_view,
+    clear_color~,
+    index_count~,
+    instance_count~,
+    label~,
+  )
   let cmd = enc.finish()
   ignore(self.device.submit([cmd]))
 }

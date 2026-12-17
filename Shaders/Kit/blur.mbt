@@ -511,21 +511,42 @@ pub fn SeparableBlurRunner::dispose(self : SeparableBlurRunner) -> Unit {
 
 ///|
 /// Execute horizontal then vertical separable Gaussian blur passes over `src_tex`
-/// at `radius` pixels and return `self.out_tex`. Caches the H-pass bind group
-/// per `src_tex` identity and aborts if already disposed or if `src_tex`
-/// dimensions differ from `self.width x self.height`.
+/// at `radius` pixels and return `self.out_tex`, submitting both dispatches as
+/// one command buffer. Caches the H-pass bind group per `src_tex` identity and
+/// aborts if already disposed or if `src_tex` dimensions differ from
+/// `self.width x self.height`.
 pub fn SeparableBlurRunner::run(
   self : SeparableBlurRunner,
-  _root : @TypeGpu.Root,
+  root : @TypeGpu.Root,
+  src_tex : @TypeGpu.TypedTexture,
+  radius~ : Double = 4.0,
+) -> @TypeGpu.TypedTexture raise @gpu.GpuError {
+  let dev = root.device
+  let enc = dev.create_command_encoder(label="separable-blur")
+  let out = self.run_into(enc, src_tex, radius~)
+  let cmd = enc.finish()
+  ignore(dev.submit([cmd]))
+  out
+}
+
+///|
+/// Encode horizontal then vertical separable Gaussian blur passes over
+/// `src_tex` into a caller-owned command encoder and return `self.out_tex`.
+/// The caller owns the encoder lifecycle (one `submit` per frame).
+pub fn SeparableBlurRunner::run_into(
+  self : SeparableBlurRunner,
+  enc : @gpu.GpuCommandEncoder,
   src_tex : @TypeGpu.TypedTexture,
   radius~ : Double = 4.0,
 ) -> @TypeGpu.TypedTexture raise @gpu.GpuError {
   if self.disposed {
-    abort("Shaders/Kit SeparableBlurRunner::run: cannot run after dispose()")
+    abort(
+      "Shaders/Kit SeparableBlurRunner::run_into: cannot run after dispose()",
+    )
   }
   if src_tex.width != self.width || src_tex.height != self.height {
     abort(
-      "Shaders/Kit SeparableBlurRunner::run: src_tex dimensions (\{src_tex.width}x\{src_tex.height}) != runner (\{self.width}x\{self.height})",
+      "Shaders/Kit SeparableBlurRunner::run_into: src_tex dimensions (\{src_tex.width}x\{src_tex.height}) != runner (\{self.width}x\{self.height})",
     )
   }
   let weights = build_truncated_weights(radius, half_kernel=self.half_kernel)
@@ -566,12 +587,8 @@ pub fn SeparableBlurRunner::run(
       next_bg
     }
   }
-  ignore(
-    self.h_pipe.with_bind_group(0U, h_bg).dispatch_workgroups(wg_x, y=wg_y),
-  )
-  ignore(
-    self.v_pipe.with_bind_group(0U, self.v_bg).dispatch_workgroups(wg_x, y=wg_y),
-  )
+  self.h_pipe.with_bind_group(0U, h_bg).dispatch_into(enc, wg_x, y=wg_y)
+  self.v_pipe.with_bind_group(0U, self.v_bg).dispatch_into(enc, wg_x, y=wg_y)
   let _ = self.out_view
   self.out_tex
 }

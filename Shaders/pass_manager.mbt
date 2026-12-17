@@ -360,7 +360,8 @@ pub fn PassManager::resize(
 }
 
 ///|
-fn exec_pass(
+fn exec_pass_into(
+  enc : @gpu.GpuCommandEncoder,
   pass : ExecutablePass,
   target_view : @gpu.GpuTextureView,
   clear_color : @gpu.Color?,
@@ -378,40 +379,76 @@ fn exec_pass(
     Some(bg) => h = h.with_bind_group(2U, bg)
     None => ()
   }
-  h.draw_once(target_view, clear_color~, vertex_count=3U, label=pass.spec.id)
+  h.draw_into(
+    enc,
+    target_view,
+    clear_color~,
+    vertex_count=3U,
+    label=pass.spec.id,
+  )
 }
 
 ///|
-/// Re-execute only the RTT passes of the current composition.
+/// Re-execute only the RTT passes of the current composition, batched into a
+/// single command encoder and one queue submission.
 pub fn PassManager::repaint_rtt(self : PassManager) -> Unit raise @gpu.GpuError {
   self.ensure_live("repaint_rtt")
   let clear : @gpu.Color? = Some({ r: 0.0, g: 0.0, b: 0.0, a: 0.0, })
+  let dev = self.root.device
+  let enc = dev.create_command_encoder(label="pass-manager-rtt")
+  let mut encoded = false
   for pass in self.passes {
     match pass.spec.target {
       Rtt(key) =>
         match self.rtt_views.get(key) {
-          Some(view) => exec_pass(pass, view, clear)
+          Some(view) => {
+            exec_pass_into(enc, pass, view, clear)
+            encoded = true
+          }
           None => ()
         }
       Canvas => ()
     }
   }
+  if encoded {
+    let cmd = enc.finish()
+    ignore(dev.submit([cmd]))
+  }
 }
 
 ///|
-/// Execute all RTT passes and then draw the final `Canvas` pass to `target_view`.
+/// Execute all RTT passes and then draw the final `Canvas` pass to
+/// `target_view`, batched into a single command encoder and one queue
+/// submission per frame.
 pub fn PassManager::render(
   self : PassManager,
   target_view : @gpu.GpuTextureView,
   clear_color~ : @gpu.Color? = Some({ r: 0.0, g: 0.0, b: 0.0, a: 0.0, }),
 ) -> Unit raise @gpu.GpuError {
   self.ensure_live("render")
-  self.repaint_rtt()
+  let rtt_clear : @gpu.Color? = Some({ r: 0.0, g: 0.0, b: 0.0, a: 0.0, })
+  let dev = self.root.device
+  let enc = dev.create_command_encoder(label="pass-manager-frame")
+  let mut encoded = false
   for pass in self.passes {
     match pass.spec.target {
-      Canvas => exec_pass(pass, target_view, clear_color)
-      Rtt(_) => ()
+      Rtt(key) =>
+        match self.rtt_views.get(key) {
+          Some(view) => {
+            exec_pass_into(enc, pass, view, rtt_clear)
+            encoded = true
+          }
+          None => ()
+        }
+      Canvas => {
+        exec_pass_into(enc, pass, target_view, clear_color)
+        encoded = true
+      }
     }
+  }
+  if encoded {
+    let cmd = enc.finish()
+    ignore(dev.submit([cmd]))
   }
 }
 
