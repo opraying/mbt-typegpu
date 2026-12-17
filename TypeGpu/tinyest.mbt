@@ -10,46 +10,54 @@
 /// in `typegpu_test.mbt`.
 
 ///|
-fn esc(s : String) -> String {
-  let b = StringBuilder()
-  let hex = "0123456789abcdef"
-  b.write_char('"')
-  for c in s {
-    match c {
-      '"' => b.write_string("\\\"")
-      '\\' => b.write_string("\\\\")
-      '\b' => b.write_string("\\b")
-      '\u{000C}' => b.write_string("\\f")
-      '\n' => b.write_string("\\n")
-      '\r' => b.write_string("\\r")
-      '\t' => b.write_string("\\t")
-      _ => {
-        let cp = c.to_int()
-        if cp < 0x20 {
-          b.write_string("\\u00")
-          b.write_char(hex.code_unit_at((cp >> 4) & 0xF).unsafe_to_char())
-          b.write_char(hex.code_unit_at(cp & 0xF).unsafe_to_char())
-        } else {
-          b.write_char(c)
+fn write_esc(s : String, out : StringBuilder) -> Unit {
+  let len = s.length()
+  out.write_char('"')
+  let mut seg_start = 0
+  for i = 0; i < len; i = i + 1 {
+    let cu = s.code_unit_at(i).to_int()
+    if cu < 0x20 || cu == 0x22 || cu == 0x5C {
+      if i > seg_start {
+        out.write_view(s.clamped_view(start=seg_start, end=i))
+      }
+      match cu {
+        0x22 => out.write_string("\\\"")
+        0x5C => out.write_string("\\\\")
+        0x08 => out.write_string("\\b")
+        0x0C => out.write_string("\\f")
+        0x0A => out.write_string("\\n")
+        0x0D => out.write_string("\\r")
+        0x09 => out.write_string("\\t")
+        _ => {
+          let hex = "0123456789abcdef"
+          out.write_string("\\u00")
+          out.write_char(hex.code_unit_at((cu >> 4) & 0xF).unsafe_to_char())
+          out.write_char(hex.code_unit_at(cu & 0xF).unsafe_to_char())
         }
       }
+      seg_start = i + 1
     }
   }
-  b.write_char('"')
-  b.to_string()
+  if seg_start == 0 {
+    out.write_string(s)
+  } else if seg_start < len {
+    out.write_view(s.clamped_view(start=seg_start, end=len))
+  }
+  out.write_char('"')
 }
 
 ///|
 fn is_ident(s : String) -> Bool {
-  if s.is_empty() {
+  let len = s.length()
+  if len == 0 {
     return false
   }
-  let chars : Array[Char] = s.iter().collect()
-  for i in 0..<chars.length() {
-    let c = chars[i]
-    let ok = c.is_ascii_alphabetic() ||
-      c == '_' ||
-      (i > 0 && c.is_ascii_digit())
+  for i = 0; i < len; i = i + 1 {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 0x41 && c <= 0x5A) ||
+      (c >= 0x61 && c <= 0x7A) ||
+      c == 0x5F ||
+      (i > 0 && c >= 0x30 && c <= 0x39)
     if !ok {
       return false
     }
@@ -58,11 +66,11 @@ fn is_ident(s : String) -> Bool {
 }
 
 ///|
-fn key_of(s : String) -> String {
+fn write_key(s : String, out : StringBuilder) -> Unit {
   if is_ident(s) {
-    s
+    out.write_string(s)
   } else {
-    esc(s)
+    write_esc(s, out)
   }
 }
 
@@ -75,51 +83,56 @@ pub fn normalize_number(text : String) -> String {
   // the suffix may be `u`/`U`/`f`/`F`; for hex literals only
   // `u`/`U` can be a suffix, because `f`/`F` are hex digits there
   // (e.g. `0xFF` and `0xFF_FF` must not lose their last digit).
-  let no_us = StringBuilder()
-  for c in text {
-    if c != '_' {
-      no_us.write_char(c)
+  let t = if text.contains("_") {
+    let no_us = StringBuilder()
+    for c in text {
+      if c != '_' {
+        no_us.write_char(c)
+      }
     }
+    no_us.to_string()
+  } else {
+    text
   }
-  let t = no_us.to_string()
-  let chars : Array[Char] = t.iter().collect()
-  if chars.is_empty() {
+  let len = t.length()
+  if len == 0 {
     return text
   }
   let mut start = 0
   let mut neg = false
-  if chars[0] == '-' {
+  let c0 = t.code_unit_at(0)
+  if c0 == 0x2D {
     neg = true
     start = 1
-  } else if chars[0] == '+' {
+  } else if c0 == 0x2B {
     start = 1
   }
-  if start >= chars.length() {
+  if start >= len {
     return text
   }
-  let is_hex = chars.length() > start + 2 &&
-    chars[start] == '0' &&
-    (chars[start + 1] == 'x' || chars[start + 1] == 'X')
-  let is_bin = chars.length() > start + 2 &&
-    chars[start] == '0' &&
-    (chars[start + 1] == 'b' || chars[start + 1] == 'B')
-  let is_oct = chars.length() > start + 2 &&
-    chars[start] == '0' &&
-    (chars[start + 1] == 'o' || chars[start + 1] == 'O')
-  let mut end = chars.length()
+  let is_hex = len > start + 2 &&
+    t.code_unit_at(start) == 0x30 &&
+    (t.code_unit_at(start + 1) == 0x78 || t.code_unit_at(start + 1) == 0x58)
+  let is_bin = len > start + 2 &&
+    t.code_unit_at(start) == 0x30 &&
+    (t.code_unit_at(start + 1) == 0x62 || t.code_unit_at(start + 1) == 0x42)
+  let is_oct = len > start + 2 &&
+    t.code_unit_at(start) == 0x30 &&
+    (t.code_unit_at(start + 1) == 0x6F || t.code_unit_at(start + 1) == 0x4F)
+  let mut end = len
   if end > start + 1 {
-    let last = chars[end - 1]
+    let last = t.code_unit_at(end - 1)
     let is_suffix = if is_hex || is_bin || is_oct {
-      last == 'u' || last == 'U' || last == 'i' || last == 'I'
+      last == 0x75 || last == 0x55 || last == 0x69 || last == 0x49
     } else {
-      last == 'u' ||
-      last == 'U' ||
-      last == 'i' ||
-      last == 'I' ||
-      last == 'f' ||
-      last == 'F' ||
-      last == 'h' ||
-      last == 'H'
+      last == 0x75 ||
+      last == 0x55 ||
+      last == 0x69 ||
+      last == 0x49 ||
+      last == 0x66 ||
+      last == 0x46 ||
+      last == 0x68 ||
+      last == 0x48
     }
     if is_suffix {
       end -= 1
@@ -130,13 +143,16 @@ pub fn normalize_number(text : String) -> String {
       return text
     }
     let mut v : UInt64 = 0UL
-    for i in (start + 2)..<end {
-      let c = chars[i]
-      let d : UInt64 = match c {
-        '0'..<='9' => (c.to_int() - '0'.to_int()).to_uint64()
-        'a'..<='f' => (c.to_int() - 'a'.to_int() + 10).to_uint64()
-        'A'..<='F' => (c.to_int() - 'A'.to_int() + 10).to_uint64()
-        _ => return text
+    for i = start + 2; i < end; i = i + 1 {
+      let c = t.code_unit_at(i).to_int()
+      let d : UInt64 = if c >= 0x30 && c <= 0x39 {
+        (c - 0x30).to_uint64()
+      } else if c >= 0x61 && c <= 0x66 {
+        (c - 0x61 + 10).to_uint64()
+      } else if c >= 0x41 && c <= 0x46 {
+        (c - 0x41 + 10).to_uint64()
+      } else {
+        return text
       }
       v = v * 16UL + d
     }
@@ -151,12 +167,14 @@ pub fn normalize_number(text : String) -> String {
       return text
     }
     let mut v : UInt64 = 0UL
-    for i in (start + 2)..<end {
-      let c = chars[i]
-      let d : UInt64 = match c {
-        '0' => 0UL
-        '1' => 1UL
-        _ => return text
+    for i = start + 2; i < end; i = i + 1 {
+      let c = t.code_unit_at(i)
+      let d : UInt64 = if c == 0x30 {
+        0UL
+      } else if c == 0x31 {
+        1UL
+      } else {
+        return text
       }
       v = (v << 1) | d
     }
@@ -167,20 +185,20 @@ pub fn normalize_number(text : String) -> String {
       return text
     }
     let mut v : UInt64 = 0UL
-    for i in (start + 2)..<end {
-      let c = chars[i]
-      if c < '0' || c > '7' {
+    for i = start + 2; i < end; i = i + 1 {
+      let c = t.code_unit_at(i).to_int()
+      if c < 0x30 || c > 0x37 {
         return text
       }
-      v = (v << 3) | (c.to_int() - '0'.to_int()).to_uint64()
+      v = (v << 3) | (c - 0x30).to_uint64()
     }
     return if neg { "-" + v.to_string() } else { v.to_string() }
   }
-  let cleaned_b = StringBuilder()
-  for i in 0..<end {
-    cleaned_b.write_char(chars[i])
+  let cleaned = if end == len {
+    t
+  } else {
+    t.clamped_view(start=0, end~).to_owned()
   }
-  let cleaned = cleaned_b.to_string()
   let ok = Ref(true)
   let v = @string.parse_double(cleaned) catch {
     _ => {
@@ -246,114 +264,275 @@ fn un_op_text(op : UnOp) -> String {
 }
 
 ///|
-fn ser_expr(expr : Expr) -> String {
+fn write_expr(expr : Expr, out : StringBuilder) -> Unit {
   match expr {
-    Num(text) => "[5,\{esc(normalize_number(text))}]"
-    Bool(b) => if b { "true" } else { "false" }
-    Null => "[106]"
-    Str(s) => "[103,\{esc(s)}]"
-    Var(name) => esc(name)
-    Bin(op, l, r) => "[1,\{ser_expr(l)},\{esc(bin_op_text(op))},\{ser_expr(r)}]"
-    Log(op, l, r) => "[3,\{ser_expr(l)},\{esc(log_op_text(op))},\{ser_expr(r)}]"
-    Un(op, e) => "[4,\{esc(un_op_text(op))},\{ser_expr(e)}]"
-    Ternary(c, a, b) => "[105,\{ser_expr(c)},\{ser_expr(a)},\{ser_expr(b)}]"
-    Index(obj, idx) => "[8,\{ser_expr(obj)},\{ser_expr(idx)}]"
+    Num(text) => {
+      out.write_string("[5,")
+      write_esc(normalize_number(text), out)
+      out.write_char(']')
+    }
+    Bool(b) => out.write_string(if b { "true" } else { "false" })
+    Null => out.write_string("[106]")
+    Str(s) => {
+      out.write_string("[103,")
+      write_esc(s, out)
+      out.write_char(']')
+    }
+    Var(name) => write_esc(name, out)
+    Bin(op, l, r) => {
+      out.write_string("[1,")
+      write_expr(l, out)
+      out.write_char(',')
+      write_esc(bin_op_text(op), out)
+      out.write_char(',')
+      write_expr(r, out)
+      out.write_char(']')
+    }
+    Log(op, l, r) => {
+      out.write_string("[3,")
+      write_expr(l, out)
+      out.write_char(',')
+      write_esc(log_op_text(op), out)
+      out.write_char(',')
+      write_expr(r, out)
+      out.write_char(']')
+    }
+    Un(op, e) => {
+      out.write_string("[4,")
+      write_esc(un_op_text(op), out)
+      out.write_char(',')
+      write_expr(e, out)
+      out.write_char(']')
+    }
+    Ternary(c, a, b) => {
+      out.write_string("[105,")
+      write_expr(c, out)
+      out.write_char(',')
+      write_expr(a, out)
+      out.write_char(',')
+      write_expr(b, out)
+      out.write_char(']')
+    }
+    Index(obj, idx) => {
+      out.write_string("[8,")
+      write_expr(obj, out)
+      out.write_char(',')
+      write_expr(idx, out)
+      out.write_char(']')
+    }
     Member(obj, prop) =>
       // `this.x.y` flattens the head: inner member becomes the bare
       // string "this.x", outer stays [7, base, prop] (upstream encoding).
       match obj {
-        Var("this") => esc("this." + prop)
-        _ => "[7,\{ser_expr(obj)},\{esc(prop)}]"
+        Var("this") => write_esc("this." + prop, out)
+        _ => {
+          out.write_string("[7,")
+          write_expr(obj, out)
+          out.write_char(',')
+          write_esc(prop, out)
+          out.write_char(']')
+        }
       }
     Call(callee, args) => {
-      let arg_list = args.map(a => ser_expr(a)).join(",")
-      "[6,\{esc(callee)},[\{arg_list}]]"
+      out.write_string("[6,")
+      write_esc(callee, out)
+      out.write_string(",[")
+      for i in 0..<args.length() {
+        if i > 0 {
+          out.write_char(',')
+        }
+        write_expr(args[i], out)
+      }
+      out.write_string("]]")
     }
-    ArrayLit(elems) => "[100,[\{elems.map(e => ser_expr(e)).join(",")}]]"
+    ArrayLit(elems) => {
+      out.write_string("[100,[")
+      for i in 0..<elems.length() {
+        if i > 0 {
+          out.write_char(',')
+        }
+        write_expr(elems[i], out)
+      }
+      out.write_string("]]")
+    }
     ObjectLit(fields) => {
-      let parts = fields.map(pair => "\{key_of(pair.0)}:\{ser_expr(pair.1)}")
-      "[104,{\{parts.join(",")}}]"
+      out.write_string("[104,{")
+      for i in 0..<fields.length() {
+        if i > 0 {
+          out.write_char(',')
+        }
+        write_key(fields[i].0, out)
+        out.write_char(':')
+        write_expr(fields[i].1, out)
+      }
+      out.write_string("}]")
     }
   }
 }
 
 ///|
-fn ser_block(block : Stmt) -> String {
+fn write_stmt_list(stmts : Array[Stmt], out : StringBuilder) -> Unit {
+  for i in 0..<stmts.length() {
+    if i > 0 {
+      out.write_char(',')
+    }
+    write_stmt(stmts[i], out)
+  }
+}
+
+///|
+fn write_block(block : Stmt, out : StringBuilder) -> Unit {
+  out.write_string("[0,[")
   match block {
-    Block(stmts) => "[0,[\{stmts.map(s => ser_stmt(s)).join(",")}]]"
-    other => "[0,[\{ser_stmt(other)}]]"
+    Block(stmts) => write_stmt_list(stmts, out)
+    other => write_stmt(other, out)
   }
+  out.write_string("]]")
 }
 
 ///|
-fn ser_stmt(stmt : Stmt) -> String {
+fn write_stmt(stmt : Stmt, out : StringBuilder) -> Unit {
   match stmt {
-    Block(stmts) => "[0,[\{stmts.map(s => ser_stmt(s)).join(",")}]]"
-    Let(name, mutable, init) =>
-      if mutable {
-        "[12,\{esc(name)},\{ser_expr(init)}]"
-      } else {
-        "[13,\{esc(name)},\{ser_expr(init)}]"
-      }
-    Assign(target, op, value) =>
-      "[2,\{ser_target(target)},\{esc(op)},\{ser_expr(value)}]"
-    ExprStmt(e) => ser_expr(e)
-    Return(Some(e)) => "[10,\{ser_expr(e)}]"
-    Return(None) => "[10]"
+    Block(stmts) => {
+      out.write_string("[0,[")
+      write_stmt_list(stmts, out)
+      out.write_string("]]")
+    }
+    Let(name, mutable, init) => {
+      out.write_string(if mutable { "[12," } else { "[13," })
+      write_esc(name, out)
+      out.write_char(',')
+      write_expr(init, out)
+      out.write_char(']')
+    }
+    Assign(target, op, value) => {
+      out.write_string("[2,")
+      write_target(target, out)
+      out.write_char(',')
+      write_esc(op, out)
+      out.write_char(',')
+      write_expr(value, out)
+      out.write_char(']')
+    }
+    ExprStmt(e) => write_expr(e, out)
+    Return(Some(e)) => {
+      out.write_string("[10,")
+      write_expr(e, out)
+      out.write_char(']')
+    }
+    Return(None) => out.write_string("[10]")
     If(cond, then_block, else_block) => {
-      let base = "[11,\{ser_expr(cond)},\{ser_block(then_block)}"
+      out.write_string("[11,")
+      write_expr(cond, out)
+      out.write_char(',')
+      write_block(then_block, out)
       match else_block {
-        Some(b) => base + ",\{ser_block(b)}]"
-        None => base + "]"
+        Some(b) => {
+          out.write_char(',')
+          write_block(b, out)
+          out.write_char(']')
+        }
+        None => out.write_char(']')
       }
     }
-    For(init, cond, update, body) =>
-      "[14,\{ser_stmt(init)},\{ser_expr(cond)},\{ser_stmt(update)},\{ser_block(body)}]"
+    For(init, cond, update, body) => {
+      out.write_string("[14,")
+      write_stmt(init, out)
+      out.write_char(',')
+      write_expr(cond, out)
+      out.write_char(',')
+      write_stmt(update, out)
+      out.write_char(',')
+      write_block(body, out)
+      out.write_char(']')
+    }
     ForOf(name, mutable, iter, body) => {
-      let decl = if mutable { "[12,\{esc(name)}]" } else { "[13,\{esc(name)}]" }
-      "[18,\{decl},\{ser_expr(iter)},\{ser_block(body)}]"
+      out.write_string(if mutable { "[18,[12," } else { "[18,[13," })
+      write_esc(name, out)
+      out.write_string("],")
+      write_expr(iter, out)
+      out.write_char(',')
+      write_block(body, out)
+      out.write_char(']')
     }
-    Break => "[17]"
-    Continue => "[16]"
+    Break => out.write_string("[17]")
+    Continue => out.write_string("[16]")
     Switch(disc, cases) => {
-      let case_strs = cases.map(fn(pair) {
-        let (case_expr, case_body) = pair
-        let stmts = match case_body {
-          Block(ss) => ss
-          other => [other]
+      out.write_string("[19,")
+      write_expr(disc, out)
+      out.write_string(",[")
+      for i in 0..<cases.length() {
+        if i > 0 {
+          out.write_char(',')
         }
-        let body_str = stmts.map(s => ser_stmt(s)).join(",")
+        let (case_expr, case_body) = cases[i]
+        out.write_char('[')
         match case_expr {
-          Some(e) => "[\{ser_expr(e)},[\{body_str}]]"
-          None => "[null,[\{body_str}]]"
+          Some(e) => write_expr(e, out)
+          None => out.write_string("null")
         }
-      })
-      "[19,\{ser_expr(disc)},[\{case_strs.join(",")}]]"
+        out.write_string(",[")
+        match case_body {
+          Block(ss) => write_stmt_list(ss, out)
+          other => write_stmt(other, out)
+        }
+        out.write_string("]]")
+      }
+      out.write_string("]]")
     }
-    Postfix(op, target) => "[102,\{esc(op)},\{ser_target(target)}]"
+    Postfix(op, target) => {
+      out.write_string("[102,")
+      write_esc(op, out)
+      out.write_char(',')
+      write_target(target, out)
+      out.write_char(']')
+    }
   }
 }
 
 ///|
-fn ser_target(target : Expr) -> String {
+fn write_target(target : Expr, out : StringBuilder) -> Unit {
   match target {
-    Var(name) => esc(name)
-    _ => ser_expr(target)
+    Var(name) => write_esc(name, out)
+    _ => write_expr(target, out)
   }
 }
 
 ///|
-fn ser_external(ext : External) -> String {
+fn write_external(ext : External, out : StringBuilder) -> Unit {
+  out.write_string("() => ")
   match ext {
-    F64(v) => "() => \{v.to_string()}"
-    I64(v) => "() => \{v.to_string()}"
-    Bool(b) => "() => \{if b { "true" } else { "false" }}"
-    Vec2F(x, y) => "() => [\{x.to_string()},\{y.to_string()}]"
-    Vec3F(x, y, z) =>
-      "() => [\{x.to_string()},\{y.to_string()},\{z.to_string()}]"
-    Vec4F(x, y, z, w) =>
-      "() => [\{x.to_string()},\{y.to_string()},\{z.to_string()},\{w.to_string()}]"
-    FnRef(name) => "() => \{name}"
+    F64(v) => out.write_string(v.to_string())
+    I64(v) => out.write_string(v.to_string())
+    Bool(b) => out.write_string(if b { "true" } else { "false" })
+    Vec2F(x, y) => {
+      out.write_char('[')
+      out.write_string(x.to_string())
+      out.write_char(',')
+      out.write_string(y.to_string())
+      out.write_char(']')
+    }
+    Vec3F(x, y, z) => {
+      out.write_char('[')
+      out.write_string(x.to_string())
+      out.write_char(',')
+      out.write_string(y.to_string())
+      out.write_char(',')
+      out.write_string(z.to_string())
+      out.write_char(']')
+    }
+    Vec4F(x, y, z, w) => {
+      out.write_char('[')
+      out.write_string(x.to_string())
+      out.write_char(',')
+      out.write_string(y.to_string())
+      out.write_char(',')
+      out.write_string(z.to_string())
+      out.write_char(',')
+      out.write_string(w.to_string())
+      out.write_char(']')
+    }
+    FnRef(name) => out.write_string(name)
   }
 }
 
@@ -361,64 +540,130 @@ fn ser_external(ext : External) -> String {
 /// Serialize a `GpuFn` to the plugin's metadata object form:
 /// `{v:2,name:"f",ast:{params:[...],body:[...]},externals:{...}}`.
 pub fn GpuFn::to_tinyest(self : GpuFn) -> String {
-  let params = self.params
-    .map(p => "{type:\"i\",name:\{esc(p.name)}}")
-    .join(",")
-  let ext_parts : Array[String] = []
-  for k, v in self.externals {
-    ext_parts.push("\{esc(k)}:\{ser_external(v)}")
+  let out = StringBuilder(capacity=512)
+  out.write_string("{v:2,name:")
+  write_esc(self.name, out)
+  out.write_string(",ast:{params:[")
+  for i in 0..<self.params.length() {
+    if i > 0 {
+      out.write_char(',')
+    }
+    out.write_string("{type:\"i\",name:")
+    write_esc(self.params[i].name, out)
+    out.write_char('}')
   }
-  let exts = ext_parts.join(",")
+  out.write_string("],body:")
+  write_block(self.body, out)
+  out.write_string("},externals:{")
+  let mut first_ext = true
+  for k, v in self.externals {
+    if !first_ext {
+      out.write_char(',')
+    }
+    first_ext = false
+    write_esc(k, out)
+    out.write_char(':')
+    write_external(v, out)
+  }
+  out.write_char('}')
   // Entry kind, storage bindings, param attributes, and the return
   // attribute are extension fields (no upstream precedent in the
   // `{v:2}` format): each is emitted only when non-default, so
   // plain fragment registrations serialize byte-identically to
   // before these fields existed.
-  let mut extra = ""
   match self.entry {
-    Vertex => extra = extra + ",entry:\"vertex\""
+    Vertex => out.write_string(",entry:\"vertex\"")
     Fragment => ()
-    Compute(x, y, z) => extra = extra + ",entry:\"compute(\{x},\{y},\{z})\""
+    Compute(x, y, z) => {
+      out.write_string(",entry:\"compute(")
+      out.write_object(x)
+      out.write_char(',')
+      out.write_object(y)
+      out.write_char(',')
+      out.write_object(z)
+      out.write_string(")\"")
+    }
   }
   if self.storage.length() > 0 {
-    let parts : Array[String] = []
-    for (name, elem) in self.storage {
-      parts.push("\{esc(name)}:\"\{type_name(elem)}\"")
+    out.write_string(",storage:{")
+    for i in 0..<self.storage.length() {
+      if i > 0 {
+        out.write_char(',')
+      }
+      let (name, elem) = self.storage[i]
+      write_esc(name, out)
+      out.write_string(":\"")
+      out.write_string(type_name(elem))
+      out.write_char('"')
     }
-    extra = extra + ",storage:{\{parts.join(",")}}"
+    out.write_char('}')
   }
   let mut any_attr = false
-  let attr_parts : Array[String] = []
   for i in 0..<self.params.length() {
     match param_attr_for(self.param_attrs, i) {
-      Some(a) => {
-        let fields : Array[String] = []
-        match a.location {
-          Some(n) => fields.push("location:\{n}")
-          None => ()
-        }
-        match a.builtin {
-          Some(b) => fields.push("builtin:\{esc(b)}")
-          None => ()
-        }
-        match a.interpolate {
-          Some(t) => fields.push("interpolate:\{esc(t)}")
-          None => ()
-        }
-        if fields.length() > 0 {
+      Some(a) =>
+        if a.location is Some(_) ||
+          a.builtin is Some(_) ||
+          a.interpolate is Some(_) {
           any_attr = true
+          break
         }
-        attr_parts.push("{\{fields.join(",")}}")
-      }
-      None => attr_parts.push("{}")
+      None => ()
     }
   }
   if any_attr {
-    extra = extra + ",param_attrs:[\{attr_parts.join(",")}]"
+    out.write_string(",param_attrs:[")
+    for i in 0..<self.params.length() {
+      if i > 0 {
+        out.write_char(',')
+      }
+      out.write_char('{')
+      match param_attr_for(self.param_attrs, i) {
+        Some(a) => {
+          let mut first_f = true
+          match a.location {
+            Some(n) => {
+              out.write_string("location:")
+              out.write_object(n)
+              first_f = false
+            }
+            None => ()
+          }
+          match a.builtin {
+            Some(b) => {
+              if !first_f {
+                out.write_char(',')
+              }
+              out.write_string("builtin:")
+              write_esc(b, out)
+              first_f = false
+            }
+            None => ()
+          }
+          match a.interpolate {
+            Some(t) => {
+              if !first_f {
+                out.write_char(',')
+              }
+              out.write_string("interpolate:")
+              write_esc(t, out)
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+      out.write_char('}')
+    }
+    out.write_char(']')
   }
   match self.ret_attr {
-    Some(a) => extra = extra + ",ret_attr:\{esc(a)}"
+    Some(a) => {
+      out.write_string(",ret_attr:")
+      write_esc(a, out)
+    }
     None => ()
   }
-  "{v:2,name:\{esc(self.name)},ast:{params:[\{params}],body:\{ser_block(self.body)}},externals:{\{exts}}\{extra}}"
+  out.write_char('}')
+  out.to_string()
 }

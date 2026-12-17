@@ -176,10 +176,7 @@ pub fn align_of(layout : Layout, space : AddressSpace) -> Int32 {
 /// `ArrayOf`).
 fn packed_size_of(layout : Layout, space : AddressSpace) -> Int32 {
   match layout {
-    StructOf(_, fields) => {
-      let (end, _) = struct_layout(fields, space)
-      end
-    }
+    StructOf(_, fields) => struct_end_offset(fields, space)
     UnstructOf(fields) => {
       let mut total = 0
       for (_, f) in fields {
@@ -224,10 +221,8 @@ pub fn stride_of(layout : Layout, space : AddressSpace) -> Int32 {
           stride_of(inner, space)
         _ => size_of(layout, space)
       }
-    StructOf(_, fields) => {
-      let (size, _) = struct_layout(fields, space)
-      round_up(size, align_of(layout, space))
-    }
+    StructOf(_, fields) =>
+      round_up(struct_end_offset(fields, space), align_of(layout, space))
     _ => size_of(layout, space)
   }
 }
@@ -254,10 +249,8 @@ pub fn size_of(layout : Layout, space : AddressSpace) -> Int32 {
     // creation (`stride_of * count`), not here.
     RuntimeArrayOf(_) => 0
     DisarrayOf(elem, count) => packed_size_of(elem, space) * count.max(0)
-    StructOf(_, fields) => {
-      let (size, _) = struct_layout(fields, space)
-      round_up(size, align_of(layout, space))
-    }
+    StructOf(_, fields) =>
+      round_up(struct_end_offset(fields, space), align_of(layout, space))
     UnstructOf(_) => packed_size_of(layout, space)
     Aligned(_, inner) => size_of(inner, space)
     Sized(n, inner) => n.max(size_of(inner, space))
@@ -265,11 +258,31 @@ pub fn size_of(layout : Layout, space : AddressSpace) -> Int32 {
 }
 
 ///|
+fn struct_end_offset(
+  fields : Array[(String, Layout)],
+  space : AddressSpace,
+) -> Int32 {
+  let mut cursor = 0
+  for (_, fty) in fields {
+    // WGSL uniform address-space rule (SS14.4.2): a struct-typed
+    // member is aligned to at least 16 bytes and occupies a
+    // multiple-of-16 footprint. (naga-verified.)
+    let nested_struct = space == Uniform && is_struct_layout(fty)
+    let base_a = align_of(fty, space)
+    let a = if nested_struct { base_a.max(16) } else { base_a }
+    cursor = round_up(cursor, a)
+    let footprint = size_of(fty, space)
+    cursor += if nested_struct { round_up(footprint, 16) } else { footprint }
+  }
+  cursor
+}
+
+///|
 fn struct_layout(
   fields : Array[(String, Layout)],
   space : AddressSpace,
 ) -> (Int32, Array[Int32]) {
-  let offsets : Array[Int32] = []
+  let offsets : Array[Int32] = Array(capacity=fields.length())
   let mut cursor = 0
   for (_, fty) in fields {
     // WGSL uniform address-space rule (SS14.4.2): a struct-typed
@@ -291,18 +304,6 @@ fn struct_layout(
 }
 
 ///|
-fn packed_offsets(
-  fields : Array[(String, Layout)],
-  space : AddressSpace,
-) -> Array[Int32] {
-  let offsets : Array[Int32] = []
-  let mut cursor = 0
-  for (_, fty) in fields {
-    offsets.push(cursor)
-    cursor += packed_size_of(fty, space)
-  }
-  offsets
-}
 
 ///|
 /// Field offsets of a struct layout, in declaration order. A
@@ -665,6 +666,14 @@ fn double_to_f16_bits(v : Double) -> UInt16 {
 ///|
 fn pad_to(writer : @gpu.ByteWriter, offset : Int32) -> Unit {
   let mut cur = writer.length()
+  if offset <= cur {
+    return
+  }
+  writer.reserve(offset - cur)
+  while cur + 4 <= offset {
+    writer.put_u32(0U)
+    cur += 4
+  }
   while cur < offset {
     writer.put_u8(b'\x00')
     cur += 1
@@ -831,19 +840,32 @@ fn pack_into(
     (StructOf(sname, fields), FieldsOf(values)) => {
       require_len(values.length(), fields.length(), "struct " + sname)
       let base = writer.length()
-      let (_, offsets) = struct_layout(fields, space)
+      let mut cursor = 0
       for i in 0..<fields.length() {
-        pad_to(writer, base + offsets[i])
-        pack_into(writer, fields[i].1, values[i], space)
+        let fty = fields[i].1
+        let nested_struct = space == Uniform && is_struct_layout(fty)
+        let base_a = align_of(fty, space)
+        let a = if nested_struct { base_a.max(16) } else { base_a }
+        cursor = round_up(cursor, a)
+        pad_to(writer, base + cursor)
+        pack_into(writer, fty, values[i], space)
+        let footprint = size_of(fty, space)
+        cursor += if nested_struct {
+          round_up(footprint, 16)
+        } else {
+          footprint
+        }
       }
     }
     (UnstructOf(fields), FieldsOf(values)) => {
       require_len(values.length(), fields.length(), "unstruct")
       let base = writer.length()
-      let offsets = packed_offsets(fields, space)
+      let mut cursor = 0
       for i in 0..<fields.length() {
-        pad_to(writer, base + offsets[i])
-        pack_into(writer, fields[i].1, values[i], space)
+        let fty = fields[i].1
+        pad_to(writer, base + cursor)
+        pack_into(writer, fty, values[i], space)
+        cursor += packed_size_of(fty, space)
       }
     }
     (Aligned(_, inner), value) => pack_into(writer, inner, value, space)
@@ -857,6 +879,47 @@ fn pack_into(
 }
 
 ///|
+fn runtime_stride_if_runtime(layout : Layout, space : AddressSpace) -> Int32? {
+  let mut cur = layout
+  for ;; {
+    match cur {
+      RuntimeArrayOf(_) => return Some(stride_of(cur, space))
+      Aligned(_, inner) | Sized(_, inner) => cur = inner
+      _ => return None
+    }
+  }
+}
+
+///|
+fn pack_capacity_hint(
+  layout : Layout,
+  value : Value,
+  space : AddressSpace,
+) -> Int32 {
+  match (layout, value) {
+    (RuntimeArrayOf(_), ElemsOf(items)) =>
+      stride_of(layout, space) * items.length()
+    (StructOf(_, fields), FieldsOf(values)) => {
+      let base = size_of(layout, space)
+      if fields.length() > 0 && values.length() == fields.length() {
+        let last_idx = fields.length() - 1
+        match
+          (
+            runtime_stride_if_runtime(fields[last_idx].1, space),
+            values[last_idx],
+          ) {
+          (Some(stride), ElemsOf(items)) => base + stride * items.length()
+          _ => base
+        }
+      } else {
+        base
+      }
+    }
+    _ => size_of(layout, space)
+  }
+}
+
+///|
 /// Pack `value` according to `layout` into bytes, zero-padded to the
 /// layout's WGSL size in the given address space.
 pub fn pack(
@@ -864,9 +927,10 @@ pub fn pack(
   value : Value,
   space~ : AddressSpace = Uniform,
 ) -> Bytes {
-  let writer = @gpu.ByteWriter::new(capacity=size_of(layout, space).max(16))
+  let writer = @gpu.ByteWriter::new(
+    capacity=pack_capacity_hint(layout, value, space).max(16),
+  )
   pack_into(writer, layout, value, space)
   pad_to(writer, size_of(layout, space))
-  let view = writer.bytes_view()
-  Bytes::makei(view.length(), i => view[i])
+  writer.bytes_view().to_owned()
 }

@@ -69,7 +69,11 @@ pub fn buffer_bytes(
   if cur == target {
     packed
   } else {
-    Bytes::makei(target, fn(i) { if i < cur { packed[i] } else { b'\x00' } })
+    let out = FixedArray::make(target, b'\x00')
+    for i in 0..<cur {
+      out[i] = packed[i]
+    }
+    out.unsafe_reinterpret_as_bytes()
   }
 }
 
@@ -103,8 +107,24 @@ pub fn min_binding_size_of(layout : Layout, space : AddressSpace) -> Int32 {
       }
       let last = fields[fields.length() - 1]
       if is_runtime_array_layout(last.1) {
-        let offsets = field_offsets(fields, space)
-        let last_off = offsets[offsets.length() - 1]
+        let mut cursor = 0
+        let mut last_off = 0
+        for i in 0..<fields.length() {
+          let fty = fields[i].1
+          let nested_struct = space == Uniform && is_struct_layout(fty)
+          let base_a = align_of(fty, space)
+          let a = if nested_struct { base_a.max(16) } else { base_a }
+          cursor = round_up(cursor, a)
+          last_off = cursor
+          if i + 1 < fields.length() {
+            let footprint = size_of(fty, space)
+            cursor += if nested_struct {
+              round_up(footprint, 16)
+            } else {
+              footprint
+            }
+          }
+        }
         // WGSL minimum size for a struct ending in a runtime-sized
         // array is `OffsetOf(last) + ArrayStride(last)` — no
         // round-up to the outer struct alignment (that would
@@ -1379,7 +1399,7 @@ fn decl_f16_bits_to_double(bits : UInt16) -> Double {
 ///|
 /// `n` consecutive f32 components at `offset` as a `VecOf`.
 fn decl_read_vec_f(bytes : Bytes, offset : Int32, n : Int32) -> Value {
-  let xs : Array[Double] = []
+  let xs : Array[Double] = Array(capacity=n.max(0))
   for i in 0..<n {
     xs.push(decl_read_f64_at(bytes, offset + i * 4))
   }
@@ -1390,7 +1410,7 @@ fn decl_read_vec_f(bytes : Bytes, offset : Int32, n : Int32) -> Value {
 /// `n` consecutive i32 components at `offset` as a `VecOf` of
 /// doubles (exact: f64 represents every i32).
 fn decl_read_vec_i(bytes : Bytes, offset : Int32, n : Int32) -> Value {
-  let xs : Array[Double] = []
+  let xs : Array[Double] = Array(capacity=n.max(0))
   for i in 0..<n {
     xs.push(decl_read_i32_at(bytes, offset + i * 4).to_double())
   }
@@ -1401,7 +1421,7 @@ fn decl_read_vec_i(bytes : Bytes, offset : Int32, n : Int32) -> Value {
 /// `n` consecutive u32 components at `offset` as a `VecOf` of
 /// doubles (exact: f64 represents every u32).
 fn decl_read_vec_u(bytes : Bytes, offset : Int32, n : Int32) -> Value {
-  let xs : Array[Double] = []
+  let xs : Array[Double] = Array(capacity=n.max(0))
   for i in 0..<n {
     xs.push(decl_read_u32_at(bytes, offset + i * 4).to_double())
   }
@@ -1412,7 +1432,7 @@ fn decl_read_vec_u(bytes : Bytes, offset : Int32, n : Int32) -> Value {
 /// `n` consecutive f16 components at `offset` as a `VecOf` of
 /// widened doubles.
 fn decl_read_vec_h(bytes : Bytes, offset : Int32, n : Int32) -> Value {
-  let xs : Array[Double] = []
+  let xs : Array[Double] = Array(capacity=n.max(0))
   for i in 0..<n {
     xs.push(decl_f16_bits_to_double(decl_read_u16_at(bytes, offset + i * 2)))
   }
@@ -1454,7 +1474,7 @@ fn decl_unpack_at(
     Vec4h => decl_read_vec_h(bytes, offset, 4)
     Mat2f => decl_read_vec_f(bytes, offset, 4)
     Mat3f => {
-      let xs : Array[Double] = []
+      let xs : Array[Double] = Array(capacity=9)
       for c in 0..<3 {
         let base = offset + c * 16
         xs.push(decl_read_f64_at(bytes, base))
@@ -1466,7 +1486,7 @@ fn decl_unpack_at(
     Mat4f => decl_read_vec_f(bytes, offset, 16)
     ArrayOf(elem, count) => {
       let stride = stride_of(layout, space)
-      let items : Array[Value] = []
+      let items : Array[Value] = Array(capacity=count.max(0))
       for i in 0..<count.max(0) {
         items.push(decl_unpack_at(elem, space, bytes, offset + i * stride))
       }
@@ -1474,7 +1494,7 @@ fn decl_unpack_at(
     }
     DisarrayOf(elem, count) => {
       let stride = decl_packed_size(elem, space)
-      let items : Array[Value] = []
+      let items : Array[Value] = Array(capacity=count.max(0))
       for i in 0..<count.max(0) {
         items.push(decl_unpack_at(elem, space, bytes, offset + i * stride))
       }
@@ -1503,24 +1523,35 @@ fn decl_unpack_at(
           full
         }
       }
-      let items : Array[Value] = []
+      let items : Array[Value] = Array(capacity=count.max(0))
       for i in 0..<count {
         items.push(decl_unpack_at(elem, space, bytes, offset + i * stride))
       }
       ElemsOf(items)
     }
     StructOf(_, fields) => {
-      let offsets = field_offsets(fields, space)
-      let values : Array[Value] = []
+      let values : Array[Value] = Array(capacity=fields.length())
+      let mut cursor = 0
       for i in 0..<fields.length() {
-        values.push(
-          decl_unpack_at(fields[i].1, space, bytes, offset + offsets[i]),
-        )
+        let fty = fields[i].1
+        let nested_struct = space == Uniform && is_struct_layout(fty)
+        let base_a = align_of(fty, space)
+        let a = if nested_struct { base_a.max(16) } else { base_a }
+        cursor = round_up(cursor, a)
+        values.push(decl_unpack_at(fty, space, bytes, offset + cursor))
+        if i + 1 < fields.length() {
+          let footprint = size_of(fty, space)
+          cursor += if nested_struct {
+            round_up(footprint, 16)
+          } else {
+            footprint
+          }
+        }
       }
       FieldsOf(values)
     }
     UnstructOf(fields) => {
-      let values : Array[Value] = []
+      let values : Array[Value] = Array(capacity=fields.length())
       let mut cur = offset
       for (_, f) in fields {
         values.push(decl_unpack_at(f, space, bytes, cur))
@@ -1558,18 +1589,33 @@ pub fn patch_bytes(
 ) -> Bytes {
   match layout {
     StructOf(_, fields) => {
-      let offsets = field_offsets(fields, space)
-      let packed_entries : Array[(Int32, Layout, Bytes)] = []
       let mut target = buffer_size(layout, space~)
+      let all = @gpu.ByteWriter::new(capacity=target.max(64))
+      let entries : Array[(Int32, Layout, Int32, Int32)] = Array(
+        capacity=patch.length(),
+      )
       for (name, value) in patch {
         let mut found = false
         let mut found_offset = 0
         let mut found_layout : Layout = F32
+        let mut cursor = 0
         for i in 0..<fields.length() {
-          if fields[i].0 == name && !found {
+          let (fname, fty) = fields[i]
+          let nested_struct = space == Uniform && is_struct_layout(fty)
+          let base_a = align_of(fty, space)
+          let a = if nested_struct { base_a.max(16) } else { base_a }
+          cursor = round_up(cursor, a)
+          if fname == name {
             found = true
-            found_offset = offsets[i]
-            found_layout = fields[i].1
+            found_offset = cursor
+            found_layout = fty
+            break
+          }
+          let footprint = size_of(fty, space)
+          cursor += if nested_struct {
+            round_up(footprint, 16)
+          } else {
+            footprint
           }
         }
         if !found {
@@ -1578,25 +1624,30 @@ pub fn patch_bytes(
             "in struct layout",
           )
         }
-        let packed = pack(found_layout, value, space~)
-        let end = found_offset + packed.length()
+        let start = all.length()
+        pack_into(all, found_layout, value, space)
+        pad_to(all, start + size_of(found_layout, space))
+        let len = all.length() - start
+        let end = found_offset + len
         if end > target {
           target = end
         }
-        packed_entries.push((found_offset, found_layout, packed))
+        entries.push((found_offset, found_layout, start, len))
       }
+      let view = all.bytes_view()
       let out = FixedArray::make(target, b'\x00')
-      for (off, flayout, packed) in packed_entries {
+      for entry in entries {
+        let (off, flayout, start, len) = entry
         let footprint = if is_runtime_array_layout(flayout) {
-          packed.length()
+          len
         } else {
-          size_of(flayout, space).min(packed.length())
+          size_of(flayout, space).min(len)
         }
         for j in 0..<footprint {
-          out[off + j] = packed[j]
+          out[off + j] = view[start + j]
         }
       }
-      Bytes::makei(target, i => out[i])
+      out.unsafe_reinterpret_as_bytes()
     }
     _ =>
       abort(
