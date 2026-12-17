@@ -868,6 +868,35 @@ fn append_vertex_attribs(
         "TypeGpu declare vertex_layout_for: scalar f16 has no " +
         "@gpu.VertexFormat (only Float16x2/Float16x4 exist)",
       )
+    U16 =>
+      abort(
+        "TypeGpu declare vertex_layout_for: U16 is an index/host scalar with no WGSL vertex attribute format",
+      )
+    AtomicU32 | AtomicI32 =>
+      abort(
+        "TypeGpu declare vertex_layout_for: atomics cannot be vertex attributes",
+      )
+    Vec2b | Vec3b | Vec4b =>
+      abort(
+        "TypeGpu declare vertex_layout_for: bool vectors cannot be vertex attributes",
+      )
+    RawBuffer(_) =>
+      abort(
+        "TypeGpu declare vertex_layout_for: RawBuffer cannot be a vertex attribute",
+      )
+    VertexPacked(fmt) =>
+      match fmt.to_vertex_format() {
+        Some(vfmt) => {
+          push_vertex_attrib(attribs, vfmt, offset, location, buffer_slot)
+          (offset + fmt.byte_size(), location + 1)
+        }
+        None =>
+          abort(
+            "TypeGpu declare vertex_layout_for: " +
+            fmt.name() +
+            " has no @gpu.VertexFormat in opraying/webgpu (unorm10-10-10-2 / unorm8x4-bgra are host-pack only)",
+          )
+      }
     Vec2f => {
       push_vertex_attrib(
         attribs,
@@ -1191,7 +1220,8 @@ fn decl_packed_size(layout : Layout, space : AddressSpace) -> Int32 {
 ///   packed-vs-`size_of` agreement.
 pub fn is_contiguous(layout : Layout, space : AddressSpace) -> Bool {
   match layout {
-    F32 | I32 | U32 | Bool | F16 => true
+    F32 | I32 | U32 | Bool | F16 | U16 | AtomicU32 | AtomicI32 | RawBuffer(_) =>
+      true
     Vec2f
     | Vec3f
     | Vec4f
@@ -1203,7 +1233,11 @@ pub fn is_contiguous(layout : Layout, space : AddressSpace) -> Bool {
     | Vec4u
     | Vec2h
     | Vec3h
-    | Vec4h => true
+    | Vec4h
+    | Vec2b
+    | Vec3b
+    | Vec4b
+    | VertexPacked(_) => true
     Mat2f | Mat4f => true
     Mat3f => false
     ArrayOf(elem, count) =>
@@ -1450,6 +1484,117 @@ fn decl_read_vec_h(bytes : Bytes, offset : Int32, n : Int32) -> Value {
 }
 
 ///|
+fn decl_read_u8_at(bytes : Bytes, offset : Int32) -> Int32 {
+  if offset < 0 || offset >= bytes.length() {
+    abort(
+      "TypeGpu declare unpack: cannot read 1 byte at offset " +
+      "\{offset} from a \{bytes.length()}-byte buffer",
+    )
+  }
+  bytes[offset].to_int()
+}
+
+///|
+fn decl_read_s8_at(bytes : Bytes, offset : Int32) -> Int32 {
+  let u = decl_read_u8_at(bytes, offset)
+  if u >= 128 {
+    u - 256
+  } else {
+    u
+  }
+}
+
+///|
+fn decl_read_i16_at(bytes : Bytes, offset : Int32) -> Int32 {
+  let u = decl_read_u16_at(bytes, offset).to_int()
+  if u >= 32768 {
+    u - 65536
+  } else {
+    u
+  }
+}
+
+///|
+fn decl_unpack_vertex_packed(
+  fmt : VertexPackedFormat,
+  bytes : Bytes,
+  offset : Int32,
+) -> Value {
+  let xs : Array[Double] = Array(capacity=fmt.component_count())
+  match fmt {
+    Unorm8x2 | Unorm8x4 =>
+      for i in 0..<fmt.component_count() {
+        xs.push(decl_read_u8_at(bytes, offset + i).to_double() / 255.0)
+      }
+    Snorm8x2 | Snorm8x4 =>
+      for i in 0..<fmt.component_count() {
+        let q = decl_read_s8_at(bytes, offset + i).to_double() / 127.0
+        xs.push(if q < -1.0 { -1.0 } else { q })
+      }
+    Uint8x2 | Uint8x4 =>
+      for i in 0..<fmt.component_count() {
+        xs.push(decl_read_u8_at(bytes, offset + i).to_double())
+      }
+    Sint8x2 | Sint8x4 =>
+      for i in 0..<fmt.component_count() {
+        xs.push(decl_read_s8_at(bytes, offset + i).to_double())
+      }
+    Unorm16x2 | Unorm16x4 =>
+      for i in 0..<fmt.component_count() {
+        xs.push(
+          decl_read_u16_at(bytes, offset + i * 2).to_int().to_double() / 65535.0,
+        )
+      }
+    Snorm16x2 | Snorm16x4 =>
+      for i in 0..<fmt.component_count() {
+        let q = decl_read_i16_at(bytes, offset + i * 2).to_double() / 32767.0
+        xs.push(if q < -1.0 { -1.0 } else { q })
+      }
+    Uint16x2 | Uint16x4 =>
+      for i in 0..<fmt.component_count() {
+        xs.push(decl_read_u16_at(bytes, offset + i * 2).to_int().to_double())
+      }
+    Sint16x2 | Sint16x4 =>
+      for i in 0..<fmt.component_count() {
+        xs.push(decl_read_i16_at(bytes, offset + i * 2).to_double())
+      }
+    Unorm10_10_10_2 => {
+      let w = decl_read_u32_at(bytes, offset)
+      xs.push((w & 0x3FFU).to_int64().to_double() / 1023.0)
+      xs.push(((w >> 10) & 0x3FFU).to_int64().to_double() / 1023.0)
+      xs.push(((w >> 20) & 0x3FFU).to_int64().to_double() / 1023.0)
+      xs.push(((w >> 30) & 0x3U).to_int64().to_double() / 3.0)
+    }
+    Unorm8x4Bgra => {
+      let b = decl_read_u8_at(bytes, offset).to_double() / 255.0
+      let g = decl_read_u8_at(bytes, offset + 1).to_double() / 255.0
+      let r = decl_read_u8_at(bytes, offset + 2).to_double() / 255.0
+      let a = decl_read_u8_at(bytes, offset + 3).to_double() / 255.0
+      xs.push(r)
+      xs.push(g)
+      xs.push(b)
+      xs.push(a)
+    }
+  }
+  VecOf(xs)
+}
+
+///|
+fn decl_read_vec_b(bytes : Bytes, offset : Int32, n : Int32) -> Value {
+  let xs : Array[Double] = Array(capacity=n.max(0))
+  for i in 0..<n {
+    xs.push(
+      if decl_read_u32_at(bytes, offset + i * 4) != 0U {
+        1.0
+      } else {
+        0.0
+      },
+    )
+  }
+  VecOf(xs)
+}
+
+///|
 /// Read the value of `layout` at byte `offset` of `bytes` in
 /// `space` (the inverse of `schema.pack_into`): struct fields at
 /// `field_offsets`, array elements at `stride_of`, disarray elements
@@ -1466,10 +1611,25 @@ fn decl_unpack_at(
 ) -> Value {
   match layout {
     F32 => ScalarF(decl_read_f64_at(bytes, offset))
-    I32 => ScalarI(decl_read_i32_at(bytes, offset).to_int64())
-    U32 => ScalarU(decl_read_u32_at(bytes, offset))
+    I32 | AtomicI32 => ScalarI(decl_read_i32_at(bytes, offset).to_int64())
+    U32 | AtomicU32 => ScalarU(decl_read_u32_at(bytes, offset))
+    U16 => ScalarU(decl_read_u16_at(bytes, offset).to_uint())
     Bool => ScalarB(decl_read_u32_at(bytes, offset) != 0U)
     F16 => ScalarH(decl_read_u16_at(bytes, offset))
+    Vec2b => decl_read_vec_b(bytes, offset, 2)
+    Vec3b => decl_read_vec_b(bytes, offset, 3)
+    Vec4b => decl_read_vec_b(bytes, offset, 4)
+    RawBuffer(n) => {
+      let sz = n.max(0)
+      let items : Array[Value] = Array(capacity=sz)
+      for i in 0..<sz {
+        items.push(
+          ScalarU(decl_read_u8_at(bytes, offset + i).reinterpret_as_uint()),
+        )
+      }
+      ElemsOf(items)
+    }
+    VertexPacked(fmt) => decl_unpack_vertex_packed(fmt, bytes, offset)
     Vec2f => decl_read_vec_f(bytes, offset, 2)
     Vec3f => decl_read_vec_f(bytes, offset, 3)
     Vec4f => decl_read_vec_f(bytes, offset, 4)
@@ -1665,4 +1825,262 @@ pub fn patch_bytes(
         "(named top-level fields only; nested paths are not supported)",
       )
   }
+}
+
+///|
+/// One minimal byte-range write produced by `patch_ranges`.
+#derive(Eq, Debug)
+pub(all) struct PatchWrite {
+  offset : Int32
+  data : Bytes
+}
+
+///|
+fn unwrap_layout_decorators(layout : Layout) -> Layout {
+  let mut cur = layout
+  for ;; {
+    match cur {
+      Aligned(_, inner) | Sized(_, inner) => cur = inner
+      _ => return cur
+    }
+  }
+}
+
+///|
+fn parse_patch_index(s : String) -> Int32 {
+  if s.is_empty() {
+    abort("TypeGpu declare patch_ranges: empty index '[]' in path")
+  }
+  let mut v = 0
+  for c in s {
+    if !c.is_numeric() {
+      abort("TypeGpu declare patch_ranges: non-numeric index '[\{s}]' in path")
+    }
+    v = v * 10 + (c.to_int() - '0'.to_int())
+  }
+  v
+}
+
+///|
+fn resolve_patch_field(
+  layout : Layout,
+  space : AddressSpace,
+  fname : String,
+) -> (Int32, Layout, Bool) {
+  let inner = unwrap_layout_decorators(layout)
+  match inner {
+    StructOf(_, fields) => {
+      let mut cursor = 0
+      for i in 0..<fields.length() {
+        let (n, fty) = fields[i]
+        let nested_struct = space == Uniform && is_struct_layout(fty)
+        let base_a = align_of(fty, space)
+        let a = if nested_struct { base_a.max(16) } else { base_a }
+        cursor = round_up(cursor, a)
+        if n == fname {
+          return (cursor, fty, false)
+        }
+        let footprint = size_of(fty, space)
+        cursor += if nested_struct {
+          round_up(footprint, 16)
+        } else {
+          footprint
+        }
+      }
+      abort(
+        "TypeGpu declare patch_ranges: no field named '\{fname}' in StructOf",
+      )
+    }
+    UnstructOf(fields) => {
+      let mut cursor = 0
+      for item in fields {
+        let (n, fty) = item
+        if n == fname {
+          return (cursor, fty, true)
+        }
+        cursor += decl_packed_size(fty, space)
+      }
+      abort(
+        "TypeGpu declare patch_ranges: no field named '\{fname}' in UnstructOf",
+      )
+    }
+    _ =>
+      abort(
+        "TypeGpu declare patch_ranges: cannot access field '.\{fname}' on non-struct layout",
+      )
+  }
+}
+
+///|
+fn resolve_patch_index(
+  layout : Layout,
+  space : AddressSpace,
+  idx : Int32,
+) -> (Int32, Layout, Bool) {
+  let inner = unwrap_layout_decorators(layout)
+  match inner {
+    ArrayOf(elem, count) => {
+      if idx < 0 || idx >= count {
+        abort(
+          "TypeGpu declare patch_ranges: index \{idx} out of bounds (count=\{count})",
+        )
+      }
+      (idx * stride_of(inner, space), elem, false)
+    }
+    RuntimeArrayOf(elem) => {
+      if idx < 0 {
+        abort("TypeGpu declare patch_ranges: negative index \{idx}")
+      }
+      (idx * stride_of(inner, space), elem, false)
+    }
+    DisarrayOf(elem, count) => {
+      if idx < 0 || idx >= count {
+        abort(
+          "TypeGpu declare patch_ranges: index \{idx} out of bounds (count=\{count})",
+        )
+      }
+      (idx * decl_packed_size(elem, space), elem, true)
+    }
+    _ =>
+      abort(
+        "TypeGpu declare patch_ranges: cannot index [\{idx}] on non-array layout",
+      )
+  }
+}
+
+///|
+fn resolve_patch_path(
+  root : Layout,
+  space : AddressSpace,
+  path : String,
+) -> (Int32, Layout, Bool) {
+  if path.is_empty() {
+    return (0, root, false)
+  }
+  let mut cur_layout = root
+  let mut cur_offset = 0
+  let mut is_packed = false
+  for seg_view in path.split(".") {
+    let seg = seg_view.to_owned()
+    if seg.is_empty() {
+      abort("TypeGpu declare patch_ranges: empty segment in path '\{path}'")
+    }
+    let len = seg.length()
+    let mut pos = 0
+    while pos < len && seg.code_unit_at(pos) != 0x5B {
+      pos += 1
+    }
+    if pos > 0 {
+      let fname = seg.clamped_view(start=0, end=pos).to_owned()
+      let (step_off, next_layout, step_packed) = resolve_patch_field(
+        cur_layout, space, fname,
+      )
+      cur_offset += step_off
+      cur_layout = next_layout
+      is_packed = step_packed
+    }
+    while pos < len {
+      if seg.code_unit_at(pos) != 0x5B {
+        abort(
+          "TypeGpu declare patch_ranges: expected '[' in segment '\{seg}' of path '\{path}'",
+        )
+      }
+      let close = match seg.clamped_view(start=pos + 1).find("]") {
+        Some(rel) => pos + 1 + rel
+        None =>
+          abort(
+            "TypeGpu declare patch_ranges: missing ']' in segment '\{seg}' of path '\{path}'",
+          )
+      }
+      let idx_str = seg.clamped_view(start=pos + 1, end=close).to_owned()
+      let idx = parse_patch_index(idx_str)
+      let (step_off, next_layout, step_packed) = resolve_patch_index(
+        cur_layout, space, idx,
+      )
+      cur_offset += step_off
+      cur_layout = next_layout
+      is_packed = step_packed
+      pos = close + 1
+    }
+  }
+  (cur_offset, cur_layout, is_packed)
+}
+
+///|
+/// Resolve dotted/indexed field paths (`"cam.pos"`, `"items[2].tint"`, `"[3].w"`)
+/// into minimal merged non-overlapping `(offset, Bytes)` writes in ascending
+/// offset order. When patches overlap, later entries in `patches` win.
+pub fn patch_ranges(
+  layout : Layout,
+  space : AddressSpace,
+  patches : ArrayView[(String, Value)],
+) -> Array[PatchWrite] {
+  if patches.is_empty() {
+    return []
+  }
+  let raw : Array[(Int32, Bytes, Int32)] = Array(capacity=patches.length())
+  for i in 0..<patches.length() {
+    let (path, value) = patches[i]
+    let (offset, target_layout, is_packed) = resolve_patch_path(
+      layout, space, path,
+    )
+    let writer = @gpu.ByteWriter::new(
+      capacity=pack_capacity_hint(target_layout, value, space).max(16),
+    )
+    pack_into(writer, target_layout, value, space)
+    if !is_runtime_array_layout(target_layout) {
+      let target_sz = if is_packed {
+        decl_packed_size(target_layout, space)
+      } else {
+        size_of(target_layout, space)
+      }
+      pad_to(writer, target_sz)
+    }
+    let bytes = writer.bytes_view().to_owned()
+    if !bytes.is_empty() {
+      raw.push((offset, bytes, i))
+    }
+  }
+  if raw.is_empty() {
+    return []
+  }
+  raw.sort_by(fn(a, b) { if a.0 != b.0 { a.0 - b.0 } else { a.2 - b.2 } })
+  let out : Array[PatchWrite] = []
+  let mut g_start = 0
+  let mut group_start_off = raw[0].0
+  let mut group_end_off = raw[0].0 + raw[0].1.length()
+  let emit_group = fn(lo : Int32, hi : Int32, s_off : Int32, e_off : Int32) {
+    let group_items : Array[(Int32, Bytes, Int32)] = Array(capacity=hi - lo)
+    for k in lo..<hi {
+      group_items.push(raw[k])
+    }
+    group_items.sort_by(fn(a, b) { a.2 - b.2 })
+    let len = e_off - s_off
+    let buf = FixedArray::make(len, b'\x00')
+    for item in group_items {
+      let base = item.0 - s_off
+      let b = item.1
+      for j in 0..<b.length() {
+        buf[base + j] = b[j]
+      }
+    }
+    out.push({ offset: s_off, data: buf.unsafe_reinterpret_as_bytes(), })
+  }
+  for idx in 1..<raw.length() {
+    let item = raw[idx]
+    let item_start = item.0
+    let item_end = item_start + item.1.length()
+    if item_start <= group_end_off {
+      if item_end > group_end_off {
+        group_end_off = item_end
+      }
+    } else {
+      emit_group(g_start, idx, group_start_off, group_end_off)
+      g_start = idx
+      group_start_off = item_start
+      group_end_off = item_end
+    }
+  }
+  emit_group(g_start, raw.length(), group_start_off, group_end_off)
+  out
 }

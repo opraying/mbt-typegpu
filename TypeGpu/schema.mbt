@@ -70,6 +70,172 @@
 ///   packed elements overlap the following-field offsets.
 
 ///|
+/// Packed (loose) vertex-only formats: normalized / 8-bit / 16-bit / 10-10-10-2 / BGRA.
+#derive(Eq, Debug)
+pub(all) enum VertexPackedFormat {
+  Unorm8x2
+  Unorm8x4
+  Snorm8x2
+  Snorm8x4
+  Uint8x2
+  Uint8x4
+  Sint8x2
+  Sint8x4
+  Unorm16x2
+  Unorm16x4
+  Snorm16x2
+  Snorm16x4
+  Uint16x2
+  Uint16x4
+  Sint16x2
+  Sint16x4
+  Unorm10_10_10_2
+  Unorm8x4Bgra
+}
+
+///|
+/// Byte size of one packed vertex element.
+pub fn VertexPackedFormat::byte_size(self : VertexPackedFormat) -> Int32 {
+  match self {
+    Unorm8x2 | Snorm8x2 | Uint8x2 | Sint8x2 => 2
+    Unorm8x4
+    | Snorm8x4
+    | Uint8x4
+    | Sint8x4
+    | Unorm16x2
+    | Snorm16x2
+    | Uint16x2
+    | Sint16x2
+    | Unorm10_10_10_2
+    | Unorm8x4Bgra => 4
+    Unorm16x4 | Snorm16x4 | Uint16x4 | Sint16x4 => 8
+  }
+}
+
+///|
+/// Number of scalar components per vertex attribute (`2` or `4`).
+pub fn VertexPackedFormat::component_count(self : VertexPackedFormat) -> Int32 {
+  match self {
+    Unorm8x2
+    | Snorm8x2
+    | Uint8x2
+    | Sint8x2
+    | Unorm16x2
+    | Snorm16x2
+    | Uint16x2
+    | Sint16x2 => 2
+    Unorm8x4
+    | Snorm8x4
+    | Uint8x4
+    | Sint8x4
+    | Unorm16x4
+    | Snorm16x4
+    | Uint16x4
+    | Sint16x4
+    | Unorm10_10_10_2
+    | Unorm8x4Bgra => 4
+  }
+}
+
+///|
+/// Canonical WebGPU format spelling for a `VertexPackedFormat`.
+pub fn VertexPackedFormat::name(self : VertexPackedFormat) -> String {
+  match self {
+    Unorm8x2 => "unorm8x2"
+    Unorm8x4 => "unorm8x4"
+    Snorm8x2 => "snorm8x2"
+    Snorm8x4 => "snorm8x4"
+    Uint8x2 => "uint8x2"
+    Uint8x4 => "uint8x4"
+    Sint8x2 => "sint8x2"
+    Sint8x4 => "sint8x4"
+    Unorm16x2 => "unorm16x2"
+    Unorm16x4 => "unorm16x4"
+    Snorm16x2 => "snorm16x2"
+    Snorm16x4 => "snorm16x4"
+    Uint16x2 => "uint16x2"
+    Uint16x4 => "uint16x4"
+    Sint16x2 => "sint16x2"
+    Sint16x4 => "sint16x4"
+    Unorm10_10_10_2 => "unorm10-10-10-2"
+    Unorm8x4Bgra => "unorm8x4-bgra"
+  }
+}
+
+///|
+/// Parse a canonical WebGPU packed vertex format string back into `VertexPackedFormat`.
+fn vertex_packed_from_name(s : String) -> VertexPackedFormat? {
+  match s {
+    "unorm8x2" => Some(Unorm8x2)
+    "unorm8x4" => Some(Unorm8x4)
+    "snorm8x2" => Some(Snorm8x2)
+    "snorm8x4" => Some(Snorm8x4)
+    "uint8x2" => Some(Uint8x2)
+    "uint8x4" => Some(Uint8x4)
+    "sint8x2" => Some(Sint8x2)
+    "sint8x4" => Some(Sint8x4)
+    "unorm16x2" => Some(Unorm16x2)
+    "unorm16x4" => Some(Unorm16x4)
+    "snorm16x2" => Some(Snorm16x2)
+    "snorm16x4" => Some(Snorm16x4)
+    "uint16x2" => Some(Uint16x2)
+    "uint16x4" => Some(Uint16x4)
+    "sint16x2" => Some(Sint16x2)
+    "sint16x4" => Some(Sint16x4)
+    "unorm10-10-10-2" => Some(Unorm10_10_10_2)
+    "unorm8x4-bgra" => Some(Unorm8x4Bgra)
+    _ => None
+  }
+}
+
+///|
+/// Map to `@gpu.VertexFormat` when supported by `opraying/webgpu` (`None` for
+/// host-pack-only `Unorm10_10_10_2` and `Unorm8x4Bgra`).
+pub fn VertexPackedFormat::to_vertex_format(
+  self : VertexPackedFormat,
+) -> @gpu.VertexFormat? {
+  match self {
+    Unorm8x2 => Some(@gpu.VertexFormat::Unorm8x2)
+    Unorm8x4 => Some(@gpu.VertexFormat::Unorm8x4)
+    Snorm8x2 => Some(@gpu.VertexFormat::Snorm8x2)
+    Snorm8x4 => Some(@gpu.VertexFormat::Snorm8x4)
+    Uint8x2 => Some(@gpu.VertexFormat::Uint8x2)
+    Uint8x4 => Some(@gpu.VertexFormat::Uint8x4)
+    Sint8x2 => Some(@gpu.VertexFormat::Sint8x2)
+    Sint8x4 => Some(@gpu.VertexFormat::Sint8x4)
+    Unorm16x2 => Some(@gpu.VertexFormat::Unorm16x2)
+    Unorm16x4 => Some(@gpu.VertexFormat::Unorm16x4)
+    Snorm16x2 => Some(@gpu.VertexFormat::Snorm16x2)
+    Snorm16x4 => Some(@gpu.VertexFormat::Snorm16x4)
+    Uint16x2 => Some(@gpu.VertexFormat::Uint16x2)
+    Uint16x4 => Some(@gpu.VertexFormat::Uint16x4)
+    Sint16x2 => Some(@gpu.VertexFormat::Sint16x2)
+    Sint16x4 => Some(@gpu.VertexFormat::Sint16x4)
+    Unorm10_10_10_2 | Unorm8x4Bgra => None
+  }
+}
+
+///|
+/// WGSL vertex-shader input type produced by reading this packed format.
+pub fn VertexPackedFormat::wgsl_vertex_type(
+  self : VertexPackedFormat,
+) -> String {
+  match self {
+    Unorm8x2 | Snorm8x2 | Unorm16x2 | Snorm16x2 => "vec2f"
+    Unorm8x4
+    | Snorm8x4
+    | Unorm16x4
+    | Snorm16x4
+    | Unorm10_10_10_2
+    | Unorm8x4Bgra => "vec4f"
+    Uint8x2 | Uint16x2 => "vec2<u32>"
+    Uint8x4 | Uint16x4 => "vec4<u32>"
+    Sint8x2 | Sint16x2 => "vec2<i32>"
+    Sint8x4 | Sint16x4 => "vec4<i32>"
+  }
+}
+
+///|
 #derive(Eq, Debug)
 pub(all) enum Layout {
   F32
@@ -99,6 +265,14 @@ pub(all) enum Layout {
   Aligned(Int32, Layout)
   Sized(Int32, Layout)
   RuntimeArrayOf(Layout)
+  U16
+  AtomicU32
+  AtomicI32
+  Vec2b
+  Vec3b
+  Vec4b
+  RawBuffer(Int32)
+  VertexPacked(VertexPackedFormat)
 }
 
 ///|
@@ -148,15 +322,35 @@ fn has_layout_decorator(layout : Layout) -> Bool {
 /// `align_of(elem, space)`.
 pub fn align_of(layout : Layout, space : AddressSpace) -> Int32 {
   match layout {
-    F32 | I32 | U32 | Bool => 4
-    F16 => 2
-    Vec2f | Vec2i | Vec2u => 8
-    Vec3f | Vec4f | Vec3i | Vec4i | Vec3u | Vec4u => 16
+    F32 | I32 | U32 | Bool | AtomicU32 | AtomicI32 | RawBuffer(_) => 4
+    F16 | U16 => 2
+    Vec2f | Vec2i | Vec2u | Vec2b => 8
+    Vec3f | Vec4f | Vec3i | Vec4i | Vec3u | Vec4u | Vec3b | Vec4b => 16
     // WGSL half-float vectors: vec2<f16> align 4, vec3<f16>/vec4<f16> align 8.
     Vec2h => 4
     Vec3h | Vec4h => 8
     Mat2f => 8
     Mat3f | Mat4f => 16
+    VertexPacked(fmt) =>
+      match fmt {
+        Unorm8x2
+        | Unorm8x4
+        | Snorm8x2
+        | Snorm8x4
+        | Uint8x2
+        | Uint8x4
+        | Sint8x2
+        | Sint8x4 => 1
+        Unorm16x2
+        | Unorm16x4
+        | Snorm16x2
+        | Snorm16x4
+        | Uint16x2
+        | Uint16x4
+        | Sint16x2
+        | Sint16x4 => 2
+        Unorm10_10_10_2 | Unorm8x4Bgra => 4
+      }
     ArrayOf(elem, _) => align_of(elem, space)
     DisarrayOf(elem, _) => align_of(elem, space)
     RuntimeArrayOf(elem) => align_of(elem, space)
@@ -249,17 +443,19 @@ pub fn stride_of(layout : Layout, space : AddressSpace) -> Int32 {
 /// `max(n, size_of(x))`; for `Aligned`: the inner size).
 pub fn size_of(layout : Layout, space : AddressSpace) -> Int32 {
   match layout {
-    F32 | I32 | U32 | Bool => 4
-    F16 => 2
-    Vec2f | Vec2i | Vec2u => 8
-    Vec3f | Vec3i | Vec3u => 12
-    Vec4f | Vec4i | Vec4u => 16
+    F32 | I32 | U32 | Bool | AtomicU32 | AtomicI32 => 4
+    F16 | U16 => 2
+    Vec2f | Vec2i | Vec2u | Vec2b => 8
+    Vec3f | Vec3i | Vec3u | Vec3b => 12
+    Vec4f | Vec4i | Vec4u | Vec4b => 16
     Vec2h => 4
     Vec3h => 6
     Vec4h => 8
     Mat2f => 16
     Mat3f => 48
     Mat4f => 64
+    RawBuffer(n) => n.max(0)
+    VertexPacked(fmt) => fmt.byte_size()
     ArrayOf(_, count) => stride_of(layout, space) * count.max(0)
     // Fixed size only: runtime elements are sized at buffer
     // creation (`stride_of * count`), not here.
@@ -370,8 +566,27 @@ pub fn wgsl_type(layout : Layout) -> String {
     DisarrayOf(elem, count) => "array<\{wgsl_type(elem)}, \{count}>"
     StructOf(name, _) => name
     UnstructOf(_) => "Unstruct"
+    U16 => "u16"
+    AtomicU32 => "atomic<u32>"
+    AtomicI32 => "atomic<i32>"
+    Vec2b => "vec2<bool>"
+    Vec3b => "vec3<bool>"
+    Vec4b => "vec4<bool>"
+    RawBuffer(n) => "array<u32, \{(n.max(0) + 3) / 4}>"
+    VertexPacked(fmt) => fmt.wgsl_vertex_type()
     Aligned(_, inner) => wgsl_type(inner)
     Sized(_, inner) => wgsl_type(inner)
+  }
+}
+
+///|
+/// Whether a layout is a loose/packed vertex-only form (`VertexPacked`,
+/// `DisarrayOf`, `UnstructOf`, through `Aligned`/`Sized`).
+pub fn is_loose(layout : Layout) -> Bool {
+  match layout {
+    VertexPacked(_) | DisarrayOf(_, _) | UnstructOf(_) => true
+    Aligned(_, inner) | Sized(_, inner) => is_loose(inner)
+    _ => false
   }
 }
 
@@ -533,7 +748,9 @@ fn host_shareable_inner(
   allow_runtime : Bool,
 ) -> Bool {
   match layout {
-    Bool => false
+    Bool | U16 | Vec2b | Vec3b | Vec4b | VertexPacked(_) => false
+    AtomicU32 | AtomicI32 => space == Storage
+    RawBuffer(n) => n > 0 && n % 4 == 0
     RuntimeArrayOf(elem) =>
       allow_runtime &&
       !has_layout_decorator(elem) &&
@@ -714,6 +931,120 @@ fn require_len(xs_len : Int32, expected : Int32, label : String) -> Unit {
 }
 
 ///|
+
+///|
+fn pack_round_symmetric(x : Double) -> Int32 {
+  if x >= 0.0 {
+    (x + 0.5).floor().to_int()
+  } else {
+    -(0.5 - x).floor().to_int()
+  }
+}
+
+///|
+fn pack_clamp(x : Double, lo : Double, hi : Double) -> Double {
+  if x < lo {
+    lo
+  } else if x > hi {
+    hi
+  } else {
+    x
+  }
+}
+
+///|
+fn pack_vertex_packed(
+  writer : @gpu.ByteWriter,
+  fmt : VertexPackedFormat,
+  xs : Array[Double],
+) -> Unit {
+  require_len(xs.length(), fmt.component_count(), fmt.name())
+  match fmt {
+    Unorm8x2 | Unorm8x4 =>
+      for x in xs {
+        let q = pack_round_symmetric(pack_clamp(x, 0.0, 1.0) * 255.0)
+        writer.put_u8(q.max(0).min(255).to_byte())
+      }
+    Snorm8x2 | Snorm8x4 =>
+      for x in xs {
+        let q = pack_round_symmetric(pack_clamp(x, -1.0, 1.0) * 127.0)
+        writer.put_u8((q.max(-127).min(127) & 0xFF).to_byte())
+      }
+    Uint8x2 | Uint8x4 =>
+      for x in xs {
+        let q = pack_clamp(x.trunc(), 0.0, 255.0).to_int()
+        writer.put_u8((q.max(0).min(255) & 0xFF).to_byte())
+      }
+    Sint8x2 | Sint8x4 =>
+      for x in xs {
+        let q = pack_clamp(x.trunc(), -128.0, 127.0).to_int()
+        writer.put_u8((q.max(-128).min(127) & 0xFF).to_byte())
+      }
+    Unorm16x2 | Unorm16x4 =>
+      for x in xs {
+        let q = pack_round_symmetric(pack_clamp(x, 0.0, 1.0) * 65535.0)
+        put_u16_le(writer, q.max(0).min(65535).to_uint16())
+      }
+    Snorm16x2 | Snorm16x4 =>
+      for x in xs {
+        let q = pack_round_symmetric(pack_clamp(x, -1.0, 1.0) * 32767.0)
+        put_u16_le(writer, (q.max(-32767).min(32767) & 0xFFFF).to_uint16())
+      }
+    Uint16x2 | Uint16x4 =>
+      for x in xs {
+        let q = pack_clamp(x.trunc(), 0.0, 65535.0).to_int()
+        put_u16_le(writer, (q.max(0).min(65535) & 0xFFFF).to_uint16())
+      }
+    Sint16x2 | Sint16x4 =>
+      for x in xs {
+        let q = pack_clamp(x.trunc(), -32768.0, 32767.0).to_int()
+        put_u16_le(writer, (q.max(-32768).min(32767) & 0xFFFF).to_uint16())
+      }
+    Unorm10_10_10_2 => {
+      let r = pack_round_symmetric(pack_clamp(xs[0], 0.0, 1.0) * 1023.0)
+        .max(0)
+        .min(1023)
+        .reinterpret_as_uint()
+      let g = pack_round_symmetric(pack_clamp(xs[1], 0.0, 1.0) * 1023.0)
+        .max(0)
+        .min(1023)
+        .reinterpret_as_uint()
+      let b = pack_round_symmetric(pack_clamp(xs[2], 0.0, 1.0) * 1023.0)
+        .max(0)
+        .min(1023)
+        .reinterpret_as_uint()
+      let a = pack_round_symmetric(pack_clamp(xs[3], 0.0, 1.0) * 3.0)
+        .max(0)
+        .min(3)
+        .reinterpret_as_uint()
+      writer.put_u32(r | (g << 10) | (b << 20) | (a << 30))
+    }
+    Unorm8x4Bgra => {
+      let r = pack_round_symmetric(pack_clamp(xs[0], 0.0, 1.0) * 255.0)
+        .max(0)
+        .min(255)
+        .to_byte()
+      let g = pack_round_symmetric(pack_clamp(xs[1], 0.0, 1.0) * 255.0)
+        .max(0)
+        .min(255)
+        .to_byte()
+      let b = pack_round_symmetric(pack_clamp(xs[2], 0.0, 1.0) * 255.0)
+        .max(0)
+        .min(255)
+        .to_byte()
+      let a = pack_round_symmetric(pack_clamp(xs[3], 0.0, 1.0) * 255.0)
+        .max(0)
+        .min(255)
+        .to_byte()
+      writer.put_u8(b)
+      writer.put_u8(g)
+      writer.put_u8(r)
+      writer.put_u8(a)
+    }
+  }
+}
+
+///|
 fn pack_into(
   writer : @gpu.ByteWriter,
   layout : Layout,
@@ -722,9 +1053,52 @@ fn pack_into(
 ) -> Unit {
   match (layout, value) {
     (F32, ScalarF(v)) => writer.put_f32_double(v)
-    (I32, ScalarI(v)) => writer.put_i32(v.to_int())
-    (U32, ScalarU(v)) => writer.put_u32(v)
+    (I32, ScalarI(v)) | (AtomicI32, ScalarI(v)) => writer.put_i32(v.to_int())
+    (U32, ScalarU(v)) | (AtomicU32, ScalarU(v)) => writer.put_u32(v)
+    (U16, ScalarU(v)) => put_u16_le(writer, (v & 0xFFFFU).to_uint16())
     (Bool, ScalarB(b)) => writer.put_u32(if b { 1U } else { 0U })
+    (Vec2b, VecOf(xs)) => {
+      require_len(xs.length(), 2, "vec2<bool>")
+      for x in xs {
+        writer.put_u32(if x != 0.0 { 1U } else { 0U })
+      }
+    }
+    (Vec3b, VecOf(xs)) => {
+      require_len(xs.length(), 3, "vec3<bool>")
+      for x in xs {
+        writer.put_u32(if x != 0.0 { 1U } else { 0U })
+      }
+    }
+    (Vec4b, VecOf(xs)) => {
+      require_len(xs.length(), 4, "vec4<bool>")
+      for x in xs {
+        writer.put_u32(if x != 0.0 { 1U } else { 0U })
+      }
+    }
+    (RawBuffer(n), ElemsOf(items)) => {
+      let sz = n.max(0)
+      if items.length() > sz {
+        abort(
+          "TypeGpu schema pack: raw buffer size \{sz} exceeded by \{items.length()} items",
+        )
+      }
+      for item in items {
+        match item {
+          ScalarU(b) => writer.put_u8((b & 0xFFU).to_byte())
+          _ => abort("TypeGpu schema pack: RawBuffer expects ScalarU bytes")
+        }
+      }
+      for _ in items.length()..<sz {
+        writer.put_u8(b'\x00')
+      }
+    }
+    (RawBuffer(n), ScalarU(b)) => {
+      let byte_val = (b & 0xFFU).to_byte()
+      for _ in 0..<n.max(0) {
+        writer.put_u8(byte_val)
+      }
+    }
+    (VertexPacked(fmt), VecOf(xs)) => pack_vertex_packed(writer, fmt, xs)
     (F16, ScalarF(v)) => put_u16_le(writer, double_to_f16_bits(v))
     (F16, ScalarH(bits)) => put_u16_le(writer, bits)
     (Vec2f, VecOf(xs)) => {

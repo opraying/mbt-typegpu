@@ -26,6 +26,7 @@ pub(all) enum RootObject {
   BindGroup(@gpu.GpuBindGroup)
   RenderPipeline(@gpu.GpuRenderPipeline)
   ComputePipeline(@gpu.GpuComputePipeline)
+  QuerySet(@gpu.GpuQuerySet)
 }
 
 ///|
@@ -83,6 +84,7 @@ pub fn Root::dispose(self : Root) -> Unit {
       BindGroup(group) => group.release()
       RenderPipeline(pipeline) => pipeline.release()
       ComputePipeline(pipeline) => pipeline.release()
+      QuerySet(qs) => qs.destroy()
     }
     i -= 1
   }
@@ -260,19 +262,16 @@ pub fn Root::compute_layout(
 }
 
 ///|
-/// Build a bind group against `named` resolving entry names via
-/// the layout's name map (unknown names abort). The group is
-/// registered for release on dispose.
-pub fn Root::bind_group(
-  self : Root,
+fn create_bind_group_from_resources(
+  device : @gpu.GpuDevice,
   named : NamedLayout,
-  entries : Array[(String, @gpu.BindingResource)],
+  entries : ArrayView[(String, @gpu.BindingResource)],
   label~ : String = "",
 ) -> @gpu.GpuBindGroup raise @gpu.GpuError {
-  self.ensure_live("bind group")
   let seen : Map[String, Bool] = Map([])
   let group_entries : Array[@gpu.BindGroupEntry] = []
-  for (name, resource) in entries {
+  for entry in entries {
+    let (name, resource) = entry
     if seen.contains(name) {
       abort(
         "TypeGpu root bind_group: duplicate binding '" +
@@ -291,9 +290,24 @@ pub fn Root::bind_group(
         )
     }
   }
-  let group = self.device.create_bind_group(
-    named.layout,
-    group_entries[:],
+  device.create_bind_group(named.layout, group_entries[:], label~)
+}
+
+///|
+/// Build a bind group against `named` resolving entry names via
+/// the layout's name map (unknown names abort). The group is
+/// registered for release on dispose.
+pub fn Root::bind_group(
+  self : Root,
+  named : NamedLayout,
+  entries : Array[(String, @gpu.BindingResource)],
+  label~ : String = "",
+) -> @gpu.GpuBindGroup raise @gpu.GpuError {
+  self.ensure_live("bind group")
+  let group = create_bind_group_from_resources(
+    self.device,
+    named,
+    entries[:],
     label~,
   )
   self.register(BindGroup(group))

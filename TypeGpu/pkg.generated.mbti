@@ -85,6 +85,8 @@ pub fn is_contiguous(Layout, AddressSpace) -> Bool
 
 pub fn is_host_shareable(Layout, AddressSpace) -> Bool
 
+pub fn is_loose(Layout) -> Bool
+
 pub fn is_runtime_array_layout(Layout) -> Bool
 
 pub fn longest_contiguous_prefix(Layout, AddressSpace) -> Int32
@@ -99,9 +101,13 @@ pub fn pack(Layout, Value, space? : AddressSpace) -> Bytes
 
 pub fn patch_bytes(Layout, AddressSpace, Array[(String, Value)]) -> Bytes
 
+pub fn patch_ranges(Layout, AddressSpace, ArrayView[(String, Value)]) -> Array[PatchWrite]
+
 pub fn pipeline_layout_of(@WebGPU.GpuDevice, Array[NamedLayout], label? : String) -> @WebGPU.GpuPipelineLayout? raise @WebGPU.GpuError
 
 pub fn resolve_color_targets(PipelineDesc) -> Array[@WebGPU.ColorTargetState]
+
+pub fn resolve_external_slots(ArrayView[ExternalSlot]) -> Array[(String, External)]
 
 pub fn resolve_module(ArrayView[GpuFn]) -> String
 
@@ -184,6 +190,15 @@ pub(all) struct BuiltinSig {
   params : Array[WgslType]
 }
 
+pub struct ComputePipelineHandle {
+  pipeline : @WebGPU.GpuComputePipeline
+  layouts : Array[NamedLayout]
+  // private fields
+}
+pub fn ComputePipelineHandle::dispatch_workgroups(Self, UInt32, y? : UInt32, z? : UInt32, label? : String) -> Unit raise @WebGPU.GpuError
+pub fn ComputePipelineHandle::with_bind_group(Self, UInt32, @WebGPU.GpuBindGroup) -> Self
+pub fn ComputePipelineHandle::with_named_group(Self, Root, NamedLayout, ArrayView[(String, @WebGPU.BindingResource)], label? : String) -> Self raise @WebGPU.GpuError
+
 pub(all) enum DeclaredBinding {
   UniformBuffer(@WebGPU.GpuBuffer, Layout)
   StorageBuffer(@WebGPU.GpuBuffer, Layout)
@@ -233,6 +248,13 @@ pub(all) enum External {
   FnRef(String)
 }
 
+pub(all) enum ExternalSlot {
+  Fixed(String, External)
+  FromSlot(String, Slot[External])
+  FromLazy(String, Lazy[External])
+}
+pub fn ExternalSlot::resolve(Self) -> (String, External)
+
 pub struct GpuFn {
   name : String
   params : Array[Param]
@@ -252,6 +274,22 @@ pub struct GpuFn {
 pub fn GpuFn::new(String, params? : Array[Param], ret? : WgslType?, entry? : EntryKind, body~ : Stmt, externals? : Map[String, External], storage? : Array[(String, WgslType)], param_attrs? : Array[ParamAttr], ret_attr? : String?, ret_fields? : Array[RetField], as_entry? : Bool, bindings? : ArrayView[ShaderBinding], module_vars? : ArrayView[ShaderVar], deps? : ArrayView[Self]) -> Self
 pub fn GpuFn::to_tinyest(Self) -> String
 pub fn GpuFn::to_wgsl(Self) -> String
+pub fn GpuFn::with_externals(Self, ArrayView[(String, External)]) -> Self
+
+pub struct GuardedComputePipeline {
+  pipeline : @WebGPU.GpuComputePipeline
+  layouts : Array[NamedLayout]
+  guarded_fn : GpuFn
+  guard_group : UInt32
+  guard_buf : TypedBuffer
+  guard_bg : @WebGPU.GpuBindGroup
+  wg_x : UInt32
+  wg_y : UInt32
+  wg_z : UInt32
+  // private fields
+}
+pub fn GuardedComputePipeline::dispatch_threads(Self, Root, ArrayView[(String, @WebGPU.BindingResource)], UInt32, y? : UInt32, z? : UInt32) -> Unit raise @WebGPU.GpuError
+pub fn GuardedComputePipeline::guarded_fn(Self) -> GpuFn
 
 #derive(Eq, @debug.Debug)
 pub(all) enum Layout {
@@ -282,6 +320,14 @@ pub(all) enum Layout {
   Aligned(Int32, Layout)
   Sized(Int32, Layout)
   RuntimeArrayOf(Layout)
+  U16
+  AtomicU32
+  AtomicI32
+  Vec2b
+  Vec3b
+  Vec4b
+  RawBuffer(Int32)
+  VertexPacked(VertexPackedFormat)
 }
 
 pub struct Lazy[T] {
@@ -318,6 +364,12 @@ pub(all) struct ParamAttr {
   interpolate : String?
 }
 
+#derive(Eq, @debug.Debug)
+pub(all) struct PatchWrite {
+  offset : Int32
+  data : Bytes
+}
+
 pub(all) struct PipelineDesc {
   vertex : GpuFn
   fragment : GpuFn?
@@ -330,6 +382,16 @@ pub(all) struct PipelineDesc {
   multisample : @WebGPU.MultisampleState
 }
 pub fn PipelineDesc::new(GpuFn, fragment? : GpuFn, bind_groups? : Array[NamedLayout], vertex_layouts? : Array[VertexLayoutInfo], targets? : Array[@WebGPU.ColorTargetState], format? : @WebGPU.TextureFormat, primitive? : @WebGPU.PrimitiveState, depth_stencil? : @WebGPU.DepthStencilState, multisample? : @WebGPU.MultisampleState) -> Self
+
+pub struct RenderPipelineHandle {
+  pipeline : @WebGPU.GpuRenderPipeline
+  // private fields
+}
+pub fn RenderPipelineHandle::draw_indexed_once(Self, @WebGPU.GpuTextureView, clear_color? : @WebGPU.Color?, index_count~ : UInt32, instance_count? : UInt32, label? : String) -> Unit raise @WebGPU.GpuError
+pub fn RenderPipelineHandle::draw_once(Self, @WebGPU.GpuTextureView, clear_color? : @WebGPU.Color?, vertex_count~ : UInt32, instance_count? : UInt32, label? : String) -> Unit raise @WebGPU.GpuError
+pub fn RenderPipelineHandle::with_bind_group(Self, UInt32, @WebGPU.GpuBindGroup) -> Self
+pub fn RenderPipelineHandle::with_index(Self, TypedBuffer, @WebGPU.IndexFormat) -> Self
+pub fn RenderPipelineHandle::with_vertex(Self, UInt32, TypedBuffer) -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) struct RetField {
@@ -346,19 +408,28 @@ pub fn Root::bind_group(Self, NamedLayout, Array[(String, @WebGPU.BindingResourc
 pub fn Root::buffer(Self, size~ : UInt64, usage~ : UInt32, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
 pub fn Root::buffer2(Self, Layout, Value, UInt32, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
 pub fn Root::comparison_sampler2(Self, SamplerProps) -> @WebGPU.GpuSampler raise @WebGPU.GpuError
+pub fn Root::compute_handle(Self, GpuFn, bind_groups? : ArrayView[NamedLayout], label? : String) -> ComputePipelineHandle raise @WebGPU.GpuError
 pub fn Root::compute_layout(Self, GpuFn, label? : String) -> NamedLayout raise @WebGPU.GpuError
 pub fn Root::compute_pipeline(Self, GpuFn, bind_groups? : Array[NamedLayout], label? : String) -> @WebGPU.GpuComputePipeline raise @WebGPU.GpuError
 pub fn Root::dispose(Self) -> Unit
 pub fn Root::fork(Self) -> Self
+pub fn Root::guarded_compute(Self, GpuFn, label? : String) -> GuardedComputePipeline raise @WebGPU.GpuError
 pub fn Root::is_disposed(Self) -> Bool
 pub fn Root::named_layout(Self, Array[(String, DeclaredBinding)], visibility? : UInt32, visibilities? : Array[UInt32], index? : UInt32, label? : String) -> NamedLayout raise @WebGPU.GpuError
 pub fn Root::new(@WebGPU.GpuDevice) -> Self
+pub fn Root::render_handle(Self, PipelineDesc, label? : String) -> RenderPipelineHandle raise @WebGPU.GpuError
 pub fn Root::render_pipeline(Self, PipelineDesc, label? : String) -> @WebGPU.GpuRenderPipeline raise @WebGPU.GpuError
+pub fn Root::resolve_module(Self, ArrayView[GpuFn], slots? : ArrayView[(String, External)]) -> String
 pub fn Root::sampler2(Self, SamplerProps) -> @WebGPU.GpuSampler raise @WebGPU.GpuError
 pub fn Root::shader_module(Self, String, label? : String) -> @WebGPU.GpuShaderModule raise @WebGPU.GpuError
 pub fn Root::storage_buffer(Self, Layout, Value, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
 pub fn Root::texture2(Self, Int32, Int32, @WebGPU.TextureFormat, usages? : UInt32, mip_level_count? : Int32, sample_count? : Int32, depth_or_array_layers? : Int32, dimension? : @WebGPU.TextureDimension, view_formats? : ArrayView[@WebGPU.TextureFormat], label? : String) -> @WebGPU.GpuTexture raise @WebGPU.GpuError
 pub fn Root::texture_view(Self, @WebGPU.GpuTexture) -> @WebGPU.GpuTextureView raise @WebGPU.GpuError
+pub fn Root::timestamp_query_set(Self, count? : Int32, label? : String) -> TimestampQuerySet raise @WebGPU.GpuError
+pub fn Root::typed_buffer(Self, Layout, initial? : Value?, usages~ : UInt32, label? : String) -> TypedBuffer raise @WebGPU.GpuError
+pub fn Root::typed_storage(Self, Layout, initial? : Value?, readable? : Bool, label? : String) -> TypedBuffer raise @WebGPU.GpuError
+pub fn Root::typed_texture(Self, Int32, Int32, @WebGPU.TextureFormat, usages? : UInt32, mip_level_count? : Int32, sample_count? : Int32, dimension? : @WebGPU.TextureDimension, label? : String) -> TypedTexture raise @WebGPU.GpuError
+pub fn Root::typed_uniform(Self, Layout, initial? : Value?, label? : String) -> TypedBuffer raise @WebGPU.GpuError
 pub fn Root::uniform_buffer(Self, Layout, Value, label? : String) -> @WebGPU.GpuBuffer raise @WebGPU.GpuError
 
 pub(all) enum RootObject {
@@ -371,6 +442,7 @@ pub(all) enum RootObject {
   BindGroup(@WebGPU.GpuBindGroup)
   RenderPipeline(@WebGPU.GpuRenderPipeline)
   ComputePipeline(@WebGPU.GpuComputePipeline)
+  QuerySet(@WebGPU.GpuQuerySet)
 }
 
 pub(all) struct SamplerProps {
@@ -441,6 +513,44 @@ pub(all) enum Stmt {
   While(Expr, Stmt)
 }
 
+pub struct TimestampQuerySet {
+  raw : @WebGPU.GpuQuerySet
+  resolve_buf : @WebGPU.GpuBuffer
+  count : Int32
+  // private fields
+}
+pub fn TimestampQuerySet::resolve_ns(Self, Root, @WebGPU.GpuCommandEncoder, query_count~ : UInt32) -> Array[UInt64] raise @WebGPU.GpuError
+pub fn TimestampQuerySet::timestamp_writes(Self, beginning? : UInt32?, end? : UInt32?) -> @WebGPU.TimestampWrites
+
+pub struct TypedBuffer {
+  raw : @WebGPU.GpuBuffer
+  layout : Layout
+  space : AddressSpace
+  device : @WebGPU.GpuDevice
+  // private fields
+}
+pub fn TypedBuffer::as_binding(Self) -> @WebGPU.BindingResource
+pub fn TypedBuffer::as_slice(Self, offset~ : UInt64, size~ : UInt64) -> @WebGPU.BindingResource
+pub fn TypedBuffer::patch(Self, ArrayView[(String, Value)]) -> Unit raise @WebGPU.GpuError
+pub fn TypedBuffer::read(Self) -> Value raise @WebGPU.GpuError
+pub fn TypedBuffer::vertex_layout(Self, buffer_slot? : UInt32, step_mode? : @WebGPU.VertexStepMode, base_location? : Int32) -> VertexLayoutInfo
+pub fn TypedBuffer::write(Self, Value) -> Unit raise @WebGPU.GpuError
+
+pub struct TypedTexture {
+  raw : @WebGPU.GpuTexture
+  width : Int32
+  height : Int32
+  format : @WebGPU.TextureFormat
+  mip_level_count : Int32
+  sample_count : Int32
+  dimension : @WebGPU.TextureDimension
+  root : Root
+}
+pub fn TypedTexture::clear(Self, color? : @WebGPU.Color, mip_level? : Int32) -> Unit raise @WebGPU.GpuError
+pub fn TypedTexture::generate_mipmaps(Self) -> Unit raise @WebGPU.GpuError
+pub fn TypedTexture::view(Self, aspect? : @WebGPU.TextureAspect, base_mip_level? : Int32, mip_level_count? : Int32?, base_array_layer? : Int32, array_layer_count? : Int32?, format? : @WebGPU.TextureFormat?, dimension? : @WebGPU.TextureViewDimension?, label? : String) -> @WebGPU.GpuTextureView raise @WebGPU.GpuError
+pub fn TypedTexture::write(Self, Bytes, bytes_per_row~ : UInt32, rows_per_image? : Int32, mip_level? : Int32) -> Unit raise @WebGPU.GpuError
+
 #derive(Eq, @debug.Debug)
 pub(all) enum UnOp {
   Neg
@@ -473,6 +583,33 @@ pub(all) struct VertexLayoutInfo {
   step_mode : @WebGPU.VertexStepMode
   attribs : Array[VertexAttrib]
 }
+
+#derive(Eq, @debug.Debug)
+pub(all) enum VertexPackedFormat {
+  Unorm8x2
+  Unorm8x4
+  Snorm8x2
+  Snorm8x4
+  Uint8x2
+  Uint8x4
+  Sint8x2
+  Sint8x4
+  Unorm16x2
+  Unorm16x4
+  Snorm16x2
+  Snorm16x4
+  Uint16x2
+  Uint16x4
+  Sint16x2
+  Sint16x4
+  Unorm10_10_10_2
+  Unorm8x4Bgra
+}
+pub fn VertexPackedFormat::byte_size(Self) -> Int32
+pub fn VertexPackedFormat::component_count(Self) -> Int32
+pub fn VertexPackedFormat::name(Self) -> String
+pub fn VertexPackedFormat::to_vertex_format(Self) -> @WebGPU.VertexFormat?
+pub fn VertexPackedFormat::wgsl_vertex_type(Self) -> String
 
 #derive(Eq, @debug.Debug)
 pub(all) enum WgslType {

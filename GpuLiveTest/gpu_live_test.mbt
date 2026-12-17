@@ -880,3 +880,666 @@ test "gpu live: m2a texture + sampler + uniform + discard render pass on real Me
   }
   assert_eq(device.take_uncaptured_errors(), [])
 }
+
+///|
+test "gpu live: m3 TypedBuffer patch preserves sibling GPU-written field on Metal" {
+  let exec = @GpuLiveTest.new_executor()
+  defer exec.destroy()
+  let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
+
+  let cam_layout = @TypeGpu.Layout::StructOf("Cam", [
+    ("pos", @TypeGpu.Layout::Vec4f),
+    ("fov", @TypeGpu.Layout::F32),
+  ])
+  let scene_layout = @TypeGpu.Layout::StructOf("Scene", [
+    ("cam", cam_layout),
+    ("flag", @TypeGpu.Layout::U32),
+    ("tint", @TypeGpu.Layout::Vec4f),
+  ])
+  let cam_wgsl = @TypeGpu.WgslType::Struct("Cam", [
+    ("pos", @TypeGpu.WgslType::Vec4f),
+    ("fov", @TypeGpu.WgslType::F32),
+  ])
+  let scene_wgsl = @TypeGpu.WgslType::Struct("Scene", [
+    ("cam", cam_wgsl),
+    ("flag", @TypeGpu.WgslType::U32),
+    ("tint", @TypeGpu.WgslType::Vec4f),
+  ])
+
+  let init = @TypeGpu.Value::FieldsOf([
+    @TypeGpu.Value::FieldsOf([
+      @TypeGpu.Value::VecOf([1.0, 2.0, 3.0, 4.0]),
+      @TypeGpu.Value::ScalarF(0.5),
+    ]),
+    @TypeGpu.Value::ScalarU(0U),
+    @TypeGpu.Value::VecOf([0.0, 0.0, 0.0, 0.0]),
+  ])
+  let scene_buf = root.typed_storage(
+    scene_layout,
+    initial=Some(init),
+    label="m3-scene",
+  )
+  let k_buf = root.typed_uniform(
+    @TypeGpu.Layout::F32,
+    initial=Some(@TypeGpu.Value::ScalarF(7.0)),
+    label="m3-k",
+  )
+
+  let cs = @TypeGpu.GpuFn::new(
+    "m3_write_flag",
+    entry=@TypeGpu.EntryKind::Compute(1, 1, 1),
+    bindings=[
+      {
+        group: 0U,
+        binding: 0U,
+        name: "scene",
+        kind: @TypeGpu.BindingKind::StorageStruct(scene_wgsl),
+      },
+      {
+        group: 0U,
+        binding: 1U,
+        name: "k",
+        kind: @TypeGpu.BindingKind::Uniform(@TypeGpu.WgslType::F32),
+      },
+    ],
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Assign(
+        @TypeGpu.Expr::Member(@TypeGpu.Expr::Var("scene"), "flag"),
+        "=",
+        @TypeGpu.Expr::Call("u32", [@TypeGpu.Expr::Var("k")]),
+      ),
+    ]),
+  )
+
+  let h = root.compute_handle(cs, label="m3-scene-h")
+  ignore(
+    h
+    .with_named_group(root, h.layouts[0], [
+      ("scene", scene_buf.as_binding()),
+      ("k", k_buf.as_binding()),
+    ])
+    .dispatch_workgroups(1U),
+  )
+
+  // Sparse patch nested cam.pos and sibling tint without touching GPU-written flag or fov.
+  scene_buf.patch([
+    ("cam.pos", @TypeGpu.Value::VecOf([9.0, 8.0, 7.0, 6.0])),
+    ("tint", @TypeGpu.Value::VecOf([0.25, 0.5, 0.75, 1.0])),
+  ])
+
+  let expected = @TypeGpu.Value::FieldsOf([
+    @TypeGpu.Value::FieldsOf([
+      @TypeGpu.Value::VecOf([9.0, 8.0, 7.0, 6.0]),
+      @TypeGpu.Value::ScalarF(0.5),
+    ]),
+    @TypeGpu.Value::ScalarU(7U),
+    @TypeGpu.Value::VecOf([0.25, 0.5, 0.75, 1.0]),
+  ])
+  assert_eq(scene_buf.read(), expected)
+  assert_eq(device.take_uncaptured_errors(), [])
+}
+
+///|
+test "gpu live: m3 GuardedComputePipeline dispatch_threads tail safety on Metal" {
+  let exec = @GpuLiveTest.new_executor()
+  defer exec.destroy()
+  let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
+
+  let cs = @TypeGpu.GpuFn::new(
+    "m3_guarded_fill",
+    params=[{ name: "gid", ty: @TypeGpu.WgslType::Vec3u, }],
+    param_attrs=[
+      {
+        location: None,
+        builtin: Some("global_invocation_id"),
+        interpolate: None,
+      },
+    ],
+    entry=@TypeGpu.EntryKind::Compute(64, 1, 1),
+    bindings=[
+      {
+        group: 0U,
+        binding: 0U,
+        name: "out",
+        kind: @TypeGpu.BindingKind::StorageReadWrite(@TypeGpu.WgslType::U32),
+      },
+    ],
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Assign(
+        @TypeGpu.Expr::Index(
+          @TypeGpu.Expr::Var("out"),
+          @TypeGpu.Expr::Member(@TypeGpu.Expr::Var("gid"), "x"),
+        ),
+        "=",
+        @TypeGpu.Expr::Bin(
+          @TypeGpu.BinOp::Add,
+          @TypeGpu.Expr::Member(@TypeGpu.Expr::Var("gid"), "x"),
+          @TypeGpu.Expr::Num("1u"),
+        ),
+      ),
+    ]),
+  )
+
+  let zeros : Array[@TypeGpu.Value] = Array::makei(100, _ => {
+    @TypeGpu.Value::ScalarU(0U)
+  })
+  let out_buf = root.typed_storage(
+    @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::U32),
+    initial=Some(@TypeGpu.Value::ElemsOf(zeros)),
+    label="m3-guarded-out",
+  )
+
+  root
+  .guarded_compute(cs, label="m3-guarded")
+  .dispatch_threads(root, [("out", out_buf.as_binding())], 70U)
+
+  match out_buf.read() {
+    @TypeGpu.Value::ElemsOf(xs) => {
+      assert_eq(xs.length(), 100)
+      for i in 0..<70 {
+        assert_eq(xs[i], @TypeGpu.Value::ScalarU((i + 1).reinterpret_as_uint()))
+      }
+      for i in 70..<100 {
+        assert_eq(xs[i], @TypeGpu.Value::ScalarU(0U))
+      }
+    }
+    _ => abort("expected ElemsOf")
+  }
+  assert_eq(device.take_uncaptured_errors(), [])
+}
+
+///|
+test "gpu live: m3 Unorm8x4 packed vertex color + instancing + texture render on Metal" {
+  let exec = @GpuLiveTest.new_executor()
+  defer exec.destroy()
+  let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
+
+  let vs = @TypeGpu.GpuFn::new(
+    "m3_inst_vs",
+    params=[
+      { name: "pos", ty: @TypeGpu.WgslType::Vec2f, },
+      { name: "color", ty: @TypeGpu.WgslType::Vec4f, },
+      { name: "offset", ty: @TypeGpu.WgslType::Vec2f, },
+    ],
+    param_attrs=[
+      { location: Some(0), builtin: None, interpolate: None, },
+      { location: Some(1), builtin: None, interpolate: None, },
+      { location: Some(2), builtin: None, interpolate: None, },
+    ],
+    ret_fields=[
+      {
+        name: "pos",
+        ty: @TypeGpu.WgslType::Vec4f,
+        attr: { location: None, builtin: Some("position"), interpolate: None, },
+      },
+      {
+        name: "color",
+        ty: @TypeGpu.WgslType::Vec4f,
+        attr: { location: Some(0), builtin: None, interpolate: None, },
+      },
+      {
+        name: "uv",
+        ty: @TypeGpu.WgslType::Vec2f,
+        attr: { location: Some(1), builtin: None, interpolate: None, },
+      },
+    ],
+    entry=@TypeGpu.EntryKind::Vertex,
+    as_entry=true,
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Let(
+        "wp",
+        false,
+        @TypeGpu.Expr::Bin(
+          @TypeGpu.BinOp::Add,
+          @TypeGpu.Expr::Var("pos"),
+          @TypeGpu.Expr::Var("offset"),
+        ),
+      ),
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::ObjectLit([
+            (
+              "pos",
+              @TypeGpu.Expr::Call("vec4f", [
+                @TypeGpu.Expr::Var("wp"),
+                @TypeGpu.Expr::Num("0.0"),
+                @TypeGpu.Expr::Num("1.0"),
+              ]),
+            ),
+            ("color", @TypeGpu.Expr::Var("color")),
+            (
+              "uv",
+              @TypeGpu.Expr::Call("vec2f", [
+                @TypeGpu.Expr::Bin(
+                  @TypeGpu.BinOp::Mul,
+                  @TypeGpu.Expr::Bin(
+                    @TypeGpu.BinOp::Add,
+                    @TypeGpu.Expr::Member(@TypeGpu.Expr::Var("wp"), "x"),
+                    @TypeGpu.Expr::Num("1.0"),
+                  ),
+                  @TypeGpu.Expr::Num("0.5"),
+                ),
+                @TypeGpu.Expr::Num("0.5"),
+              ]),
+            ),
+          ]),
+        ),
+      ),
+    ]),
+  )
+
+  let fs = @TypeGpu.GpuFn::new(
+    "m3_inst_fs",
+    params=[
+      { name: "color", ty: @TypeGpu.WgslType::Vec4f, },
+      { name: "uv", ty: @TypeGpu.WgslType::Vec2f, },
+    ],
+    param_attrs=[
+      { location: Some(0), builtin: None, interpolate: None, },
+      { location: Some(1), builtin: None, interpolate: None, },
+    ],
+    ret=Some(@TypeGpu.WgslType::Vec4f),
+    entry=@TypeGpu.EntryKind::Fragment,
+    as_entry=true,
+    bindings=[
+      {
+        group: 0U,
+        binding: 0U,
+        name: "tex",
+        kind: @TypeGpu.BindingKind::Texture(@TypeGpu.WgslType::Texture2d),
+      },
+      {
+        group: 0U,
+        binding: 1U,
+        name: "samp",
+        kind: @TypeGpu.BindingKind::Sampler,
+      },
+    ],
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Mul,
+            @TypeGpu.Expr::Var("color"),
+            @TypeGpu.Expr::Call("textureSample", [
+              @TypeGpu.Expr::Var("tex"),
+              @TypeGpu.Expr::Var("samp"),
+              @TypeGpu.Expr::Var("uv"),
+            ]),
+          ),
+        ),
+      ),
+    ]),
+  )
+
+  let vert_l = @TypeGpu.Layout::DisarrayOf(
+    @TypeGpu.Layout::UnstructOf([
+      ("pos", @TypeGpu.Layout::Vec2f),
+      ("color", @TypeGpu.Layout::VertexPacked(Unorm8x4)),
+    ]),
+    6,
+  )
+  let cval = @TypeGpu.Value::VecOf([1.0, 128.0 / 255.0, 1.0, 1.0])
+  let quad_coords : Array[(Double, Double)] = [
+    (-1.0, -1.0),
+    (0.0, -1.0),
+    (0.0, 1.0),
+    (-1.0, -1.0),
+    (0.0, 1.0),
+    (-1.0, 1.0),
+  ]
+  let v_elems : Array[@TypeGpu.Value] = quad_coords.map(fn(xy) {
+    @TypeGpu.Value::FieldsOf([@TypeGpu.Value::VecOf([xy.0, xy.1]), cval])
+  })
+  let vbuf = root.typed_buffer(
+    vert_l,
+    initial=Some(@TypeGpu.Value::ElemsOf(v_elems)),
+    usages=@gpu.BUFFER_USAGE_VERTEX,
+    label="m3-verts",
+  )
+
+  let inst_l = @TypeGpu.Layout::DisarrayOf(
+    @TypeGpu.Layout::UnstructOf([("offset", @TypeGpu.Layout::Vec2f)]),
+    2,
+  )
+  let ibuf = root.typed_buffer(
+    inst_l,
+    initial=Some(
+      @TypeGpu.Value::ElemsOf([
+        @TypeGpu.Value::FieldsOf([@TypeGpu.Value::VecOf([0.0, 0.0])]),
+        @TypeGpu.Value::FieldsOf([@TypeGpu.Value::VecOf([1.0, 0.0])]),
+      ]),
+    ),
+    usages=@gpu.BUFFER_USAGE_VERTEX,
+    label="m3-insts",
+  )
+
+  let layouts = @TypeGpu.derive_bind_group_layouts(
+    device,
+    [vs, fs],
+    label="m3-render",
+  )
+  defer (for nl in layouts {
+    nl.layout.release()
+  })
+  let desc = @TypeGpu.PipelineDesc::new(vs, fragment=fs, bind_groups=layouts, vertex_layouts=[
+    vbuf.vertex_layout(
+      buffer_slot=0U,
+      step_mode=@gpu.VertexStepMode::Vertex,
+      base_location=0,
+    ),
+    ibuf.vertex_layout(
+      buffer_slot=1U,
+      step_mode=@gpu.VertexStepMode::Instance,
+      base_location=2,
+    ),
+  ])
+
+  let src_tex = root.typed_texture(
+    2,
+    1,
+    @gpu.TextureFormat::RGBA8Unorm,
+    label="m3-src-2x1",
+  )
+  let src_view = src_tex.view()
+  let texels = Bytes::from_array([
+    b'\xff', b'\xff', b'\x00', b'\xff', b'\x00', b'\xff', b'\xff', b'\xff',
+  ])
+  src_tex.write(texels, bytes_per_row=8U)
+  let samp = root.sampler2({
+    ..@TypeGpu.default_sampler_props(),
+    mag_filter: @gpu.FilterMode::Nearest,
+    min_filter: @gpu.FilterMode::Nearest,
+  })
+  let bg = root.bind_group(layouts[0], [
+    ("tex", src_view.as_binding()),
+    ("samp", samp.as_binding()),
+  ])
+
+  let dst_tex = root.typed_texture(
+    4,
+    4,
+    @gpu.TextureFormat::RGBA8Unorm,
+    usages=@gpu.TEXTURE_USAGE_RENDER_ATTACHMENT | @gpu.TEXTURE_USAGE_COPY_SRC,
+    label="m3-dst-4x4",
+  )
+  let dst_view = dst_tex.view()
+
+  root
+  .render_handle(desc, label="m3-inst-render")
+  .with_vertex(0U, vbuf)
+  .with_vertex(1U, ibuf)
+  .with_bind_group(0U, bg)
+  .draw_once(
+    dst_view,
+    clear_color=Some({ r: 0.0, g: 0.0, b: 0.0, a: 1.0, }),
+    vertex_count=6U,
+    instance_count=2U,
+  )
+
+  let rgba = dst_tex.raw.read_rgba8()
+  assert_eq(rgba.length(), 64)
+  for py in 0..<4 {
+    for px in 0..<4 {
+      let off = (py * 4 + px) * 4
+      let r = rgba[off].to_int()
+      let g = rgba[off + 1].to_int()
+      let b = rgba[off + 2].to_int()
+      let a = rgba[off + 3].to_int()
+      let (er, eg, eb, ea) = if px < 2 {
+        (255, 128, 0, 255)
+      } else {
+        (0, 128, 255, 255)
+      }
+      assert_true((r - er).abs() <= 1)
+      assert_true((g - eg).abs() <= 1)
+      assert_true((b - eb).abs() <= 1)
+      assert_true((a - ea).abs() <= 1)
+    }
+  }
+  assert_eq(device.take_uncaptured_errors(), [])
+}
+
+///|
+test "gpu live: m3 named bind_group + derive_compute_layout interop on Metal" {
+  let exec = @GpuLiveTest.new_executor()
+  defer exec.destroy()
+  let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
+
+  let f = @TypeGpu.GpuFn::new(
+    "m3_legacy_scale",
+    params=[
+      { name: "gid", ty: @TypeGpu.WgslType::Vec3u, },
+      { name: "scale", ty: @TypeGpu.WgslType::F32, },
+    ],
+    param_attrs=[
+      {
+        location: None,
+        builtin: Some("global_invocation_id"),
+        interpolate: None,
+      },
+    ],
+    storage=[("data", @TypeGpu.WgslType::F32)],
+    entry=@TypeGpu.EntryKind::Compute(4, 1, 1),
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Assign(
+        @TypeGpu.Expr::Index(
+          @TypeGpu.Expr::Var("data"),
+          @TypeGpu.Expr::Member(@TypeGpu.Expr::Var("gid"), "x"),
+        ),
+        "*=",
+        @TypeGpu.Expr::Var("scale"),
+      ),
+    ]),
+  )
+
+  let named = root.compute_layout(f, label="m3-legacy")
+  let data_vals : Array[Double] = [1.5, -2.0, 4.0, 0.25]
+  let data_buf = root.typed_storage(
+    @TypeGpu.Layout::ArrayOf(@TypeGpu.Layout::F32, 4),
+    initial=Some(
+      @TypeGpu.Value::ElemsOf(data_vals.map(v => @TypeGpu.Value::ScalarF(v))),
+    ),
+    label="m3-data",
+  )
+  let scale_val = 3.0
+  let params_buf = root.typed_uniform(
+    @TypeGpu.Layout::StructOf("Params", [("scale", @TypeGpu.Layout::F32)]),
+    initial=Some(@TypeGpu.Value::FieldsOf([@TypeGpu.Value::ScalarF(scale_val)])),
+    label="m3-params",
+  )
+  ignore(
+    root
+    .compute_handle(f, bind_groups=[named], label="m3-legacy-pipe")
+    .with_named_group(root, named, [
+      ("data", data_buf.as_binding()),
+      ("m3_legacy_scale_u_params", params_buf.as_binding()),
+    ])
+    .dispatch_workgroups(1U),
+  )
+
+  let sim_data : Array[Double] = data_vals.copy()
+  let externals : Map[String, @TypeGpu.SimValue] = {
+    "data": @TypeGpu.SimValue::VecF(sim_data),
+  }
+  for i in 0..<4 {
+    ignore(
+      @TypeGpu.simulate(
+        f,
+        [
+          @TypeGpu.SimValue::VecU([i.reinterpret_as_uint(), 0U, 0U]),
+          @TypeGpu.SimValue::Scalar(scale_val),
+        ],
+        externals~,
+      ),
+    )
+  }
+  match (data_buf.read(), externals.get("data")) {
+    (@TypeGpu.Value::ElemsOf(gxs), Some(@TypeGpu.SimValue::VecF(sxs))) => {
+      assert_eq(gxs.length(), 4)
+      for i in 0..<4 {
+        match gxs[i] {
+          @TypeGpu.Value::ScalarF(gv) =>
+            assert_true((gv - sxs[i]).abs() < 0.0001)
+          _ => abort("expected ScalarF")
+        }
+      }
+    }
+    _ => abort("expected ElemsOf and VecF")
+  }
+  assert_eq(device.take_uncaptured_errors(), [])
+}
+
+///|
+test "gpu live: m3 StorageStruct + atomics (atomicAdd) on Metal" {
+  let exec = @GpuLiveTest.new_executor()
+  defer exec.destroy()
+  let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
+
+  let counter_wgsl = @TypeGpu.WgslType::Struct("Counter", [
+    ("hits", @TypeGpu.WgslType::AtomicU32),
+    ("total", @TypeGpu.WgslType::AtomicU32),
+  ])
+  let counter_layout = @TypeGpu.Layout::StructOf("Counter", [
+    ("hits", @TypeGpu.Layout::AtomicU32),
+    ("total", @TypeGpu.Layout::AtomicU32),
+  ])
+
+  let cs = @TypeGpu.GpuFn::new(
+    "m3_atomic_counter",
+    params=[{ name: "gid", ty: @TypeGpu.WgslType::Vec3u, }],
+    param_attrs=[
+      {
+        location: None,
+        builtin: Some("global_invocation_id"),
+        interpolate: None,
+      },
+    ],
+    entry=@TypeGpu.EntryKind::Compute(64, 1, 1),
+    bindings=[
+      {
+        group: 0U,
+        binding: 0U,
+        name: "counter",
+        kind: @TypeGpu.BindingKind::StorageStruct(counter_wgsl),
+      },
+    ],
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::ExprStmt(
+        @TypeGpu.Expr::Call("atomicAdd", [
+          @TypeGpu.Expr::Member(@TypeGpu.Expr::Var("counter"), "hits"),
+          @TypeGpu.Expr::Num("1u"),
+        ]),
+      ),
+      @TypeGpu.Stmt::ExprStmt(
+        @TypeGpu.Expr::Call("atomicAdd", [
+          @TypeGpu.Expr::Member(@TypeGpu.Expr::Var("counter"), "total"),
+          @TypeGpu.Expr::Member(@TypeGpu.Expr::Var("gid"), "x"),
+        ]),
+      ),
+    ]),
+  )
+
+  let counter_buf = root.typed_storage(
+    counter_layout,
+    initial=Some(
+      @TypeGpu.Value::FieldsOf([
+        @TypeGpu.Value::ScalarU(0U),
+        @TypeGpu.Value::ScalarU(0U),
+      ]),
+    ),
+    label="m3-counter",
+  )
+  let h = root.compute_handle(cs, label="m3-atomic-h")
+  ignore(
+    h
+    .with_named_group(root, h.layouts[0], [
+      ("counter", counter_buf.as_binding()),
+    ])
+    .dispatch_workgroups(2U),
+  )
+
+  assert_eq(
+    counter_buf.read(),
+    @TypeGpu.Value::FieldsOf([
+      @TypeGpu.Value::ScalarU(128U),
+      @TypeGpu.Value::ScalarU(8128U),
+    ]),
+  )
+  assert_eq(device.take_uncaptured_errors(), [])
+}
+
+///|
+test "gpu live: m3 TypedTexture::generate_mipmaps and optional TimestampQuerySet on Metal" {
+  let exec = @GpuLiveTest.new_executor()
+  defer exec.destroy()
+  let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
+
+  let mip_tex = root.typed_texture(
+    4,
+    4,
+    @gpu.TextureFormat::RGBA8Unorm,
+    usages=@gpu.TEXTURE_USAGE_TEXTURE_BINDING |
+      @gpu.TEXTURE_USAGE_RENDER_ATTACHMENT |
+      @gpu.TEXTURE_USAGE_COPY_DST |
+      @gpu.TEXTURE_USAGE_COPY_SRC,
+    mip_level_count=3,
+    label="m3-mipmap",
+  )
+  let src_pixels = FixedArray::make(64, b'\x00')
+  for i in 0..<16 {
+    src_pixels[i * 4] = b'\x40' // 64
+    src_pixels[i * 4 + 1] = b'\x80' // 128
+    src_pixels[i * 4 + 2] = b'\xc0' // 192
+    src_pixels[i * 4 + 3] = b'\xff' // 255
+  }
+  mip_tex.write(src_pixels.unsafe_reinterpret_as_bytes(), bytes_per_row=16U)
+  mip_tex.generate_mipmaps()
+
+  let read_buf = root.buffer(
+    size=256UL,
+    usage=@gpu.BUFFER_USAGE_COPY_DST | @gpu.BUFFER_USAGE_COPY_SRC,
+    label="m3-mip1x1",
+  )
+  let enc = device.create_command_encoder(label="m3-mip-read")
+  enc.copy_texture_to_buffer(
+    mip_tex.raw,
+    mip_level=2U,
+    read_buf,
+    bytes_per_row=256U,
+    rows_per_image=1U,
+    width=1U,
+    height=1U,
+  )
+  ignore(device.submit([enc.finish()]))
+
+  let px = read_buf.read(size=4UL)
+  assert_eq(px.length(), 4)
+  assert_true((px[0].to_int() - 64).abs() <= 2)
+  assert_true((px[1].to_int() - 128).abs() <= 2)
+  assert_true((px[2].to_int() - 192).abs() <= 2)
+  assert_true((px[3].to_int() - 255).abs() <= 2)
+
+  // Optional timestamp-query check when adapter exposes the feature.
+  if device.has_feature("timestamp-query") {
+    let qs = root.timestamp_query_set(count=2, label="m3-live-ts")
+    let tenc = device.create_command_encoder(label="m3-live-ts-enc")
+    let pass = tenc.begin_compute_pass(timestamp_writes=qs.timestamp_writes())
+    pass.end()
+    let deltas = qs.resolve_ns(root, tenc, query_count=2U)
+    assert_eq(deltas.length(), 1)
+  }
+  assert_eq(device.take_uncaptured_errors(), [])
+}

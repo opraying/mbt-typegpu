@@ -36,6 +36,13 @@ fn leaf_key_of(layout : Layout) -> String? {
     Mat2f => Some("mat2x2f")
     Mat3f => Some("mat3x3f")
     Mat4f => Some("mat4x4f")
+    AtomicU32 => Some("atomic<u32>")
+    AtomicI32 => Some("atomic<i32>")
+    U16 => Some("u16")
+    Vec2b => Some("vec2<bool>")
+    Vec3b => Some("vec3<bool>")
+    Vec4b => Some("vec4<bool>")
+    VertexPacked(fmt) => Some(fmt.name())
     _ => None
   }
 }
@@ -46,8 +53,14 @@ fn layout_of_key(key : String) -> Layout {
     "f32" => F32
     "i32" => I32
     "u32" => U32
+    "u16" => U16
     "bool" => Bool
     "f16" => F16
+    "atomic<u32>" => AtomicU32
+    "atomic<i32>" => AtomicI32
+    "vec2<bool>" => Vec2b
+    "vec3<bool>" => Vec3b
+    "vec4<bool>" => Vec4b
     "vec2f" => Vec2f
     "vec3f" => Vec3f
     "vec4f" => Vec4f
@@ -64,11 +77,15 @@ fn layout_of_key(key : String) -> Layout {
     "mat3x3f" => Mat3f
     "mat4x4f" => Mat4f
     _ =>
-      abort(
-        "TypeGpu serial: unknown data schema key '" +
-        key +
-        "' (texture/atomic keys live in the WgslType domain)",
-      )
+      match vertex_packed_from_name(key) {
+        Some(fmt) => VertexPacked(fmt)
+        None =>
+          abort(
+            "TypeGpu serial: unknown data schema key '" +
+            key +
+            "' (texture/atomic keys live in the WgslType domain)",
+          )
+      }
   }
 }
 
@@ -171,6 +188,11 @@ fn write_schema_json(layout : Layout, out : StringBuilder) -> Unit {
           out.write_string(",\"attribs\":[{\"type\":\"size\",\"value\":")
           out.write_object(n)
           out.write_string("}]}")
+        }
+        RawBuffer(n) => {
+          out.write_string("{\"type\":\"buffer\",\"size\":")
+          out.write_object(n)
+          out.write_char('}')
         }
         RuntimeArrayOf(_) =>
           abort("TypeGpu serial: runtime-sized arrays have no serialized form")
@@ -593,6 +615,7 @@ fn JParser::parse_schema_at(self : JParser) -> Layout {
   let mut props_pos = -1
   let mut inner_pos = -1
   let mut attribs_pos = -1
+  let mut size_pos = -1
   if self.pos < self.len && self.text.code_unit_at(self.pos) == 0x7D {
     self.pos += 1
   } else {
@@ -609,6 +632,7 @@ fn JParser::parse_schema_at(self : JParser) -> Layout {
         "props" => if props_pos < 0 { props_pos = val_pos }
         "inner" => if inner_pos < 0 { inner_pos = val_pos }
         "attribs" => if attribs_pos < 0 { attribs_pos = val_pos }
+        "size" => if size_pos < 0 { size_pos = val_pos }
         _ => ()
       }
       self.skip_value()
@@ -627,6 +651,10 @@ fn JParser::parse_schema_at(self : JParser) -> Layout {
     "d" => {
       self.pos = require_key_pos(key_pos, "key")
       layout_of_key(self.read_str())
+    }
+    "buffer" => {
+      self.pos = require_key_pos(size_pos, "size")
+      RawBuffer(self.read_int32())
     }
     "array" => {
       self.pos = require_key_pos(elem_pos, "element")
