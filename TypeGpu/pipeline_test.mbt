@@ -254,17 +254,18 @@ test "pipeline create_render_pipeline2 on FakeExecutor records module and pipeli
     format=@gpu.TextureFormat::BGRA8Unorm,
   )
   ignore(@TypeGpu.create_render_pipeline2(device, desc, label="render"))
-  // One shader module, containing both stages.
-  assert_eq(fake.shaders.length(), 1) catch {
+  // Temporary shader module is released once the pipeline is created.
+  assert_eq(fake.shaders.length(), 0) catch {
     err => abort(err.to_string())
   }
-  for (_, wgsl) in fake.shaders {
-    pipe_assert_contains(wgsl, "@vertex\n")
-    pipe_assert_contains(wgsl, "@fragment\n")
-    pipe_assert_contains(wgsl, "fn vs(")
-    pipe_assert_contains(wgsl, "fn fs(")
-    pipe_assert_contains(wgsl, "@location(0)")
-  }
+  assert_true(fake.calls.any(fn(c) { c.has_prefix("create_shader ") }))
+  assert_true(fake.calls.any(fn(c) { c.has_prefix("releaseShader ") }))
+  let wgsl = @TypeGpu.lower_module([pipe_vertex_fn(), pipe_fragment_fn()])
+  pipe_assert_contains(wgsl, "@vertex\n")
+  pipe_assert_contains(wgsl, "@fragment\n")
+  pipe_assert_contains(wgsl, "fn vs(")
+  pipe_assert_contains(wgsl, "fn fs(")
+  pipe_assert_contains(wgsl, "@location(0)")
   // One recorded render pipeline: auto layout (0), named entries,
   // derived target at BGRA8Unorm, one vertex buffer (stride 20:
   // vec3f + vec2f packed) with locations 0 and 1.
@@ -397,15 +398,17 @@ test "pipeline full_screen_triangle end-to-end on FakeExecutor" {
     format=@gpu.TextureFormat::RGBA8Unorm,
   )
   ignore(@TypeGpu.create_render_pipeline2(device, desc, label="fst"))
-  assert_eq(fake.shaders.length(), 1) catch {
+  assert_eq(fake.shaders.length(), 0) catch {
     err => abort(err.to_string())
   }
-  for (_, wgsl) in fake.shaders {
-    pipe_assert_contains(wgsl, "@vertex\n")
-    pipe_assert_contains(wgsl, "@builtin(position)")
-    pipe_assert_contains(wgsl, "@builtin(vertex_index)")
-    pipe_assert_contains(wgsl, "@fragment\n")
-  }
+  let wgsl = @TypeGpu.lower_module([
+    @TypeGpu.full_screen_triangle(),
+    pipe_fragment_fn(),
+  ])
+  pipe_assert_contains(wgsl, "@vertex\n")
+  pipe_assert_contains(wgsl, "@builtin(position)")
+  pipe_assert_contains(wgsl, "@builtin(vertex_index)")
+  pipe_assert_contains(wgsl, "@fragment\n")
   assert_eq(fake.render_pipelines.length(), 1) catch {
     err => abort(err.to_string())
   }
@@ -432,16 +435,27 @@ test "pipeline create_compute_pipeline2 on FakeExecutor records module and pipel
       label="compute",
     ),
   )
-  assert_eq(fake.shaders.length(), 1) catch {
+  // Temporary shader, derived BGL, and pipeline layout are released after pipeline creation.
+  assert_eq(fake.shaders.length(), 0) catch {
     err => abort(err.to_string())
   }
-  for (_, wgsl) in fake.shaders {
-    pipe_assert_contains(wgsl, "@compute @workgroup_size(8, 8, 1)\n")
-    pipe_assert_contains(
-      wgsl, "@group(0) @binding(0) var<storage, read_write> cells: array<u32>;",
-    )
-    pipe_assert_contains(wgsl, "fn step(")
+  assert_eq(fake.bind_group_layouts.length(), 0) catch {
+    err => abort(err.to_string())
   }
+  assert_true(fake.calls.any(fn(c) { c.has_prefix("create_shader ") }))
+  assert_true(fake.calls.any(fn(c) { c.has_prefix("releaseShader ") }))
+  assert_true(
+    fake.calls.any(fn(c) { c.has_prefix("create_bind_group_layout ") }),
+  )
+  assert_true(fake.calls.any(fn(c) { c.has_prefix("releaseBindGroupLayout ") }))
+  assert_true(fake.calls.any(fn(c) { c.has_prefix("create_pipeline_layout ") }))
+  assert_true(fake.calls.any(fn(c) { c.has_prefix("releasePipelineLayout ") }))
+  let wgsl = @TypeGpu.lower_module([pipe_compute_fn()])
+  pipe_assert_contains(wgsl, "@compute @workgroup_size(8, 8, 1)\n")
+  pipe_assert_contains(
+    wgsl, "@group(0) @binding(0) var<storage, read_write> cells: array<u32>;",
+  )
+  pipe_assert_contains(wgsl, "fn step(")
   assert_eq(fake.compute_pipelines.length(), 1) catch {
     err => abort(err.to_string())
   }
@@ -455,8 +469,10 @@ test "pipeline create_compute_pipeline2 on FakeExecutor records module and pipel
       err => abort(err.to_string())
     }
   }
-  // The derived BGL has binding 0 = storage buffer (cells) and
+  // Inspect the derived BGL explicitly: binding 0 = storage buffer (cells),
   // binding 1 = uniform (params: x).
+  let derived = @TypeGpu.derive_compute_layout(device, pipe_compute_fn())
+  defer derived.layout.release()
   let mut found_storage = false
   let mut found_uniform = false
   for (_, desc) in fake.bind_group_layouts {

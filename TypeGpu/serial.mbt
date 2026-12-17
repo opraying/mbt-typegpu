@@ -75,14 +75,26 @@ fn layout_of_key(key : String) -> Layout {
 ///|
 fn json_escape(s : String) -> String {
   let b = StringBuilder()
+  let hex = "0123456789abcdef"
   for c in s.iter() {
     match c {
       '"' => b.write_string("\\\"")
       '\\' => b.write_string("\\\\")
+      '\b' => b.write_string("\\b")
+      '\u{000C}' => b.write_string("\\f")
       '\n' => b.write_string("\\n")
       '\r' => b.write_string("\\r")
       '\t' => b.write_string("\\t")
-      _ => b.write_char(c)
+      _ => {
+        let cp = c.to_int()
+        if cp < 0x20 {
+          b.write_string("\\u00")
+          b.write_char(hex.code_unit_at((cp >> 4) & 0xF).unsafe_to_char())
+          b.write_char(hex.code_unit_at(cp & 0xF).unsafe_to_char())
+        } else {
+          b.write_char(c)
+        }
+      }
     }
   }
   b.to_string()
@@ -244,17 +256,18 @@ fn JParser::string(self : JParser) -> String {
             self.pos += 1
           }
           Some('u') => {
-            // Only \u00XX (Latin-1) is supported; schema payloads
-            // (identifiers, keywords) never need wider escapes.
             self.pos += 1
-            if self.pos + 3 >= self.chars.length() ||
-              self.chars[self.pos] != '0' ||
-              self.chars[self.pos + 1] != '0' {
-              abort("TypeGpu serial: unsupported \\u escape in JSON string")
+            if self.pos + 3 >= self.chars.length() {
+              abort("TypeGpu serial: truncated \\u escape in JSON string")
             }
-            let hi = hex_val(self.chars[self.pos + 2])
-            let lo = hex_val(self.chars[self.pos + 3])
-            let code = hi * 16 + lo
+            let h3 = hex_val(self.chars[self.pos])
+            let h2 = hex_val(self.chars[self.pos + 1])
+            let h1 = hex_val(self.chars[self.pos + 2])
+            let h0 = hex_val(self.chars[self.pos + 3])
+            let code = (h3 << 12) | (h2 << 8) | (h1 << 4) | h0
+            if code >= 0xD800 && code <= 0xDFFF {
+              abort("TypeGpu serial: lone UTF-16 surrogate in JSON string")
+            }
             b.write_char(Int32::unsafe_to_char(code))
             self.pos += 4
           }
@@ -302,12 +315,22 @@ fn JParser::number(self : JParser) -> JVal {
   } else {
     false
   }
+  let start = self.pos
   let mut v : Int64 = 0L
   let mut any = false
+  let mut digits = 0
   while self.pos < self.chars.length() {
     let c = self.chars[self.pos]
     if c >= '0' && c <= '9' {
-      v = v * 10L + hex_val(c).to_int64()
+      if self.pos == start + 1 && self.chars[start] == '0' {
+        abort("TypeGpu serial: invalid leading zero in JSON number")
+      }
+      let d = (c.to_int() - '0'.to_int()).to_int64()
+      if digits >= 18 || v > (9223372036854775807L - d) / 10L {
+        abort("TypeGpu serial: JSON integer overflow")
+      }
+      v = v * 10L + d
+      digits += 1
       any = true
       self.pos += 1
     } else {
@@ -435,7 +458,12 @@ fn jstr(v : JVal) -> String {
 ///|
 fn jint(v : JVal) -> Int32 {
   match v {
-    JNum(n) => n.to_int()
+    JNum(n) => {
+      if n < -2147483648L || n > 2147483647L {
+        abort("TypeGpu serial: JSON integer out of Int32 range")
+      }
+      n.to_int()
+    }
     _ => abort("TypeGpu serial: expected JSON number")
   }
 }

@@ -420,7 +420,7 @@ test "builtins sig lookup: subgroup texture and atomic" {
   assert_eq(store.ret, @TypeGpu.WgslType::F32) catch {
     err => abort(err.to_string())
   }
-  assert_eq(store.params.length(), 4) catch {
+  assert_eq(store.params.length(), 3) catch {
     err => abort(err.to_string())
   }
   let atomic_add = must_sig("atomicAdd")

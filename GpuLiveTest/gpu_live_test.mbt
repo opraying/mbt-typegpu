@@ -11,6 +11,8 @@ test "gpu live: game of life step matches simulate on real Metal" {
   let exec = @GpuLiveTest.new_executor()
   defer exec.destroy()
   let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
 
   let f = @GpuLiveTest.gol_gpu_fn()
   // 8x8 glider at (1,0) (2,1) (0,2) (1,2) (2,2).
@@ -21,13 +23,8 @@ test "gpu live: game of life step matches simulate on real Metal" {
   }
   let next : Array[UInt32] = Array::makei(64, _ => 0U)
 
-  let named = @TypeGpu.derive_compute_layout(device, f, label="gol")
-  let pipeline = @TypeGpu.create_compute_pipeline2(
-    device,
-    f,
-    [named],
-    label="gol",
-  )
+  let named = root.compute_layout(f, label="gol")
+  let pipeline = root.compute_pipeline(f, bind_groups=[named], label="gol")
   let layout_rt = @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::U32)
   let cells_buf = @GpuLiveTest.storage_buf(
     device,
@@ -35,18 +32,19 @@ test "gpu live: game of life step matches simulate on real Metal" {
     @GpuLiveTest.u32_elems(cells),
     label="cells",
   )
+  defer cells_buf.destroy()
   let next_buf = @GpuLiveTest.storage_buf(
     device,
     layout_rt,
     @GpuLiveTest.u32_elems(next),
     label="next",
   )
+  defer next_buf.destroy()
   let params_layout = @TypeGpu.StructOf("Params", [
     ("width", @TypeGpu.Layout::I32),
     ("height", @TypeGpu.Layout::I32),
   ])
-  let params_buf = @TypeGpu.create_uniform_buffer(
-    device,
+  let params_buf = root.uniform_buffer(
     params_layout,
     @TypeGpu.Value::FieldsOf([
       @TypeGpu.Value::ScalarI(8L),
@@ -59,6 +57,7 @@ test "gpu live: game of life step matches simulate on real Metal" {
     { binding: 1U, resource: next_buf.as_binding(), },
     { binding: 2U, resource: params_buf.as_binding(), },
   ])
+  defer bg.release()
   let encoder = device.create_command_encoder(label="gol-step")
   let pass = encoder.begin_compute_pass()
   pass.set_pipeline(pipeline)
@@ -123,6 +122,8 @@ test "gpu live: matmul matches simulate on real Metal" {
   let exec = @GpuLiveTest.new_executor()
   defer exec.destroy()
   let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
 
   let f = @GpuLiveTest.matmul_gpu_fn()
   // A (2x3) = [1..6], B (3x2) = [7..12].
@@ -130,13 +131,8 @@ test "gpu live: matmul matches simulate on real Metal" {
   let b : Array[Double] = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
   let out_init : Array[Double] = [0.0, 0.0, 0.0, 0.0]
 
-  let named = @TypeGpu.derive_compute_layout(device, f, label="matmul")
-  let pipeline = @TypeGpu.create_compute_pipeline2(
-    device,
-    f,
-    [named],
-    label="matmul",
-  )
+  let named = root.compute_layout(f, label="matmul")
+  let pipeline = root.compute_pipeline(f, bind_groups=[named], label="matmul")
   let layout_rt = @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::F32)
   let a_buf = @GpuLiveTest.storage_buf(
     device,
@@ -144,25 +140,27 @@ test "gpu live: matmul matches simulate on real Metal" {
     @GpuLiveTest.f32_elems(a),
     label="mat-a",
   )
+  defer a_buf.destroy()
   let b_buf = @GpuLiveTest.storage_buf(
     device,
     layout_rt,
     @GpuLiveTest.f32_elems(b),
     label="mat-b",
   )
+  defer b_buf.destroy()
   let out_buf = @GpuLiveTest.storage_buf(
     device,
     layout_rt,
     @GpuLiveTest.f32_elems(out_init),
     label="mat-out",
   )
+  defer out_buf.destroy()
   let params_layout = @TypeGpu.StructOf("Params", [
     ("rows", @TypeGpu.Layout::I32),
     ("shared", @TypeGpu.Layout::I32),
     ("cols", @TypeGpu.Layout::I32),
   ])
-  let params_buf = @TypeGpu.create_uniform_buffer(
-    device,
+  let params_buf = root.uniform_buffer(
     params_layout,
     @TypeGpu.Value::FieldsOf([
       @TypeGpu.Value::ScalarI(2L),
@@ -177,6 +175,7 @@ test "gpu live: matmul matches simulate on real Metal" {
     { binding: 2U, resource: out_buf.as_binding(), },
     { binding: 3U, resource: params_buf.as_binding(), },
   ])
+  defer bg.release()
   let encoder = device.create_command_encoder(label="matmul")
   let pass = encoder.begin_compute_pass()
   pass.set_pipeline(pipeline)
@@ -240,6 +239,8 @@ test "gpu live: struct-IO fullscreen triangle renders uv gradient on real Metal"
   let exec = @GpuLiveTest.new_executor()
   defer exec.destroy()
   let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
 
   let frag = @TypeGpu.GpuFn::new(
     "fs_uv",
@@ -264,18 +265,18 @@ test "gpu live: struct-IO fullscreen triangle renders uv gradient on real Metal"
     @TypeGpu.full_screen_triangle_uv(),
     fragment=frag,
   )
-  let pipeline = @TypeGpu.create_render_pipeline2(device, desc, label="uvtri")
+  let pipeline = root.render_pipeline(desc, label="uvtri")
 
-  let w = 32U
-  let h = 32U
-  let tex = device.create_texture(
-    width=w,
-    height=h,
-    format=@gpu.TextureFormat::RGBA8Unorm,
-    usage=@gpu.TEXTURE_USAGE_RENDER_ATTACHMENT | @gpu.TEXTURE_USAGE_COPY_SRC,
+  let w = 32
+  let h = 32
+  let tex = root.texture2(
+    w,
+    h,
+    @gpu.TextureFormat::RGBA8Unorm,
+    usages=@gpu.TEXTURE_USAGE_RENDER_ATTACHMENT | @gpu.TEXTURE_USAGE_COPY_SRC,
     label="uv-target",
   )
-  let view = tex.create_view()
+  let view = root.texture_view(tex)
   let encoder = device.create_command_encoder(label="uv-render")
   let pass = encoder.begin_render_pass([
     Some({
@@ -305,8 +306,6 @@ test "gpu live: struct-IO fullscreen triangle renders uv gradient on real Metal"
   assert_true(cb >= 121 && cb <= 134)
   assert_eq(ca, 255)
   assert_eq(device.take_uncaptured_errors(), [])
-  view.release()
-  tex.destroy()
 }
 
 ///|
@@ -314,6 +313,8 @@ test "gpu live: boids step matches simulate on real Metal" {
   let exec = @GpuLiveTest.new_executor()
   defer exec.destroy()
   let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
 
   let f = @GpuLiveTest.boids_gpu_fn()
   let count = 3
@@ -321,13 +322,8 @@ test "gpu live: boids step matches simulate on real Metal" {
   let vel : Array[Double] = [0.01, 0.0, 0.0, 0.01, -0.01, 0.0]
   let zero6 : Array[Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
-  let named = @TypeGpu.derive_compute_layout(device, f, label="boids")
-  let pipeline = @TypeGpu.create_compute_pipeline2(
-    device,
-    f,
-    [named],
-    label="boids",
-  )
+  let named = root.compute_layout(f, label="boids")
+  let pipeline = root.compute_pipeline(f, bind_groups=[named], label="boids")
   let layout_rt = @TypeGpu.Layout::RuntimeArrayOf(@TypeGpu.Layout::F32)
   let pos_buf = @GpuLiveTest.storage_buf(
     device,
@@ -335,24 +331,28 @@ test "gpu live: boids step matches simulate on real Metal" {
     @GpuLiveTest.f32_elems(pos),
     label="boid-pos",
   )
+  defer pos_buf.destroy()
   let vel_buf = @GpuLiveTest.storage_buf(
     device,
     layout_rt,
     @GpuLiveTest.f32_elems(vel),
     label="boid-vel",
   )
+  defer vel_buf.destroy()
   let next_pos_buf = @GpuLiveTest.storage_buf(
     device,
     layout_rt,
     @GpuLiveTest.f32_elems(zero6),
     label="next-pos",
   )
+  defer next_pos_buf.destroy()
   let next_vel_buf = @GpuLiveTest.storage_buf(
     device,
     layout_rt,
     @GpuLiveTest.f32_elems(zero6),
     label="next-vel",
   )
+  defer next_vel_buf.destroy()
   let params_layout = @TypeGpu.StructOf("Params", [
     ("count", @TypeGpu.Layout::I32),
     ("scan_limit", @TypeGpu.Layout::I32),
@@ -365,8 +365,7 @@ test "gpu live: boids step matches simulate on real Metal" {
     ("max_speed", @TypeGpu.Layout::F32),
     ("domain", @TypeGpu.Layout::F32),
   ])
-  let params_buf = @TypeGpu.create_uniform_buffer(
-    device,
+  let params_buf = root.uniform_buffer(
     params_layout,
     @TypeGpu.Value::FieldsOf([
       @TypeGpu.Value::ScalarI(3L),
@@ -389,6 +388,7 @@ test "gpu live: boids step matches simulate on real Metal" {
     { binding: 3U, resource: next_vel_buf.as_binding(), },
     { binding: 4U, resource: params_buf.as_binding(), },
   ])
+  defer bg.release()
   let encoder = device.create_command_encoder(label="boids-step")
   let pass = encoder.begin_compute_pass()
   pass.set_pipeline(pipeline)

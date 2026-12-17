@@ -68,6 +68,7 @@ fn is_wgsl_reserved(name : String) -> Bool {
     | "async"
     | "auto"
     | "await"
+    | "bitcast"
     | "break"
     | "case"
     | "cast"
@@ -376,10 +377,26 @@ fn format_float(v : Double) -> String {
 }
 
 ///|
+fn has_u_suffix(text : String) -> Bool {
+  let chars : Array[Char] = text.iter().collect()
+  let mut i = chars.length() - 1
+  while i >= 0 && chars[i] == '_' {
+    i -= 1
+  }
+  i > 0 && (chars[i] == 'u' || chars[i] == 'U')
+}
+
+///|
 fn num_literal(text : String, want_float : Bool) -> String {
   let n = normalize_number(text)
-  if want_float {
-    if n.contains(".") || n.contains("e") {
+  if has_u_suffix(text) {
+    if want_float {
+      "f32(\{n}u)"
+    } else {
+      n + "u"
+    }
+  } else if want_float {
+    if n.contains(".") || n.contains("e") || n.contains("E") {
       n
     } else if n.has_prefix("0x") || n.has_prefix("-0x") {
       // Hex integers have no WGSL float spelling; convert.
@@ -426,6 +443,36 @@ fn Env::lookup(self : Env, name : String) -> WgslType {
 }
 
 ///|
+fn save_scope(
+  env : Env,
+) -> (Array[(String, WgslType)], Array[(String, String)]) {
+  let vars_snap : Array[(String, WgslType)] = []
+  for k, v in env.vars {
+    vars_snap.push((k, v))
+  }
+  let alias_snap : Array[(String, String)] = []
+  for k, v in env.aliases {
+    alias_snap.push((k, v))
+  }
+  (vars_snap, alias_snap)
+}
+
+///|
+fn restore_scope(
+  env : Env,
+  saved : (Array[(String, WgslType)], Array[(String, String)]),
+) -> Unit {
+  env.vars.clear()
+  for pair in saved.0 {
+    env.vars[pair.0] = pair.1
+  }
+  env.aliases.clear()
+  for pair in saved.1 {
+    env.aliases[pair.0] = pair.1
+  }
+}
+
+///|
 fn convert(expr : String, from : WgslType, want : WgslType) -> String {
   if from == want {
     expr
@@ -437,13 +484,13 @@ fn convert(expr : String, from : WgslType, want : WgslType) -> String {
     "\{type_name(want)}(\{expr})"
   } else if is_float_ty(want) && !is_float_ty(from) && !is_vec(from) {
     "f32(\{expr})"
-  } else if want == I32 && from == F32 {
-    "i32(\{expr})"
-  } else if want == I32 && from == U32 {
+  } else if want == I32 &&
+    (from == F32 || from == F16 || from == U32 || from == Bool) {
     // Storage buffers are commonly `array<u32>` while indices and
     // counters are authored as i32 (and vice versa below).
     "i32(\{expr})"
-  } else if want == U32 && (from == I32 || from == F32) {
+  } else if want == U32 &&
+    (from == I32 || from == F32 || from == F16 || from == Bool) {
     "u32(\{expr})"
   } else {
     expr
@@ -489,10 +536,33 @@ fn promote_pair(
     (l, convert(r, rt, lt), lt)
   } else if is_float_ty(rt) && !is_float_ty(lt) {
     (convert(l, lt, rt), r, rt)
-  } else if lt == U32 && rt == I32 {
-    (l, convert(r, rt, lt), lt)
-  } else if lt == I32 && rt == U32 {
-    (convert(l, lt, rt), r, rt)
+  } else if lt != rt && is_float_ty(lt) && is_float_ty(rt) {
+    if is_vec(lt) && vec_len_of(lt) == vec_len_of(rt) {
+      let target = vec_of_f(vec_len_of(lt))
+      (convert(l, lt, target), convert(r, rt, target), target)
+    } else if lt == F32 {
+      (l, convert(r, rt, F32), F32)
+    } else if rt == F32 {
+      (convert(l, lt, F32), r, F32)
+    } else {
+      (l, r, lt)
+    }
+  } else if is_unsigned_int_ty(lt) && int_ty_of(rt) is Some(_) && lt != rt {
+    if is_vec(lt) && is_vec(rt) && vec_len_of(lt) == vec_len_of(rt) {
+      (l, convert(r, rt, lt), lt)
+    } else if !is_vec(lt) && !is_vec(rt) {
+      (l, convert(r, rt, lt), lt)
+    } else {
+      (l, r, lt)
+    }
+  } else if is_unsigned_int_ty(rt) && int_ty_of(lt) is Some(_) && lt != rt {
+    if is_vec(lt) && is_vec(rt) && vec_len_of(lt) == vec_len_of(rt) {
+      (convert(l, lt, rt), r, rt)
+    } else if !is_vec(lt) && !is_vec(rt) {
+      (convert(l, lt, rt), r, rt)
+    } else {
+      (l, r, lt)
+    }
   } else {
     (l, r, lt)
   }
@@ -932,7 +1002,23 @@ fn vec_of_rows(rows : Int32) -> WgslType {
 
 ///|
 fn arith_result_type(lt : WgslType, rt : WgslType) -> WgslType {
-  if is_vec(lt) {
+  if is_vec(lt) && is_vec(rt) {
+    if is_float_ty(lt) && !is_float_ty(rt) {
+      lt
+    } else if is_float_ty(rt) && !is_float_ty(lt) {
+      rt
+    } else if is_float_ty(lt) && is_float_ty(rt) {
+      if component_ty(lt) == F32 || component_ty(rt) == F32 {
+        vec_of_f(vec_len_of(lt))
+      } else {
+        lt
+      }
+    } else if is_unsigned_int_ty(lt) || is_unsigned_int_ty(rt) {
+      vec_of_u(vec_len_of(lt))
+    } else {
+      lt
+    }
+  } else if is_vec(lt) {
     lt
   } else if is_vec(rt) {
     rt
@@ -1261,7 +1347,9 @@ fn is_hex_literal(text : String) -> Bool {
 fn type_of(env : Env, expr : Expr) -> WgslType {
   match expr {
     Num(text) =>
-      if is_hex_literal(text) {
+      if has_u_suffix(text) {
+        U32
+      } else if is_hex_literal(text) {
         // Hex integers are integers even when they contain the
         // letters e/E (e.g. 0xED5AD4BB hash multipliers must stay
         // exact u32 values, never float-rounded).
@@ -1296,7 +1384,15 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
         }
         _ => type_of(env, e)
       }
-    Ternary(_, a, _) => type_of(env, a)
+    Ternary(_, a, b) => {
+      let at = type_of(env, a)
+      let bt = type_of(env, b)
+      if at == bt {
+        at
+      } else {
+        arith_result_type(at, bt)
+      }
+    }
     Index(obj, _) => {
       let ot = type_of(env, obj)
       match ot {
@@ -1314,12 +1410,20 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
           match bare_builtin_callee(callee0) {
             "frexp" =>
               match cargs {
-                [first, ..] =>
+                [first, ..] => {
+                  let ft = type_of(env, first)
                   if prop == "exp" || prop == "exponent" {
-                    Some(I32)
+                    Some(
+                      if is_vec(ft) {
+                        vec_of_i(vec_len_of(ft))
+                      } else {
+                        I32
+                      },
+                    )
                   } else {
-                    Some(type_of(env, first))
+                    Some(ft)
                   }
+                }
                 [] => Some(F32)
               }
             "modf" =>
@@ -1426,9 +1530,10 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
         [] => ArrayOf(F32)
       }
     ObjectLit(fields) =>
-      match fields.length() {
-        2 => Vec2f
-        3 => Vec3f
+      match fields {
+        [(_, e)] => type_of(env, e)
+        [_, _] => Vec2f
+        [_, _, _] => Vec3f
         _ => Vec4f
       }
   }
@@ -1519,32 +1624,33 @@ fn lower_expr(env : Env, expr : Expr) -> String {
         Plus => "(\{lower_expr(env, e)})"
         Neg => "-(\{lower_expr(env, e)})"
         Not => "!(\{lower_expr(env, e)})"
-        BitNot =>
-          if is_float_ty(type_of(env, e)) {
+        BitNot => {
+          let ot = type_of(env, e)
+          let inner = lower_expr(env, e)
+          if ot == F32 || ot == F16 {
             // WGSL `~` is integer-only; float operands convert
             // numerically to i32, negate bits, and convert back
             // (mirrors the TS semantics of `~` on numbers).
-            let inner = lower_expr(env, e)
-            "f32(~(i32(\{inner})))"
+            "\{type_name(ot)}(~(i32(\{inner})))"
+          } else if is_float_ty(ot) && is_vec(ot) {
+            let iv = type_name(vec_of_i(vec_len_of(ot)))
+            "\{type_name(ot)}(~(\{iv}(\{inner})))"
           } else {
-            "~(\{lower_expr(env, e)})"
+            "~(\{inner})"
           }
+        }
       }
     Ternary(c, a, b) => {
-      let ct = type_of(env, c)
-      // `select` accepts a `vecNb` condition directly (the
-      // component-wise comparison result); other vector conditions
-      // keep the historical splat-compare against zero.
-      let cond = if is_bool_vec(ct) {
-        lower_expr(env, c)
-      } else if is_vec(ct) {
-        "(\{lower_expr(env, c)} != \{splat("0", I32, ct)})"
-      } else if ct == Bool {
-        lower_expr(env, c)
-      } else {
-        "(\{lower_expr(env, c)} != 0)"
-      }
-      "select(\{lower_expr(env, b)}, \{lower_expr(env, a)}, \{cond})"
+      let cond = lower_cond(env, c)
+      let at = type_of(env, a)
+      let bt = type_of(env, b)
+      let (pa, pb, _) = promote_pair(
+        lower_expr(env, a),
+        at,
+        lower_expr(env, b),
+        bt,
+      )
+      "select(\{pb}, \{pa}, \{cond})"
     }
     Index(obj, idx) =>
       match idx {
@@ -1581,6 +1687,9 @@ fn lower_expr(env : Env, expr : Expr) -> String {
             _ => None
           }
         _ => None
+      }
+      if prop == "$" {
+        return lower_expr(env, obj)
       }
       match special_text {
         Some(t) => t
@@ -1713,7 +1822,12 @@ fn lower_expr(env : Env, expr : Expr) -> String {
                                 "inverseSqrt" => "inversesqrt"
                                 "faceForward" => "faceforward"
                                 "mat4f" => "mat4x4f"
-                                other => other
+                                other =>
+                                  if env.sibling_rets.contains(other) {
+                                    wgsl_emit_name(other)
+                                  } else {
+                                    other
+                                  }
                               }
                               "\{bare2}(\{arg_strs})"
                             }
@@ -1738,15 +1852,22 @@ fn lower_expr(env : Env, expr : Expr) -> String {
         .join(", ")
       "array<\{type_name(elem_ty)}, \{elems.length()}>(\{items})"
     }
-    ObjectLit(fields) => {
-      let ctor = match fields {
-        [_, _, _, _, ..] => "vec4f"
-        [_, _, _] => "vec3f"
-        _ => "vec2f"
+    ObjectLit(fields) =>
+      match fields {
+        [(_, e)] => lower_expr(env, e)
+        [_, _, _, _, ..] => {
+          let items = fields.map(fn(f) { lower_expr(env, f.1) }).join(", ")
+          "vec4f(\{items})"
+        }
+        [_, _, _] => {
+          let items = fields.map(fn(f) { lower_expr(env, f.1) }).join(", ")
+          "vec3f(\{items})"
+        }
+        _ => {
+          let items = fields.map(fn(f) { lower_expr(env, f.1) }).join(", ")
+          "vec2f(\{items})"
+        }
       }
-      let items = fields.map(fn(f) { lower_expr(env, f.1) }).join(", ")
-      "\{ctor}(\{items})"
-    }
   }
 }
 
@@ -1762,6 +1883,25 @@ fn indent_str(n : Int32) -> String {
 ///|
 
 ///|
+fn lower_cond(env : Env, cond : Expr) -> String {
+  let ct = type_of(env, cond)
+  let cs = lower_expr(env, cond)
+  if ct == Bool || is_bool_vec(ct) {
+    cs
+  } else if is_vec(ct) {
+    "(\{cs} != \{splat("0", I32, ct)})"
+  } else if ct == F32 {
+    "(\{cs} != 0.0)"
+  } else if ct == F16 {
+    "(\{cs} != f16(0.0))"
+  } else if ct == U32 {
+    "(\{cs} != 0u)"
+  } else {
+    "(\{cs} != 0)"
+  }
+}
+
+///|
 /// Emit a block directly after a header (`if (...)`, `for (...)`):
 /// the opening brace stays on the header line.
 fn lower_block(
@@ -1771,6 +1911,7 @@ fn lower_block(
   out : StringBuilder,
 ) -> Unit {
   let pad = indent_str(indent)
+  let saved = save_scope(env)
   out.write_string("{\n")
   match block {
     Block(stmts) =>
@@ -1779,6 +1920,7 @@ fn lower_block(
       }
     other => lower_stmt(env, other, indent + 1, out)
   }
+  restore_scope(env, saved)
   out.write_string("\{pad}}\n")
 }
 
@@ -1853,21 +1995,26 @@ fn lower_stmt(
   let pad = indent_str(indent)
   match stmt {
     Block(stmts) => {
+      let saved = save_scope(env)
       out.write_string(pad + "{\n")
       for s in stmts {
         lower_stmt(env, s, indent + 1, out)
       }
+      restore_scope(env, saved)
       out.write_string(pad + "}\n")
     }
     Let(name, mutable, init) => {
       let ty = type_of(env, init)
+      let init_text = lower_expr(env, init)
       env.vars[name] = ty
       let ename = wgsl_emit_name(name)
       if ename != name {
         env.aliases[name] = ename
+      } else {
+        env.aliases.remove(name)
       }
       let kw = if mutable { "var" } else { "let" }
-      out.write_string("\{pad}\{kw} \{ename} = \{lower_expr(env, init)};\n")
+      out.write_string("\{pad}\{kw} \{ename} = \{init_text};\n")
     }
     Assign(target, op, value) => {
       let tt = type_of(env, target)
@@ -1891,7 +2038,7 @@ fn lower_stmt(
       out.write_string("\{pad}return \{lower_return_value(env, e)};\n")
     Return(None) => out.write_string("\{pad}return;\n")
     If(cond, then_block, else_block) => {
-      out.write_string("\{pad}if (\{lower_expr(env, cond)}) ")
+      out.write_string("\{pad}if (\{lower_cond(env, cond)}) ")
       lower_block(env, then_block, indent, out)
       match else_block {
         Some(b) => {
@@ -1902,14 +2049,17 @@ fn lower_stmt(
       }
     }
     For(init, cond, update, body) => {
+      let saved = save_scope(env)
       out.write_string("\{pad}for (")
       // init is emitted inline without trailing newline handling:
       let init_str = stmt_inline(env, init)
-      out.write_string("\{init_str}; \{lower_expr(env, cond)}; ")
+      out.write_string("\{init_str}; \{lower_cond(env, cond)}; ")
       out.write_string("\{stmt_inline(env, update)}) ")
       lower_block(env, body, indent, out)
+      restore_scope(env, saved)
     }
     ForOf(name, mutable, iter, body) => {
+      let saved = save_scope(env)
       let iter_ty = type_of(env, iter)
       let elem_ty = match iter_ty {
         ArrayOf(elem) => elem
@@ -1919,6 +2069,8 @@ fn lower_stmt(
       let ename = wgsl_emit_name(name)
       if ename != name {
         env.aliases[name] = ename
+      } else {
+        env.aliases.remove(name)
       }
       let kw = if mutable { "var" } else { "let" }
       let idx_name = "_idx" + indent.to_string()
@@ -1946,20 +2098,26 @@ fn lower_stmt(
           }
         other => lower_stmt(env, other, indent + 1, out)
       }
+      restore_scope(env, saved)
       out.write_string("\{pad}}\n")
     }
     Break => out.write_string("\{pad}break;\n")
     Continue => out.write_string("\{pad}continue;\n")
     Switch(disc, cases) => {
       out.write_string("\{pad}switch (\{lower_expr(env, disc)}) {\n")
+      let mut has_default = false
       for (case_expr, case_body) in cases {
         match case_expr {
           Some(e) =>
             out.write_string(
               "\{indent_str(indent + 1)}case \{lower_expr(env, e)}: {\n",
             )
-          None => out.write_string("\{indent_str(indent + 1)}default: {\n")
+          None => {
+            has_default = true
+            out.write_string("\{indent_str(indent + 1)}default: {\n")
+          }
         }
+        let saved = save_scope(env)
         let stmts = match case_body {
           Block(ss) => ss
           other => [other]
@@ -1967,12 +2125,16 @@ fn lower_stmt(
         for s in stmts {
           lower_stmt(env, s, indent + 2, out)
         }
+        restore_scope(env, saved)
         out.write_string("\{indent_str(indent + 1)}}\n")
+      }
+      if !has_default {
+        out.write_string("\{indent_str(indent + 1)}default: {}\n")
       }
       out.write_string("\{pad}}\n")
     }
     Postfix(op, target) =>
-      out.write_string("\{pad}\{lower_expr(env, target)}\{op};\n")
+      out.write_string("\{pad}\{lower_target(env, target)}\{op};\n")
   }
 }
 
@@ -1995,29 +2157,66 @@ fn stmt_inline(env : Env, stmt : Stmt) -> String {
 fn first_return_type(env : Env, stmt : Stmt) -> WgslType? {
   match stmt {
     Return(Some(e)) => Some(type_of(env, e))
+    Let(name, _, init) => {
+      env.vars[name] = type_of(env, init)
+      None
+    }
     Block(stmts) => {
+      let saved = save_scope(env)
       for s in stmts {
         match first_return_type(env, s) {
-          Some(t) => return Some(t)
+          Some(t) => {
+            restore_scope(env, saved)
+            return Some(t)
+          }
           None => ()
         }
       }
+      restore_scope(env, saved)
       None
     }
-    If(_, a, b) =>
-      match first_return_type(env, a) {
+    If(_, a, b) => {
+      let saved_a = save_scope(env)
+      let ra = first_return_type(env, a)
+      restore_scope(env, saved_a)
+      match ra {
         Some(t) => Some(t)
         None =>
           match b {
-            Some(bb) => first_return_type(env, bb)
+            Some(bb) => {
+              let saved_b = save_scope(env)
+              let rb = first_return_type(env, bb)
+              restore_scope(env, saved_b)
+              rb
+            }
             None => None
           }
       }
-    For(_, _, _, body) => first_return_type(env, body)
-    ForOf(_, _, _, body) => first_return_type(env, body)
+    }
+    For(init, _, _, body) => {
+      let saved = save_scope(env)
+      ignore(first_return_type(env, init))
+      let res = first_return_type(env, body)
+      restore_scope(env, saved)
+      res
+    }
+    ForOf(name, _, iter, body) => {
+      let saved = save_scope(env)
+      let elem_ty = match type_of(env, iter) {
+        ArrayOf(elem) => elem
+        _ => F32
+      }
+      env.vars[name] = elem_ty
+      let res = first_return_type(env, body)
+      restore_scope(env, saved)
+      res
+    }
     Switch(_, cases) => {
       for (_, body) in cases {
-        match first_return_type(env, body) {
+        let saved = save_scope(env)
+        let rc = first_return_type(env, body)
+        restore_scope(env, saved)
+        match rc {
           Some(t) => return Some(t)
           None => ()
         }
@@ -2064,7 +2263,8 @@ fn expr_write_roots(expr : Expr, acc : Map[String, Bool]) -> Unit {
   match expr {
     Call(callee, args) => {
       match bare_builtin_callee(callee) {
-        "atomicStore"
+        "atomicLoad"
+        | "atomicStore"
         | "atomicAdd"
         | "atomicSub"
         | "atomicMax"
@@ -2133,6 +2333,7 @@ fn stmt_write_roots(stmt : Stmt, acc : Map[String, Bool]) -> Unit {
         Some(r) => acc[r] = true
         None => ()
       }
+      expr_write_roots(target, acc)
       expr_write_roots(e, acc)
     }
     ExprStmt(e) => expr_write_roots(e, acc)
@@ -2162,11 +2363,13 @@ fn stmt_write_roots(stmt : Stmt, acc : Map[String, Bool]) -> Unit {
         stmt_write_roots(body, acc)
       }
     }
-    Postfix(_, target) =>
+    Postfix(_, target) => {
       match root_of(target) {
         Some(r) => acc[r] = true
         None => ()
       }
+      expr_write_roots(target, acc)
+    }
     Break | Continue => ()
   }
 }
@@ -2511,7 +2714,7 @@ fn lower_tail_stmt(
     ExprStmt(e) =>
       out.write_string("\{pad}return \{lower_return_value(env, e)};\n")
     If(cond, then_block, else_block) => {
-      out.write_string("\{pad}if (\{lower_expr(env, cond)}) ")
+      out.write_string("\{pad}if (\{lower_cond(env, cond)}) ")
       lower_tail_block(env, then_block, indent, out)
       match else_block {
         Some(b) => {
@@ -2523,14 +2726,19 @@ fn lower_tail_stmt(
     }
     Switch(disc, cases) => {
       out.write_string("\{pad}switch (\{lower_expr(env, disc)}) {\n")
+      let mut has_default = false
       for (case_expr, case_body) in cases {
         match case_expr {
           Some(e) =>
             out.write_string(
               "\{indent_str(indent + 1)}case \{lower_expr(env, e)}: {\n",
             )
-          None => out.write_string("\{indent_str(indent + 1)}default: {\n")
+          None => {
+            has_default = true
+            out.write_string("\{indent_str(indent + 1)}default: {\n")
+          }
         }
+        let saved = save_scope(env)
         match case_body {
           Block(stmts) => {
             let n = stmts.length()
@@ -2544,7 +2752,11 @@ fn lower_tail_stmt(
           }
           other => lower_tail_stmt(env, other, indent + 2, out)
         }
+        restore_scope(env, saved)
         out.write_string("\{indent_str(indent + 1)}}\n")
+      }
+      if !has_default {
+        out.write_string("\{indent_str(indent + 1)}default: {}\n")
       }
       out.write_string("\{pad}}\n")
     }
@@ -2560,9 +2772,10 @@ fn lower_tail_block(
   out : StringBuilder,
 ) -> Unit {
   let pad = indent_str(indent)
+  let saved = save_scope(env)
+  out.write_string("{\n")
   match stmt {
     Block(stmts) => {
-      out.write_string("\{pad}{\n")
       let n = stmts.length()
       for i in 0..<n {
         if i == n - 1 {
@@ -2571,10 +2784,11 @@ fn lower_tail_block(
           lower_stmt(env, stmts[i], indent + 1, out)
         }
       }
-      out.write_string("\{pad}}\n")
     }
-    other => lower_stmt(env, other, indent, out)
+    other => lower_tail_stmt(env, other, indent + 1, out)
   }
+  restore_scope(env, saved)
+  out.write_string("\{pad}}\n")
 }
 
 ///|
@@ -2587,9 +2801,17 @@ fn lower_tail_block(
 fn merged_module_storage(
   fns : Array[GpuFn],
 ) -> Array[(String, WgslType, String)] {
+  let all_writes : Map[String, Bool] = Map([])
+  for f in fns {
+    stmt_write_roots(f.body, all_writes)
+  }
   let all_storage : Array[(String, WgslType, String)] = []
   for f in fns {
-    for (name, elem, access) in storage_with_access(f.storage, f.body) {
+    for (name, elem) in f.storage {
+      let access = match all_writes.get(name) {
+        Some(true) => "read_write"
+        _ => "read"
+      }
       let mut seen_idx = -1
       for i in 0..<all_storage.length() {
         if all_storage[i].0 == name {
@@ -2597,16 +2819,13 @@ fn merged_module_storage(
         }
       }
       if seen_idx >= 0 {
-        let (ename, eelem, eaccess) = all_storage[seen_idx]
+        let (_, eelem, _) = all_storage[seen_idx]
         if eelem != elem {
           abort(
             "lower_module: storage '" +
             name +
             "' declared with conflicting element types",
           )
-        }
-        if access == "read_write" && eaccess != "read_write" {
-          all_storage[seen_idx] = (ename, eelem, "read_write")
         }
       } else {
         all_storage.push((name, elem, access))
@@ -2660,7 +2879,15 @@ fn operator_fn_text(env : Env, callee : String, args : Array[Expr]) -> String? {
   let parts = args.map(a => lower_expr(env, a))
   let bin = (op : String) => {
     if parts.length() == 2 {
-      Some("(" + parts[0] + " " + op + " " + parts[1] + ")")
+      let lt = type_of(env, args[0])
+      let rt = type_of(env, args[1])
+      let (ls, rs, _) = if (op == "*" || op == "+" || op == "-") &&
+        (is_mat_ty(lt) || is_mat_ty(rt)) {
+        (parts[0], parts[1], lt)
+      } else {
+        promote_pair(parts[0], lt, parts[1], rt)
+      }
+      Some("(" + ls + " " + op + " " + rs + ")")
     } else {
       None
     }
@@ -2747,13 +2974,30 @@ fn operator_fn_text(env : Env, callee : String, args : Array[Expr]) -> String? {
       }
     "isCloseTo" =>
       if parts.length() >= 2 {
-        let prec = if parts.length() > 2 { parts[2] } else { "0.01" }
-        if is_vec(type_of(env, args[0])) {
-          Some(
-            "all((abs(" + parts[0] + " - " + parts[1] + ") <= " + prec + "))",
-          )
+        let t0 = type_of(env, args[0])
+        let t1 = type_of(env, args[1])
+        let (l0_raw, r0_raw, dt0) = promote_pair(parts[0], t0, parts[1], t1)
+        let (l0, r0, dt) = if int_ty_of(dt0) is Some(_) {
+          let fdt = if is_vec(dt0) { vec_of_f(vec_len_of(dt0)) } else { F32 }
+          (convert(l0_raw, dt0, fdt), convert(r0_raw, dt0, fdt), fdt)
         } else {
-          Some("(abs(" + parts[0] + " - " + parts[1] + ") <= " + prec + ")")
+          (l0_raw, r0_raw, dt0)
+        }
+        let prec_raw = if parts.length() > 2 { parts[2] } else { "0.01" }
+        let prec_ty = if parts.length() > 2 {
+          type_of(env, args[2])
+        } else {
+          F32
+        }
+        let prec = if is_vec(dt) {
+          fit_to(prec_raw, prec_ty, dt)
+        } else {
+          convert(prec_raw, prec_ty, dt)
+        }
+        if is_vec(dt) {
+          Some("all((abs(" + l0 + " - " + r0 + ") <= " + prec + "))")
+        } else {
+          Some("(abs(" + l0 + " - " + r0 + ") <= " + prec + ")")
         }
       } else {
         None

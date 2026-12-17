@@ -414,7 +414,7 @@ test "round2 shifts at/above width follow WGSL semantics" {
       @TypeGpu.SimValue::UInt(1U),
       @TypeGpu.SimValue::UInt(32U),
     ]),
-    @TypeGpu.SimValue::UInt(0U),
+    @TypeGpu.SimValue::UInt(1U),
   )
   assert_eq(
     @TypeGpu.simulate(shl, [
@@ -439,13 +439,20 @@ test "round2 shifts at/above width follow WGSL semantics" {
       ),
     ]),
   )
-  // Arithmetic shift of negative by >= 32 sign-fills to -1.
+  // Arithmetic shift wraps shift count modulo 32 per WGSL spec (§8.13).
   assert_eq(
     @TypeGpu.simulate(shr, [
       @TypeGpu.SimValue::Int(-8),
       @TypeGpu.SimValue::UInt(40U),
     ]),
     @TypeGpu.SimValue::Int(-1),
+  )
+  assert_eq(
+    @TypeGpu.simulate(shr, [
+      @TypeGpu.SimValue::Int(-8),
+      @TypeGpu.SimValue::UInt(32U),
+    ]),
+    @TypeGpu.SimValue::Int(-8),
   )
   assert_eq(
     @TypeGpu.simulate(shr, [

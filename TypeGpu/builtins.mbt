@@ -255,8 +255,8 @@ pub fn all_builtins() -> Array[BuiltinSig] {
     sig1("rotateY4", Mat4f, [Mat4f, F32]),
     sig1("rotateZ4", Mat4f, [Mat4f, F32]),
     // identityN returns matNxNf; Mat4f is the only matrix variant.
-    sig1("identity2", Mat4f, []),
-    sig1("identity3", Mat4f, []),
+    sig1("identity2", Mat2x2f, []),
+    sig1("identity3", Mat3x3f, []),
     sig1("identity4", Mat4f, []),
     sig1("translation4", Mat4f, [Vec3f]),
     sig1("scaling4", Mat4f, [Vec3f]),
@@ -360,7 +360,6 @@ pub fn all_builtins() -> Array[BuiltinSig] {
     sig1("textureStore", F32, [
       StorageTexture2d("rgba8unorm", "write"),
       Vec2i,
-      U32,
       Vec4f,
     ]),
     sig1("textureLoad", Vec4f, [Texture2d, Vec2i, U32]),
@@ -379,7 +378,6 @@ pub fn all_builtins() -> Array[BuiltinSig] {
       ComparisonSamplerT,
       Vec2f,
       F32,
-      F32,
     ]),
     sig1("textureSampleBaseClampToEdge", Vec4f, [Texture2d, SamplerT, Vec2f]),
     // First parameter is the gather component index (i32 in WGSL).
@@ -393,9 +391,9 @@ pub fn all_builtins() -> Array[BuiltinSig] {
     // textureDimensions returns u32 (1d), vec2u (2d, recorded), or
     // vec3u (3d) depending on the texture dimension.
     sig1("textureDimensions", Vec2u, [Texture2d]),
-    sig1("textureNumLayers", U32, [Texture2d]),
+    sig1("textureNumLayers", U32, [Texture2dArray]),
     sig1("textureNumLevels", U32, [Texture2d]),
-    sig1("textureNumSamples", U32, [Texture2d]),
+    sig1("textureNumSamples", U32, [TextureMultisampled2d]),
     // ---- Subgroup. Arithmetic/bitwise ops recorded with their
     // WGSL scalar representatives (i32 for arithmetic/broadcast/
     // shuffle/quad, u32 for And/Or/Xor); WGSL also has u32/f32
@@ -517,10 +515,12 @@ pub fn bitcast_wgsl(from : WgslType, to : WgslType) -> String? {
 /// matching `vecN*` family, 0 = not bitcastable here.
 fn bitcast_width(ty : WgslType) -> Int32 {
   match ty {
-    F32 | I32 | U32 => 1
-    Vec2f | Vec2i | Vec2u => 2
-    Vec3f | Vec3i | Vec3u => 3
-    Vec4f | Vec4i | Vec4u => 4
+    F16 => 16
+    F32 | I32 | U32 | Vec2h => 32
+    Vec3h => 48
+    Vec2f | Vec2i | Vec2u | Vec4h => 64
+    Vec3f | Vec3i | Vec3u => 96
+    Vec4f | Vec4i | Vec4u => 128
     _ => 0
   }
 }
@@ -634,7 +634,7 @@ pub fn wgsl_method_name(method_name : String) -> String? {
 pub fn is_constructor_name(name : String) -> Bool {
   [
     "vec2f", "vec3f", "vec4f", "vec2i", "vec3i", "vec4i", "vec2u", "vec3u", "vec4u",
-    "vec2b", "vec3b", "vec4b", "mat2x2f", "mat2x3f", "mat2x4f", "mat3x2f", "mat3x3f",
-    "mat3x4f", "mat4x2f", "mat4x3f", "mat4x4f", "array",
+    "vec2h", "vec3h", "vec4h", "vec2b", "vec3b", "vec4b", "mat2x2f", "mat2x3f", "mat2x4f",
+    "mat3x2f", "mat3x3f", "mat3x4f", "mat4x2f", "mat4x3f", "mat4x4f", "array",
   ].contains(name)
 }

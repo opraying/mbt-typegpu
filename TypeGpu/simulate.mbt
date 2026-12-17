@@ -136,6 +136,7 @@ priv enum SimFlow {
 priv struct Sim {
   func : GpuFn
   env : Map[String, SimValue]
+  scopes : Array[Map[String, SimValue?]]
   externals : Map[String, SimValue]
   siblings : Map[String, GpuFn]
   fuel : Ref[Int32]
@@ -197,7 +198,7 @@ fn run_simulate(
     let p = f.params[i]
     env[p.name] = coerce_to_type(args[i], p.ty, "param '" + p.name + "'")
   }
-  let sim = { func: f, env, externals, siblings, fuel, }
+  let sim : Sim = { func: f, env, scopes: [], externals, siblings, fuel, }
   // Mirror wgsl.mbt's effective-return logic: tail-evaluate when
   // `ret` is annotated, or when `ret` is `None` but the body
   // effectively returns a value (contains a `return <expr>`).
@@ -323,11 +324,35 @@ fn to_double(v : SimValue, ctx : String) -> Double {
 }
 
 ///|
+fn double_to_i32_sat(x : Double) -> Int32 {
+  if x != x {
+    0
+  } else if x >= 2147483647.0 {
+    2147483647
+  } else if x <= -2147483648.0 {
+    -2147483648
+  } else {
+    x.to_int()
+  }
+}
+
+///|
+fn double_to_u32_sat(x : Double) -> UInt32 {
+  if x != x || x <= 0.0 {
+    0U
+  } else if x >= 4294967295.0 {
+    0xFFFF_FFFFU
+  } else {
+    x.to_int64().to_uint()
+  }
+}
+
+///|
 fn to_int32(v : SimValue, ctx : String) -> Int32 {
   match v {
     Int(x) => x
     UInt(x) => x.reinterpret_as_int()
-    Scalar(x) => x.to_int()
+    Scalar(x) => double_to_i32_sat(x)
     _ => abort("simulate: expected scalar integer (" + ctx + ")")
   }
 }
@@ -337,7 +362,7 @@ fn to_uint32(v : SimValue, ctx : String) -> UInt32 {
   match v {
     UInt(x) => x
     Int(x) => x.reinterpret_as_uint()
-    Scalar(x) => x.to_int64().to_uint()
+    Scalar(x) => double_to_u32_sat(x)
     _ => abort("simulate: expected scalar unsigned (" + ctx + ")")
   }
 }
@@ -377,15 +402,15 @@ fn rebuild(kind : SimKind, vec : Bool, comps : Array[Double]) -> SimValue {
     F32K => if vec { VecF(comps) } else { Scalar(comps[0]) }
     I32K =>
       if vec {
-        VecI(comps.map(c => c.to_int()))
+        VecI(comps.map(c => double_to_i32_sat(c)))
       } else {
-        Int(comps[0].to_int())
+        Int(double_to_i32_sat(comps[0]))
       }
     U32K =>
       if vec {
-        VecU(comps.map(c => c.to_int64().to_uint()))
+        VecU(comps.map(c => double_to_u32_sat(c)))
       } else {
-        UInt(comps[0].to_int64().to_uint())
+        UInt(double_to_u32_sat(comps[0]))
       }
   }
 }
@@ -497,6 +522,35 @@ fn rebuild_i64(kind : SimKind, vec : Bool, comps : Array[Int64]) -> SimValue {
       }
     F32K => abort("simulate: rebuild_i64 with float kind")
   }
+}
+
+///|
+fn map3_i64(
+  a : SimValue,
+  b : SimValue,
+  c : SimValue,
+  kind : SimKind,
+  f : (Int64, Int64, Int64) -> Int64,
+  ctx : String,
+) -> SimValue {
+  let (a2, b2, c2) = if kind == U32K {
+    (to_u32_value(a), to_u32_value(b), to_u32_value(c))
+  } else {
+    (a, b, c)
+  }
+  let ca = comps_i64(a2, ctx)
+  let cb = comps_i64(b2, ctx)
+  let cc = comps_i64(c2, ctx)
+  let n = broadcast_len(
+    broadcast_len(ca.length(), cb.length(), ctx),
+    cc.length(),
+    ctx,
+  )
+  let out : Array[Int64] = []
+  for i in 0..<n {
+    out.push(f(ca[i % ca.length()], cb[i % cb.length()], cc[i % cc.length()]))
+  }
+  rebuild_i64(kind, sim_is_vec(a) || sim_is_vec(b) || sim_is_vec(c), out)
 }
 
 ///|
@@ -749,6 +803,9 @@ fn parse_num(text : String) -> SimValue {
 
 ///|
 fn arith(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
+  if is_mat_value(a) || is_mat_value(b) {
+    return mat_binop(op, a, b)
+  }
   let ctx = "binary operator"
   let kind = promote_kind(kind_of(a, ctx), kind_of(b, ctx))
   if kind == F32K {
@@ -761,7 +818,7 @@ fn arith(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
           Sub => x - y
           Mul => x * y
           Div => x / y
-          Mod => if y == 0.0 { 0.0 } else { x - (x / y).trunc() * y }
+          Mod => if y == 0.0 { sim_nan() } else { x - (x / y).trunc() * y }
           _ => abort("simulate: arithmetic op on comparison")
         }
       },
@@ -846,20 +903,11 @@ fn shift_op(a : SimValue, b : SimValue, left : Bool) -> SimValue {
     b,
     kind,
     fn(x, y) {
-      // WGSL shift semantics: the count is a u32; counts >= 32
-      // (including negative i32 lanes reinterpreted as huge u32)
-      // yield 0 for `<<` and logical `>>`, sign-fill for
-      // arithmetic `>>` of negative values.
-      if y < 0L || y >= 32L {
-        if !left && kind == I32K && x < 0L {
-          -1L
-        } else {
-          0L
-        }
-      } else if left {
-        x << y.to_int()
+      let k = (y & 31L).to_int()
+      if left {
+        x << k
       } else {
-        x >> y.to_int()
+        x >> k
       }
     },
     "shift",
@@ -954,6 +1002,8 @@ fn compare(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
       if promote_kind(kind_of(a, "comparison"), kind_of(b, "comparison")) ==
         U32K {
         compare_u32(op, a, b)
+      } else if is_mat_value(a) || is_mat_value(b) {
+        mat_binop(op, a, b)
       } else if sim_is_vec(a) || sim_is_vec(b) {
         match op {
           Eq | NotEq => {
@@ -1151,9 +1201,6 @@ fn pick_components(
 
 ///|
 fn eval_member(sim : Sim, obj : Expr, prop : String) -> SimValue {
-  if prop == "$" {
-    return eval_expr(sim, obj)
-  }
   // Whole dotted-path external wins first (covers `ext.$` and
   // nested host values), mirroring WGSL lowering's prefix rule
   // for full paths.
@@ -1165,12 +1212,16 @@ fn eval_member(sim : Sim, obj : Expr, prop : String) -> SimValue {
     Some(path) =>
       match sim.externals.get(path) {
         Some(v) => return v
-        None => ()
+        None =>
+          match sim.func.externals.get(path) {
+            Some(ext) => return external_value(ext)
+            None => ()
+          }
       }
     None => ()
   }
   if prop == "$" {
-    abort("simulate: member '$' without matching external")
+    return eval_expr(sim, obj)
   }
   // Struct-returning calls: frexp/modf member access mirrors the
   // WGSL lowering (`frexp(x).fract/.exp`, `modf(x).fract/.whole`).
@@ -1476,7 +1527,7 @@ fn set_target_value(sim : Sim, target : Expr, v : SimValue) -> Unit {
           abort("simulate: nested member assignment unsupported in simulate v1")
       }
     Index(obj, idx_expr) =>
-      match obj {
+      match strip_dollar(obj) {
         Var(name) =>
           match idx_expr {
             Str(prop) => {
@@ -1513,6 +1564,33 @@ fn set_target_value(sim : Sim, target : Expr, v : SimValue) -> Unit {
 ///|
 fn exec_assign(sim : Sim, target : Expr, op : String, value : Expr) -> Unit {
   let rhs = eval_expr(sim, value)
+  match target {
+    Index(obj, idx_expr) =>
+      match idx_expr {
+        Str(_) => ()
+        _ => {
+          let idx = to_int32(eval_expr(sim, idx_expr), "index assignment")
+          match strip_dollar(obj) {
+            Var(name) => {
+              let base = read_writable_var(sim, name)
+              let cur = component_at(base, idx)
+              let next_v = if op == "=" {
+                coerce_like(rhs, cur)
+              } else {
+                coerce_like(combine_assign(op, cur, rhs), cur)
+              }
+              write_var(sim, name, set_component(base, idx, next_v))
+              return
+            }
+            _ =>
+              abort(
+                "simulate: nested index assignment unsupported in simulate v1",
+              )
+          }
+        }
+      }
+    _ => ()
+  }
   if op == "=" {
     // Plain `=` converts to the current target kind where a
     // current value is readable; whole-variable binds to fresh
@@ -1536,7 +1614,7 @@ fn exec_assign(sim : Sim, target : Expr, op : String, value : Expr) -> Unit {
     set_target_value(sim, target, new_v)
   } else {
     let cur = eval_expr(sim, target)
-    let new_v = combine_assign(op, cur, rhs)
+    let new_v = coerce_like(combine_assign(op, cur, rhs), cur)
     set_target_value(sim, target, new_v)
   }
 }
@@ -1552,7 +1630,40 @@ fn one_like(v : SimValue) -> SimValue {
 }
 
 ///|
+fn push_scope(sim : Sim) -> Unit {
+  sim.scopes.push(Map([]))
+}
+
+///|
+fn pop_scope(sim : Sim) -> Unit {
+  match sim.scopes.pop() {
+    Some(saved) =>
+      for name, prev in saved {
+        match prev {
+          Some(v) => sim.env[name] = v
+          None => sim.env.remove(name)
+        }
+      }
+    None => ()
+  }
+}
+
+///|
+fn bind_local(sim : Sim, name : String, val : SimValue) -> Unit {
+  let n = sim.scopes.length()
+  if n > 0 {
+    let top = sim.scopes[n - 1]
+    if !top.contains(name) {
+      top[name] = sim.env.get(name)
+    }
+  }
+  sim.env[name] = val
+}
+
+///|
 fn exec_block(sim : Sim, stmts : Array[Stmt]) -> SimFlow {
+  push_scope(sim)
+  defer pop_scope(sim)
   for s in stmts {
     let flow = exec_stmt(sim, s)
     match flow {
@@ -1603,13 +1714,17 @@ fn eval_tail_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
           None => default_body = Some(cbody)
         }
       }
-      match chosen {
+      let raw_flow = match chosen {
         Some(body) => eval_tail_block(sim, body)
         None =>
           match default_body {
             Some(body) => eval_tail_block(sim, body)
             None => Normal
           }
+      }
+      match raw_flow {
+        Break => Normal
+        flow => flow
       }
     }
     Block(_) => eval_tail_block(sim, stmt)
@@ -1625,6 +1740,8 @@ fn eval_tail_block(sim : Sim, stmt : Stmt) -> SimFlow {
       if n == 0 {
         return Normal
       }
+      push_scope(sim)
+      defer pop_scope(sim)
       for i in 0..<(n - 1) {
         match exec_stmt(sim, ss[i]) {
           Normal => ()
@@ -1633,7 +1750,11 @@ fn eval_tail_block(sim : Sim, stmt : Stmt) -> SimFlow {
       }
       eval_tail_stmt(sim, ss[n - 1])
     }
-    other => eval_tail_stmt(sim, other)
+    other => {
+      push_scope(sim)
+      defer pop_scope(sim)
+      eval_tail_stmt(sim, other)
+    }
   }
 }
 
@@ -1643,7 +1764,7 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
   match stmt {
     Block(stmts) => exec_block(sim, stmts)
     Let(name, _, init) => {
-      sim.env[name] = eval_expr(sim, init)
+      bind_local(sim, name, eval_expr(sim, init))
       Normal
     }
     Assign(target, op, value) => {
@@ -1666,6 +1787,8 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
         }
       }
     For(init, cond, update, body) => {
+      push_scope(sim)
+      defer pop_scope(sim)
       let init_flow = exec_stmt(sim, init)
       match init_flow {
         Normal => ()
@@ -1690,9 +1813,11 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
     ForOf(name, _, iter_expr, body) => {
       let iter = eval_expr(sim, iter_expr)
       let items = iter_components(iter)
+      push_scope(sim)
+      defer pop_scope(sim)
       for item in items {
         burn(sim)
-        sim.env[name] = item
+        bind_local(sim, name, item)
         match exec_stmt(sim, body) {
           Normal | Continue => ()
           Break => return Normal
@@ -1721,11 +1846,14 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
         None => default_stmt
       }
       match picked {
-        Some(s) =>
+        Some(s) => {
+          push_scope(sim)
+          defer pop_scope(sim)
           match exec_stmt(sim, s) {
             Break => Normal
             flow => flow
           }
+        }
         None => Normal
       }
     }
@@ -1886,10 +2014,14 @@ fn dispatch_call(
       abort("simulate: bool vector constructors unsupported in simulate v1")
     "array" => array_lit_value(args, "array()")
     _ =>
-      if is_matrix_ctor(name) {
-        make_mat_ctor(name, args)
-      } else {
-        dispatch_builtin(name, args, orig)
+      match sim_bitcast_opt(name, args) {
+        Some(v) => v
+        None =>
+          if is_matrix_ctor(name) {
+            make_mat_ctor(name, args)
+          } else {
+            dispatch_builtin(name, args, orig)
+          }
       }
   }
 }
@@ -2084,21 +2216,40 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
       )
     "min" => {
       let (x, y) = a2(name, args)
-      map2(x, y, (xx, yy) => if xx < yy { xx } else { yy }, name)
+      let rk = promote_kind(kind_of(x, name), kind_of(y, name))
+      if rk == F32K {
+        map2(x, y, (xx, yy) => sim_fmin(xx, yy), name)
+      } else {
+        map2_i64(x, y, rk, (xx, yy) => if xx < yy { xx } else { yy }, name)
+      }
     }
     "max" => {
       let (x, y) = a2(name, args)
-      map2(x, y, (xx, yy) => if xx > yy { xx } else { yy }, name)
+      let rk = promote_kind(kind_of(x, name), kind_of(y, name))
+      if rk == F32K {
+        map2(x, y, (xx, yy) => sim_fmax(xx, yy), name)
+      } else {
+        map2_i64(x, y, rk, (xx, yy) => if xx > yy { xx } else { yy }, name)
+      }
     }
     "clamp" => {
       let (x, lo, hi) = a3(name, args)
-      map3(
-        x,
-        lo,
-        hi,
-        (xx, l, h) => if xx < l { l } else if xx > h { h } else { xx },
-        name,
+      let rk = promote_kind(
+        promote_kind(kind_of(x, name), kind_of(lo, name)),
+        kind_of(hi, name),
       )
+      if rk == F32K {
+        map3(x, lo, hi, (xx, l, h) => sim_fmin(sim_fmax(xx, l), h), name)
+      } else {
+        map3_i64(
+          x,
+          lo,
+          hi,
+          rk,
+          (xx, l, h) => if xx < l { l } else if xx > h { h } else { xx },
+          name,
+        )
+      }
     }
     "mix" => {
       let (x, y, a) = a3(name, args)
@@ -2191,6 +2342,7 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
         rebuild(F32K, sim_is_vec(n), nc.map(c => -c))
       }
     }
+    "transpose" => mat_transpose(a1(name, args))
     // --- Selection / logic / comparisons / operator rows. ---
     "select" => {
       let (f, t, c) = a3(name, args)
@@ -2299,13 +2451,20 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
     }
     "isCloseTo" => {
       need_args_range(name, args, 2, 3)
-      let prec = if args.length() == 3 {
-        to_double(args[2], name)
-      } else {
-        0.01
+      let ca = comps_of(args[0], name)
+      let cb = comps_of(args[1], name)
+      if ca.length() != cb.length() {
+        abort("simulate: 'isCloseTo' vector length mismatch")
       }
-      let (x, y) = (to_double(args[0], name), to_double(args[1], name))
-      Bool((x - y).abs() <= prec)
+      let cp = if args.length() == 3 { comps_of(args[2], name) } else { [0.01] }
+      let n = broadcast_len(ca.length(), cp.length(), name)
+      let mut ok = true
+      for i in 0..<n {
+        if !((ca[i] - cb[i]).abs() <= cp[i % cp.length()]) {
+          ok = false
+        }
+      }
+      Bool(ok)
     }
     "copy" => a1(name, args)
     "arrayLength" =>
@@ -2711,6 +2870,9 @@ fn insert_bits(
 ) -> UInt32 {
   let off = umin32(offset, 32U)
   let c = umin32(count, 32U - off)
+  if c == 0U || off >= 32U {
+    return base
+  }
   let shifted_mask = bit_mask(c) << off.reinterpret_as_int()
   (base & bit_not_u32(shifted_mask)) |
   ((ins << off.reinterpret_as_int()) & shifted_mask)
@@ -2829,10 +2991,10 @@ fn unpack4x8(v : SimValue, name : String, mode : PackMode) -> SimValue {
       ])
     Pack8Snorm =>
       VecF([
-        signed_byte_at(x, 0).to_int64().to_double() / 127.0,
-        signed_byte_at(x, 1).to_int64().to_double() / 127.0,
-        signed_byte_at(x, 2).to_int64().to_double() / 127.0,
-        signed_byte_at(x, 3).to_int64().to_double() / 127.0,
+        (signed_byte_at(x, 0).to_int64().to_double() / 127.0).max(-1.0),
+        (signed_byte_at(x, 1).to_int64().to_double() / 127.0).max(-1.0),
+        (signed_byte_at(x, 2).to_int64().to_double() / 127.0).max(-1.0),
+        (signed_byte_at(x, 3).to_int64().to_double() / 127.0).max(-1.0),
       ])
     _ => abort("simulate: bad unpack mode")
   }
@@ -2864,7 +3026,7 @@ fn unpack2x16(v : SimValue, name : String, snorm : Bool) -> SimValue {
     let s = fn(u : UInt32) {
       let s16 = u.reinterpret_as_int()
       let signed = if s16 >= 32768 { s16 - 65536 } else { s16 }
-      signed.to_int64().to_double() / 32767.0
+      (signed.to_int64().to_double() / 32767.0).max(-1.0)
     }
     VecF([s(lo), s(hi)])
   } else {
@@ -2876,30 +3038,115 @@ fn unpack2x16(v : SimValue, name : String, snorm : Bool) -> SimValue {
 }
 
 ///|
+fn value_bits_u32(v : SimValue, ctx : String) -> (Bool, Array[UInt32]) {
+  match v {
+    Scalar(x) => (false, [Float::from_double(x).reinterpret_as_uint()])
+    VecF(a) => (true, a.map(x => Float::from_double(x).reinterpret_as_uint()))
+    Int(x) => (false, [x.reinterpret_as_uint()])
+    VecI(a) => (true, a.map(x => x.reinterpret_as_uint()))
+    UInt(x) => (false, [x])
+    VecU(a) => (true, a.copy())
+    _ => abort("simulate: bitcast operand unsupported (" + ctx + ")")
+  }
+}
+
+///|
+fn sim_bitcast_opt(name : String, args : Array[SimValue]) -> SimValue? {
+  if name == "bitcastI32toF32" {
+    let v = a1(name, args)
+    return Some(Scalar(bitcast_u32_to_f32(to_uint32(v, name))))
+  }
+  if name == "bitcastF32toI32" {
+    let v = a1(name, args)
+    return Some(
+      Int(bitcast_f32_to_u32(to_double(v, name)).reinterpret_as_int()),
+    )
+  }
+  if name == "bitcastI32toU32" {
+    let v = a1(name, args)
+    return Some(UInt(to_int32(v, name).reinterpret_as_uint()))
+  }
+  let target : (SimKind, Int32)? = match name {
+    "bitcast_f32" => Some((F32K, 1))
+    "bitcast_i32" => Some((I32K, 1))
+    "bitcast_u32" => Some((U32K, 1))
+    "bitcast_vec2f" => Some((F32K, 2))
+    "bitcast_vec3f" => Some((F32K, 3))
+    "bitcast_vec4f" => Some((F32K, 4))
+    "bitcast_vec2i" => Some((I32K, 2))
+    "bitcast_vec3i" => Some((I32K, 3))
+    "bitcast_vec4i" => Some((I32K, 4))
+    "bitcast_vec2u" => Some((U32K, 2))
+    "bitcast_vec3u" => Some((U32K, 3))
+    "bitcast_vec4u" => Some((U32K, 4))
+    _ => None
+  }
+  match target {
+    None => None
+    Some((kind, width)) => {
+      let v = a1(name, args)
+      let (_, bits) = value_bits_u32(v, name)
+      if bits.length() != width {
+        abort("simulate: '\{name}' bit width mismatch")
+      }
+      Some(
+        match kind {
+          F32K =>
+            if width == 1 {
+              Scalar(Float::reinterpret_from_uint(bits[0]).to_double())
+            } else {
+              VecF(bits.map(b => Float::reinterpret_from_uint(b).to_double()))
+            }
+          I32K =>
+            if width == 1 {
+              Int(bits[0].reinterpret_as_int())
+            } else {
+              VecI(bits.map(b => b.reinterpret_as_int()))
+            }
+          U32K => if width == 1 { UInt(bits[0]) } else { VecU(bits) }
+        },
+      )
+    }
+  }
+}
+
+///|
+fn sim_fmin(x : Double, y : Double) -> Double {
+  if x != x {
+    y
+  } else if y != y {
+    x
+  } else if x < y {
+    x
+  } else {
+    y
+  }
+}
+
+///|
+fn sim_fmax(x : Double, y : Double) -> Double {
+  if x != x {
+    y
+  } else if y != y {
+    x
+  } else if x > y {
+    x
+  } else {
+    y
+  }
+}
+
+///|
 fn bitcast_f32_to_u32(x : Double) -> UInt32 {
   Float::from_double(x).reinterpret_as_uint()
 }
 
 ///|
 fn bitcast_u32_to_f32(x : UInt32) -> Double {
-  // No UInt32->Float bit-reinterpret API exists in core, so decode
-  // IEEE-754 binary32 manually (all steps are exact in Double).
-  let sign = if (x & 0x80000000U) != 0U { -1.0 } else { 1.0 }
-  let exp = ((x >> 23) & 0xFFU).reinterpret_as_int()
-  let mant = (x & 0x7FFFFFU).to_int64().to_double()
-  if exp == 255 {
-    if mant == 0.0 {
-      sign * (1.0 / 0.0)
-    } else {
-      sim_nan()
-    }
-  } else if exp == 0 {
-    sign * (mant / 8388608.0) * pow2i(-126)
-  } else {
-    sign * (1.0 + mant / 8388608.0) * pow2i(exp - 127)
-  }
+  Float::reinterpret_from_uint(x).to_double()
 }
 
+///|
 // ---------------------------------------------------------------------------
 // Transcendentals (delegated to moonbitlang/core/math)
 // ---------------------------------------------------------------------------
@@ -2917,23 +3164,6 @@ fn sim_ln2() -> Double {
 ///|
 fn sim_nan() -> Double {
   0.0 / 0.0
-}
-
-///|
-
-///|
-fn pow2i(n : Int32) -> Double {
-  let mut r = 1.0
-  if n >= 0 {
-    for _ in 0..<n {
-      r = r * 2.0
-    }
-  } else {
-    for _ in 0..<-n {
-      r = r / 2.0
-    }
-  }
-  r
 }
 
 ///|
@@ -3243,27 +3473,43 @@ fn mat_rotation(axis : Int32, angle : Double) -> SimValue {
 
 ///|
 fn mat_mul_values(
-  _ca : Int32,
+  ca : Int32,
   ra : Int32,
   aa : Array[Double],
   cb : Int32,
   rb : Int32,
   bb : Array[Double],
 ) -> SimValue {
-  if ra != cb {
+  if ca != rb {
     abort("simulate: matrix multiply dimension mismatch")
   }
   let out : Array[Double] = []
   for c in 0..<cb {
     for r in 0..<ra {
       let mut sum = 0.0
-      for k in 0..<ra {
+      for k in 0..<ca {
         sum = sum + aa[k * ra + r] * bb[c * rb + k]
       }
       out.push(sum)
     }
   }
   MatF(cb, ra, out)
+}
+
+///|
+fn mat_transpose(v : SimValue) -> SimValue {
+  match v {
+    MatF(cols, rows, aa) => {
+      let out : Array[Double] = []
+      for c in 0..<rows {
+        for r in 0..<cols {
+          out.push(aa[r * rows + c])
+        }
+      }
+      MatF(rows, cols, out)
+    }
+    _ => abort("simulate: 'transpose' expects a matrix")
+  }
 }
 
 ///|
@@ -3305,16 +3551,16 @@ fn mat_binop(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
         }
         _ => abort("simulate: matrix binary op unsupported")
       }
-    (MatF(_, rows, aa), VecF(v)) =>
+    (MatF(cols, rows, aa), VecF(v)) =>
       match op {
         Mul => {
-          if v.length() != rows {
+          if v.length() != cols {
             abort("simulate: matrix*vector dimension mismatch")
           }
           let out : Array[Double] = []
           for r in 0..<rows {
             let mut sum = 0.0
-            for k in 0..<rows {
+            for k in 0..<cols {
               sum = sum + aa[k * rows + r] * v[k]
             }
             out.push(sum)
@@ -3326,7 +3572,7 @@ fn mat_binop(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
     (VecF(v), MatF(cols, rows, aa)) =>
       match op {
         Mul => {
-          if v.length() != cols {
+          if v.length() != rows {
             abort("simulate: vector*matrix dimension mismatch")
           }
           let out : Array[Double] = []
@@ -3390,12 +3636,23 @@ fn frexp_value(name : String, args : Array[SimValue]) -> SimValue {
     _ => ()
   }
   let x = to_double(args[0], name)
-  if x == 0.0 {
-    return VecF([0.0, 0.0])
+  if x == 0.0 || x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 {
+    return VecF([x, 0.0])
   }
-  let e = (@libm.floor(@libm.log2(x.abs())) + 1.0).to_int()
-  let f = x * pow2i(-e)
-  VecF([f, e.to_double()])
+  let bits = x.reinterpret_as_uint64()
+  let exp_bits = ((bits >> 52) & 0x7FFUL).to_int()
+  if exp_bits == 0 {
+    let scaled = x * 4503599627370496.0
+    let sbits = scaled.reinterpret_as_uint64()
+    let sexp = ((sbits >> 52) & 0x7FFUL).to_int()
+    let e = sexp - 1022 - 52
+    let mbits = (sbits & 0x800F_FFFF_FFFF_FFFFUL) | (1022UL << 52)
+    VecF([mbits.reinterpret_as_double(), e.to_double()])
+  } else {
+    let e = exp_bits - 1022
+    let mbits = (bits & 0x800F_FFFF_FFFF_FFFFUL) | (1022UL << 52)
+    VecF([mbits.reinterpret_as_double(), e.to_double()])
+  }
 }
 
 ///|
@@ -3563,6 +3820,9 @@ fn insert_bits_i32(
 ) -> Int32 {
   let o = umin32(offset, 32U)
   let c = umin32(count, 32U - o)
+  if c == 0U || o >= 32U {
+    return base
+  }
   let off = o.reinterpret_as_int()
   let shifted_mask = bit_mask(c) << off
   let bu = base.reinterpret_as_uint()

@@ -197,6 +197,14 @@ fn vertex_format_ok(ty : WgslType, fmt : @gpu.VertexFormat) -> Bool {
     (Vec2u, @gpu.VertexFormat::Uint32x2) => true
     (Vec3u, @gpu.VertexFormat::Uint32x3) => true
     (Vec4u, @gpu.VertexFormat::Uint32x4) => true
+    (Vec2u, @gpu.VertexFormat::Uint8x2) => true
+    (Vec4u, @gpu.VertexFormat::Uint8x4) => true
+    (Vec2i, @gpu.VertexFormat::Sint8x2) => true
+    (Vec4i, @gpu.VertexFormat::Sint8x4) => true
+    (Vec2u, @gpu.VertexFormat::Uint16x2) => true
+    (Vec4u, @gpu.VertexFormat::Uint16x4) => true
+    (Vec2i, @gpu.VertexFormat::Sint16x2) => true
+    (Vec4i, @gpu.VertexFormat::Sint16x4) => true
     (Vec2h, @gpu.VertexFormat::Float16x2) => true
     (Vec4h, @gpu.VertexFormat::Float16x4) => true
     (Vec2f, @gpu.VertexFormat::Unorm8x2) => true
@@ -308,11 +316,14 @@ pub fn resolve_color_targets(
           },
         ]
       None =>
-        abort(
-          "TypeGpu pipeline resolve_color_targets: no fragment " +
-          "stage and no explicit targets (descriptor.format " +
-          "alone cannot describe a fragment-less pipeline)",
-        )
+        match desc.depth_stencil {
+          Some(_) => []
+          None =>
+            abort(
+              "TypeGpu pipeline resolve_color_targets: no fragment " +
+              "stage, no depth_stencil, and no explicit targets",
+            )
+        }
     }
   }
 }
@@ -339,7 +350,16 @@ pub fn pipeline_layout_of(
         max_index = named.index
       }
     }
+    if max_index >= 64U {
+      abort(
+        "TypeGpu pipeline pipeline_layout_of: group index \{max_index} exceeds maximum (63)",
+      )
+    }
     let layouts : Array[@gpu.GpuBindGroupLayout] = []
+    let gap_layouts : Array[@gpu.GpuBindGroupLayout] = []
+    defer (for g in gap_layouts {
+      g.release()
+    })
     let mut expected : UInt32 = 0U
     while expected <= max_index {
       let mut found : NamedLayout? = None
@@ -357,13 +377,14 @@ pub fn pipeline_layout_of(
       }
       match found {
         Some(named) => layouts.push(named.layout)
-        None =>
-          layouts.push(
-            device.create_bind_group_layout(
-              [],
-              label="\{label}-gap-\{expected}",
-            ),
+        None => {
+          let gap = device.create_bind_group_layout(
+            [],
+            label="\{label}-gap-\{expected}",
           )
+          gap_layouts.push(gap)
+          layouts.push(gap)
+        }
       }
       expected += 1U
     }
@@ -375,36 +396,45 @@ pub fn pipeline_layout_of(
 /// Parse the integer inside a `location(N)` ret-attr string.
 /// Returns `None` for any other shape.
 fn parse_location_number(attr : String) -> Int32? {
-  if !attr.has_prefix("location(") {
+  if !attr.has_prefix("location(") || !attr.has_suffix(")") {
     return None
   }
-  let mut in_parens = false
-  let mut neg = false
-  let mut val = 0
-  let mut seen_digit = false
+  let chars : Array[Char] = []
   for c in attr {
-    if c == '(' {
-      in_parens = true
-    } else if c == ')' {
-      break
-    } else if in_parens {
-      if c == '-' && !seen_digit {
-        neg = true
-      } else if c.to_int() >= 48 && c.to_int() <= 57 {
-        val = val * 10 + (c.to_int() - 48)
-        seen_digit = true
-      } else if c != ' ' {
-        return None
-      }
+    chars.push(c)
+  }
+  let mut lo = 9
+  let mut hi = chars.length() - 1
+  while lo < hi && chars[lo] == ' ' {
+    lo += 1
+  }
+  while hi > lo && chars[hi - 1] == ' ' {
+    hi -= 1
+  }
+  if lo >= hi {
+    return None
+  }
+  let mut neg = false
+  if chars[lo] == '-' {
+    neg = true
+    lo += 1
+  }
+  if lo >= hi {
+    return None
+  }
+  let mut val : Int64 = 0L
+  while lo < hi {
+    let code = chars[lo].to_int()
+    if code < 48 || code > 57 {
+      return None
     }
+    val = val * 10L + (code - 48).to_int64()
+    if (neg && -val < -2147483648L) || (!neg && val > 2147483647L) {
+      return None
+    }
+    lo += 1
   }
-  if !in_parens || !seen_digit {
-    None
-  } else if neg {
-    Some(-val)
-  } else {
-    Some(val)
-  }
+  Some(if neg { (-val).to_int() } else { val.to_int() })
 }
 
 ///|
@@ -417,42 +447,52 @@ fn parse_location_number(attr : String) -> Int32? {
 /// `ret_attr = "location(N)"`). Builtin-attributed fragment
 /// inputs need no matching. Returns `None` when compatible.
 pub fn check_varyings(vertex : GpuFn, fragment : GpuFn?) -> String? {
-  match fragment {
-    None => None
-    Some(frag) => {
-      let produced : Map[Int32, WgslType] = Map([])
-      for f in vertex.ret_fields {
-        match f.attr.location {
-          Some(loc) => produced[loc] = f.ty
-          None => ()
+  let produced : Map[Int32, WgslType] = Map([])
+  for f in vertex.ret_fields {
+    match f.attr.location {
+      Some(loc) => {
+        if produced.contains(loc) {
+          return Some("duplicate vertex output @location(\{loc})")
         }
+        produced[loc] = f.ty
       }
-      let mut has_position = false
-      for f in vertex.ret_fields {
-        match f.attr.builtin {
-          Some("position") => if f.ty == WgslType::Vec4f { has_position = true }
-          _ => ()
-        }
+      None => ()
+    }
+  }
+  let mut has_position = false
+  for f in vertex.ret_fields {
+    match f.attr.builtin {
+      Some("position") => if f.ty == WgslType::Vec4f { has_position = true }
+      _ => ()
+    }
+  }
+  match vertex.ret_attr {
+    Some("builtin(position)") =>
+      if vertex.ret == Some(WgslType::Vec4f) {
+        has_position = true
       }
-      match vertex.ret_attr {
-        Some("builtin(position)") =>
-          if vertex.ret == Some(WgslType::Vec4f) {
-            has_position = true
-          }
-        Some(a) =>
-          match parse_location_number(a) {
-            Some(loc) =>
-              match vertex.ret {
-                Some(ty) => produced[loc] = ty
-                None => ()
+    Some(a) =>
+      match parse_location_number(a) {
+        Some(loc) =>
+          match vertex.ret {
+            Some(ty) => {
+              if produced.contains(loc) {
+                return Some("duplicate vertex output @location(\{loc})")
               }
+              produced[loc] = ty
+            }
             None => ()
           }
         None => ()
       }
-      if !has_position {
-        return Some("vertex entry must return @builtin(position) vec4<f32>")
-      }
+    None => ()
+  }
+  if !has_position {
+    return Some("vertex entry must return @builtin(position) vec4<f32>")
+  }
+  match fragment {
+    None => None
+    Some(frag) => {
       for i in 0..<frag.params.length() {
         let attr = param_attr_for(frag.param_attrs, i)
         match attr {
@@ -628,11 +668,16 @@ pub fn create_render_pipeline2(
     }
   }
   let shader_module = device.create_shader_module(lower_module(fns), label~)
+  defer shader_module.release()
   let layout : @gpu.GpuPipelineLayout? = pipeline_layout_of(
     device,
     desc.bind_groups,
     label~,
   )
+  defer (match layout {
+    Some(l) => l.release()
+    None => ()
+  })
   let fragment_module : @gpu.GpuShaderModule? = match desc.fragment {
     Some(_) => Some(shader_module)
     None => None
@@ -778,16 +823,29 @@ pub fn create_compute_pipeline2(
     lower_module([compute_fn]),
     label~,
   )
-  let named_layouts : Array[NamedLayout] = if derive_explicit {
-    [derive_compute_layout(device, compute_fn, label~)]
+  defer shader_module.release()
+  let derived_layout : NamedLayout? = if derive_explicit {
+    Some(derive_compute_layout(device, compute_fn, label~))
   } else {
-    bind_groups
+    None
+  }
+  defer (match derived_layout {
+    Some(nl) => nl.layout.release()
+    None => ()
+  })
+  let named_layouts : Array[NamedLayout] = match derived_layout {
+    Some(nl) => [nl]
+    None => bind_groups
   }
   let layout : @gpu.GpuPipelineLayout? = pipeline_layout_of(
     device,
     named_layouts,
     label~,
   )
+  defer (match layout {
+    Some(l) => l.release()
+    None => ()
+  })
   device.create_compute_pipeline(
     layout?,
     shader_module,

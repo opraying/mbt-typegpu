@@ -149,7 +149,7 @@ test "tsrs sibling calls: FnRef single-fn vs lower_module body inclusion" {
 ///|
 test "tsrs externals calls tinyest externals map (externals-calls)" {
   assert_tinyest(
-    @fixtures_gen.externals_calls_f_gpu_fn, "{v:2,name:\"f\",ast:{params:[],body:[0,[[13,\"a\",[7,\"ext_comptime\",\"x\"]],[13,\"b\",[7,[6,\"ext_runtime\",[]],\"y\"]],[10,[1,\"a\",\"+\",\"b\"]]]]},externals:{\"ext_comptime.x\":() => 1,\"ext_comptime\":() => 1,2,3,4,\"ext_runtime\":() => ext_runtime}}",
+    @fixtures_gen.externals_calls_f_gpu_fn, "{v:2,name:\"f\",ast:{params:[],body:[0,[[13,\"a\",[7,\"ext_comptime\",\"x\"]],[13,\"b\",[7,[6,\"ext_runtime\",[]],\"y\"]],[10,[1,\"a\",\"+\",\"b\"]]]]},externals:{\"ext_comptime.x\":() => 1,\"ext_comptime\":() => [1,2,3,4],\"ext_runtime\":() => ext_runtime}}",
   )
 }
 

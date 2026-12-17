@@ -130,6 +130,12 @@ test "round2 create_compute_pipeline2 derives ReadOnlyStorage layout" {
       err => abort(err.to_string())
     }
   }
+  // Derived BGL is cleaned up after pipeline creation; Inspect via derive_compute_layout.
+  assert_eq(fake.bind_group_layouts.length(), 0) catch {
+    err => abort(err.to_string())
+  }
+  let derived = @TypeGpu.derive_compute_layout(device, r2_readonly_compute_fn())
+  defer derived.layout.release()
   let mut found_readonly = false
   for (_, desc) in fake.bind_group_layouts {
     for e in desc.entries {

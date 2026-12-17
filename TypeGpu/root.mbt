@@ -29,31 +29,31 @@ pub(all) enum RootObject {
 }
 
 ///|
-pub(all) struct Root {
+pub struct Root {
   device : @gpu.GpuDevice
-  objects : Array[RootObject]
-  disposed : Ref[Bool]
+  priv objects : Array[RootObject]
+  priv mut disposed : Bool
 }
 
 ///|
 pub fn Root::new(device : @gpu.GpuDevice) -> Root {
-  { device, objects: [], disposed: Ref(false), }
+  { device, objects: [], disposed: false, }
 }
 
 ///|
 /// Independent child registry over the same device.
 pub fn Root::fork(self : Root) -> Root {
-  { device: self.device, objects: [], disposed: Ref(false), }
+  { device: self.device, objects: [], disposed: false, }
 }
 
 ///|
 pub fn Root::is_disposed(self : Root) -> Bool {
-  self.disposed.val
+  self.disposed
 }
 
 ///|
 fn Root::ensure_live(self : Root, what : String) -> Unit {
-  if self.disposed.val {
+  if self.disposed {
     abort("TypeGpu root: cannot create " + what + " on a disposed root")
   }
 }
@@ -67,10 +67,10 @@ fn Root::register(self : Root, obj : RootObject) -> Unit {
 /// Destroy/release every registered object in reverse creation
 /// order. Idempotent: disposing twice is a no-op.
 pub fn Root::dispose(self : Root) -> Unit {
-  if self.disposed.val {
+  if self.disposed {
     return
   }
-  self.disposed.val = true
+  self.disposed = true
   let mut i = self.objects.length() - 1
   while i >= 0 {
     match self.objects[i] {
@@ -86,6 +86,7 @@ pub fn Root::dispose(self : Root) -> Unit {
     }
     i -= 1
   }
+  self.objects.clear()
 }
 
 ///|
@@ -110,6 +111,20 @@ pub fn Root::uniform_buffer(
 ) -> @gpu.GpuBuffer raise @gpu.GpuError {
   self.ensure_live("uniform buffer")
   let buf = create_uniform_buffer(self.device, layout, value, label~)
+  self.register(Buffer(buf))
+  buf
+}
+
+///|
+pub fn Root::buffer2(
+  self : Root,
+  layout : Layout,
+  value : Value,
+  usages : UInt32,
+  label~ : String = "",
+) -> @gpu.GpuBuffer raise @gpu.GpuError {
+  self.ensure_live("buffer")
+  let buf = create_buffer2(self.device, layout, value, usages, label~)
   self.register(Buffer(buf))
   buf
 }
@@ -146,10 +161,29 @@ pub fn Root::texture2(
   width : Int32,
   height : Int32,
   format : @gpu.TextureFormat,
+  usages~ : UInt32 = @gpu.TEXTURE_USAGE_TEXTURE_BINDING |
+    @gpu.TEXTURE_USAGE_COPY_DST,
+  mip_level_count~ : Int32 = 1,
+  sample_count~ : Int32 = 1,
+  depth_or_array_layers~ : Int32 = 1,
+  dimension~ : @gpu.TextureDimension = @gpu.TextureDimension::D2,
+  view_formats~ : ArrayView[@gpu.TextureFormat] = [],
   label~ : String = "",
 ) -> @gpu.GpuTexture raise @gpu.GpuError {
   self.ensure_live("texture")
-  let tex = create_texture2(self.device, width, height, format, label~)
+  let tex = create_texture2(
+    self.device,
+    width,
+    height,
+    format,
+    usages~,
+    mip_level_count~,
+    sample_count~,
+    depth_or_array_layers~,
+    dimension~,
+    view_formats=view_formats.to_owned(),
+    label~,
+  )
   self.register(Texture(tex))
   tex
 }
@@ -177,12 +211,24 @@ pub fn Root::sampler2(
 }
 
 ///|
+pub fn Root::comparison_sampler2(
+  self : Root,
+  props : SamplerProps,
+) -> @gpu.GpuSampler raise @gpu.GpuError {
+  self.ensure_live("comparison sampler")
+  let sampler = create_comparison_sampler2(self.device, props)
+  self.register(Sampler(sampler))
+  sampler
+}
+
+///|
 /// Named layout via `bind_group_layout_named`; the layout object
 /// is registered for release on dispose.
 pub fn Root::named_layout(
   self : Root,
   entries : Array[(String, DeclaredBinding)],
   visibility~ : UInt32 = @gpu.SHADER_STAGE_VERTEX | @gpu.SHADER_STAGE_FRAGMENT,
+  visibilities? : Array[UInt32],
   index~ : UInt32 = 0U,
   label~ : String = "",
 ) -> NamedLayout raise @gpu.GpuError {
@@ -191,6 +237,7 @@ pub fn Root::named_layout(
     self.device,
     entries,
     visibility~,
+    visibilities?,
     index~,
     label~,
   )
@@ -223,8 +270,17 @@ pub fn Root::bind_group(
   label~ : String = "",
 ) -> @gpu.GpuBindGroup raise @gpu.GpuError {
   self.ensure_live("bind group")
+  let seen : Map[String, Bool] = Map([])
   let group_entries : Array[@gpu.BindGroupEntry] = []
   for (name, resource) in entries {
+    if seen.contains(name) {
+      abort(
+        "TypeGpu root bind_group: duplicate binding '" +
+        name +
+        "' in layout at index \{named.index}",
+      )
+    }
+    seen[name] = true
     match named.binding_index(name) {
       Some(binding) => group_entries.push({ binding, resource, })
       None =>
@@ -276,47 +332,51 @@ pub fn Root::render_pipeline(
 ///|
 /// A mutable host-side cell (TS `tgpu.slot` equivalent): fill it
 /// once (or replace) and resolve at bind/submit time.
-pub(all) struct Slot[T] {
-  cell : Ref[T]
+pub struct Slot[T] {
+  priv mut value : T
 }
 
 ///|
 pub fn[T] Slot::new(value : T) -> Slot[T] {
-  { cell: Ref(value), }
+  { value, }
 }
 
 ///|
 pub fn[T] Slot::get(self : Slot[T]) -> T {
-  self.cell.val
+  self.value
 }
 
 ///|
 pub fn[T] Slot::set(self : Slot[T], value : T) -> Unit {
-  self.cell.val = value
+  self.value = value
 }
 
 ///|
 /// Memoizing thunk (TS `tgpu.lazy` equivalent): the thunk runs
 /// at most once, on first `get`.
-pub(all) struct Lazy[T] {
-  thunk : () -> T
-  cache : Ref[T?]
+pub struct Lazy[T] {
+  priv mut thunk : (() -> T)?
+  priv mut cache : T?
 }
 
 ///|
 pub fn[T] Lazy::new(thunk : () -> T) -> Lazy[T] {
-  { thunk, cache: Ref(None), }
+  { thunk: Some(thunk), cache: None, }
 }
 
 ///|
 pub fn[T] Lazy::get(self : Lazy[T]) -> T {
-  match self.cache.val {
+  match self.cache {
     Some(v) => v
-    None => {
-      let thunk = self.thunk
-      let v = thunk()
-      self.cache.val = Some(v)
-      v
-    }
+    None =>
+      match self.thunk {
+        Some(thunk) => {
+          self.thunk = None
+          let v = thunk()
+          self.cache = Some(v)
+          v
+        }
+        None => abort("TypeGpu lazy: re-entrant or cleared thunk")
+      }
   }
 }

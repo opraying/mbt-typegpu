@@ -143,9 +143,15 @@ pub fn align_of(layout : Layout, space : AddressSpace) -> Int32 {
     // legal in uniform space at all (see `is_host_shareable`).
     RuntimeArrayOf(elem) => align_of(elem, space)
     StructOf(_, fields) => {
-      let mut m = 4
+      let mut m = if fields.is_empty() { 4 } else { 1 }
       for (_, f) in fields {
-        m = m.max(align_of(f, space))
+        let base_a = align_of(f, space)
+        let nested_a = if space == Uniform && is_struct_layout(f) {
+          base_a.max(16)
+        } else {
+          base_a
+        }
+        m = m.max(nested_a)
       }
       m
     }
@@ -185,8 +191,7 @@ fn packed_size_of(layout : Layout, space : AddressSpace) -> Int32 {
     // Fixed packed footprint is 0 (elements are runtime-sized);
     // matches `size_of`. Used only via container sums here.
     RuntimeArrayOf(_) => 0
-    Aligned(_, inner) =>
-      round_up(packed_size_of(inner, space), align_of(layout, space))
+    Aligned(_, inner) => packed_size_of(inner, space)
     Sized(n, inner) => n.max(packed_size_of(inner, space))
     _ => size_of(layout, space)
   }
@@ -364,7 +369,11 @@ pub fn wgsl_type(layout : Layout) -> String {
 /// engine then reproduces the offsets `field_offsets` computes
 /// host-side. Struct and field names pass through the WGSL
 /// emit-name guard (reserved words gain a trailing underscore).
-fn emit_struct_decl(name : String, fields : Array[(String, Layout)]) -> String {
+fn emit_struct_decl(
+  name : String,
+  fields : Array[(String, Layout)],
+  uniform_space~ : Bool = false,
+) -> String {
   let b = StringBuilder()
   b.write_string("struct \{wgsl_emit_name(name)} {\n")
   for i in 0..<fields.length() {
@@ -374,7 +383,7 @@ fn emit_struct_decl(name : String, fields : Array[(String, Layout)]) -> String {
     // be invalid WGSL: there is no `u8` type, and uniform arrays
     // require 16-byte strides). WGSL's own layout engine then
     // reproduces the offsets `field_offsets` computed host-side.
-    let (attrs, inner) = member_attrs(fty)
+    let (attrs, inner) = member_attrs(fty, uniform_space~)
     b.write_string("  \{attrs}\{wgsl_emit_name(fname)}: \{wgsl_type(inner)},\n")
   }
   b.write_string("}")
@@ -407,15 +416,33 @@ fn member_attrs_collect(
 }
 
 ///|
-fn member_attrs(layout : Layout) -> (String, Layout) {
+fn member_attrs(
+  layout : Layout,
+  uniform_space~ : Bool = false,
+) -> (String, Layout) {
   let (bound_align, bound_size, innermost) = member_attrs_collect(layout, 0, 0)
+  let space = if uniform_space { Uniform } else { Storage }
+  let nat_align = align_of(innermost, space)
+  let need_uniform_struct_align = uniform_space &&
+    is_struct_layout(innermost) &&
+    nat_align < 16
   let attrs = StringBuilder()
-  if bound_align > 0 {
-    let emitted = bound_align.max(align_of(innermost, Storage))
+  if bound_align > 0 || need_uniform_struct_align {
+    let min_al = if uniform_space && is_struct_layout(innermost) {
+      16
+    } else {
+      nat_align
+    }
+    let emitted = bound_align.max(nat_align).max(min_al)
     attrs.write_string("@align(\{emitted}) ")
   }
-  if bound_size > 0 {
-    let emitted = bound_size.max(size_of(innermost, Storage))
+  let need_uniform_struct_size = uniform_space &&
+    is_struct_layout(innermost) &&
+    size_of(innermost, Uniform) % 16 != 0
+  if bound_size > 0 || need_uniform_struct_size {
+    let nat = size_of(innermost, space)
+    let min_sz = if need_uniform_struct_size { round_up(nat, 16) } else { nat }
+    let emitted = bound_size.max(min_sz)
     attrs.write_string("@size(\{emitted}) ")
   }
   (attrs.to_string(), innermost)
@@ -553,10 +580,8 @@ fn uniform_nested_struct_ok(field : Layout) -> Bool {
   if !is_struct_layout(field) {
     return true
   }
-  match field {
-    Aligned(n, inner) => n >= 16 && is_struct_layout(inner)
-    _ => false
-  }
+  let (bound_align, _, innermost) = member_attrs_collect(field, 0, 0)
+  is_struct_layout(innermost) && bound_align >= 16
 }
 
 ///|
@@ -587,59 +612,54 @@ fn put_u16_le(writer : @gpu.ByteWriter, v : UInt16) -> Unit {
 }
 
 ///|
-/// f32 bits -> f16 bits, round-to-nearest-even (including
-/// subnormal f16 results, overflow to infinity, and NaN payload
-/// collapse to a quiet NaN). f32 subnormals flush to signed zero
-/// in f16 (they are far below the smallest f16 subnormal).
-fn f32_bits_to_f16_bits(bits : UInt32) -> UInt16 {
-  let sign_bit : Int64 = if (bits & 0x8000_0000U) != 0U { 0x8000L } else { 0L }
-  let exp = ((bits >> 23) & 0xFFU).reinterpret_as_int()
-  let frac = (bits & 0x7F_FFFFU).to_int64()
-  if exp == 255 {
-    if frac == 0L {
-      (sign_bit | 0x7C00L).to_int().to_uint16()
-    } else {
-      (sign_bit | 0x7E00L).to_int().to_uint16()
-    }
-  } else if exp == 0 {
-    sign_bit.to_int().to_uint16()
-  } else {
-    let e = exp - 127 + 15
-    if e >= 31 {
-      (sign_bit | 0x7C00L).to_int().to_uint16()
-    } else if e <= 0 {
-      let shift = 14 - e
-      if shift > 30 {
-        sign_bit.to_int().to_uint16()
-      } else {
-        let m = frac | 0x800000L
-        let lsb = (m >> shift) & 1L
-        let bias = (1L << (shift - 1)) - 1L + lsb
-        let rounded = (m + bias) >> shift
-        (sign_bit | rounded).to_int().to_uint16()
-      }
-    } else {
-      let lsb = (frac >> 13) & 1L
-      let rounded_full = frac + 0xFFFL + lsb
-      if rounded_full > 0x7F_FFFFL {
-        let e2 = e + 1
-        if e2 >= 31 {
-          (sign_bit | 0x7C00L).to_int().to_uint16()
-        } else {
-          (sign_bit | (e2.to_int64() << 10)).to_int().to_uint16()
-        }
-      } else {
-        (sign_bit | (e.to_int64() << 10) | (rounded_full >> 13))
-        .to_int()
-        .to_uint16()
-      }
-    }
-  }
-}
-
-///|
 fn double_to_f16_bits(v : Double) -> UInt16 {
-  f32_bits_to_f16_bits(Float::from_double(v).reinterpret_as_uint())
+  let bits = v.reinterpret_as_uint64()
+  let sign = ((bits >> 63) & 1UL).to_uint() << 15
+  let exp = ((bits >> 52) & 0x7FFUL).to_int()
+  let frac = bits & 0x000F_FFFF_FFFF_FFFFUL
+  if exp == 0x7FF {
+    if frac == 0UL {
+      return (sign | 0x7C00U).to_uint16()
+    }
+    let payload = ((frac >> 42) & 0x3FFUL).to_uint()
+    return (sign | 0x7E00U | payload).to_uint16()
+  }
+  if exp == 0 {
+    return sign.to_uint16()
+  }
+  let unbiased = exp - 1023
+  if unbiased > 15 {
+    return (sign | 0x7C00U).to_uint16()
+  }
+  if unbiased < -25 {
+    return sign.to_uint16()
+  }
+  if unbiased >= -14 {
+    let shift = 42
+    let mant = (frac >> shift).to_uint()
+    let rem = frac & ((1UL << shift) - 1UL)
+    let half = 1UL << (shift - 1)
+    let round_up = rem > half || (rem == half && (mant & 1U) != 0U)
+    let mut out_mant = mant + (if round_up { 1U } else { 0U })
+    let mut out_exp = unbiased + 15
+    if out_mant >= 1024U {
+      out_mant = 0U
+      out_exp += 1
+      if out_exp >= 31 {
+        return (sign | 0x7C00U).to_uint16()
+      }
+    }
+    return (sign | (out_exp.reinterpret_as_uint() << 10) | out_mant).to_uint16()
+  }
+  // Subnormal f16: unbiased in [-25, -15].
+  let sig = (1UL << 52) | frac
+  let shift = 28 - unbiased
+  let mant = (sig >> shift).to_uint()
+  let rem = sig & ((1UL << shift) - 1UL)
+  let half = 1UL << (shift - 1)
+  let round_up = rem > half || (rem == half && (mant & 1U) != 0U)
+  let out_mant = mant + (if round_up { 1U } else { 0U })
+  (sign | out_mant).to_uint16()
 }
 
 ///|
@@ -648,6 +668,20 @@ fn pad_to(writer : @gpu.ByteWriter, offset : Int32) -> Unit {
   while cur < offset {
     writer.put_u8(b'\x00')
     cur += 1
+  }
+}
+
+///|
+fn require_len(xs_len : Int32, expected : Int32, label : String) -> Unit {
+  if xs_len != expected {
+    abort(
+      "TypeGpu schema pack: expected " +
+      expected.to_string() +
+      " components for " +
+      label +
+      ", got " +
+      xs_len.to_string(),
+    )
   }
 }
 
@@ -666,64 +700,83 @@ fn pack_into(
     (F16, ScalarF(v)) => put_u16_le(writer, double_to_f16_bits(v))
     (F16, ScalarH(bits)) => put_u16_le(writer, bits)
     (Vec2f, VecOf(xs)) => {
+      require_len(xs.length(), 2, "vec2f")
       writer.put_f32_double(xs[0])
       writer.put_f32_double(xs[1])
     }
     // No tail pad here: container offsets/strides supply it, so a
     // following struct field lands at its computed offset.
     (Vec3f, VecOf(xs)) => {
+      require_len(xs.length(), 3, "vec3f")
       writer.put_f32_double(xs[0])
       writer.put_f32_double(xs[1])
       writer.put_f32_double(xs[2])
     }
-    (Vec4f, VecOf(xs)) =>
+    (Vec4f, VecOf(xs)) => {
+      require_len(xs.length(), 4, "vec4f")
       for x in xs {
         writer.put_f32_double(x)
       }
+    }
     (Vec2i, VecOf(xs)) => {
+      require_len(xs.length(), 2, "vec2i")
       writer.put_i32(xs[0].to_int64().to_int())
       writer.put_i32(xs[1].to_int64().to_int())
     }
     (Vec3i, VecOf(xs)) => {
+      require_len(xs.length(), 3, "vec3i")
       writer.put_i32(xs[0].to_int64().to_int())
       writer.put_i32(xs[1].to_int64().to_int())
       writer.put_i32(xs[2].to_int64().to_int())
     }
-    (Vec4i, VecOf(xs)) =>
+    (Vec4i, VecOf(xs)) => {
+      require_len(xs.length(), 4, "vec4i")
       for x in xs {
         writer.put_i32(x.to_int64().to_int())
       }
+    }
     (Vec2u, VecOf(xs)) => {
+      require_len(xs.length(), 2, "vec2u")
       writer.put_u32(xs[0].to_int64().to_uint())
       writer.put_u32(xs[1].to_int64().to_uint())
     }
     (Vec3u, VecOf(xs)) => {
+      require_len(xs.length(), 3, "vec3u")
       writer.put_u32(xs[0].to_int64().to_uint())
       writer.put_u32(xs[1].to_int64().to_uint())
       writer.put_u32(xs[2].to_int64().to_uint())
     }
-    (Vec4u, VecOf(xs)) =>
+    (Vec4u, VecOf(xs)) => {
+      require_len(xs.length(), 4, "vec4u")
       for x in xs {
         writer.put_u32(x.to_int64().to_uint())
       }
+    }
     (Vec2h, VecOf(xs)) => {
+      require_len(xs.length(), 2, "vec2h")
       put_u16_le(writer, double_to_f16_bits(xs[0]))
       put_u16_le(writer, double_to_f16_bits(xs[1]))
     }
     (Vec3h, VecOf(xs)) => {
+      require_len(xs.length(), 3, "vec3h")
       put_u16_le(writer, double_to_f16_bits(xs[0]))
       put_u16_le(writer, double_to_f16_bits(xs[1]))
       put_u16_le(writer, double_to_f16_bits(xs[2]))
     }
-    (Vec4h, VecOf(xs)) =>
+    (Vec4h, VecOf(xs)) => {
+      require_len(xs.length(), 4, "vec4h")
       for x in xs {
         put_u16_le(writer, double_to_f16_bits(x))
       }
-    (Mat2f, VecOf(xs)) =>
+    }
+    (Mat2f, VecOf(xs)) => {
+      require_len(xs.length(), 4, "mat2x2f")
       for x in xs {
         writer.put_f32_double(x)
       }
-    (Mat3f, VecOf(xs)) =>
+    }
+    (Mat3f, VecOf(xs)) => {
+      require_len(xs.length(), 9, "mat3x3f")
       // Column-major with each vec3f column padded to its 16B stride.
       for c in 0..<3 {
         writer.put_f32_double(xs[c * 3])
@@ -731,10 +784,13 @@ fn pack_into(
         writer.put_f32_double(xs[c * 3 + 2])
         writer.put_f32_double(0.0)
       }
-    (Mat4f, VecOf(xs)) =>
+    }
+    (Mat4f, VecOf(xs)) => {
+      require_len(xs.length(), 16, "mat4x4f")
       for x in xs {
         writer.put_f32_double(x)
       }
+    }
     (ArrayOf(elem, count), ElemsOf(items)) => {
       let stride = stride_of(layout, space)
       for i in 0..<count {
@@ -772,7 +828,8 @@ fn pack_into(
           None => pad_to(writer, writer.length() + packed_size_of(elem, space))
         }
       }
-    (StructOf(_, fields), FieldsOf(values)) => {
+    (StructOf(sname, fields), FieldsOf(values)) => {
+      require_len(values.length(), fields.length(), "struct " + sname)
       let base = writer.length()
       let (_, offsets) = struct_layout(fields, space)
       for i in 0..<fields.length() {
@@ -781,6 +838,7 @@ fn pack_into(
       }
     }
     (UnstructOf(fields), FieldsOf(values)) => {
+      require_len(values.length(), fields.length(), "unstruct")
       let base = writer.length()
       let offsets = packed_offsets(fields, space)
       for i in 0..<fields.length() {

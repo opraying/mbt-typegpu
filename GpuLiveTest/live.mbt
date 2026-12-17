@@ -28,41 +28,8 @@ pub fn u32_le(bytes : Bytes, offset : Int32) -> UInt32 {
 }
 
 ///|
-fn pow2i(n : Int32) -> Double {
-  let mut r = 1.0
-  if n >= 0 {
-    for _ in 0..<n {
-      r *= 2.0
-    }
-  } else {
-    for _ in 0..<-n {
-      r /= 2.0
-    }
-  }
-  r
-}
-
-///|
-fn f32_of_bits(b : UInt32) -> Double {
-  let sign = if b >> 31 == 1U { -1.0 } else { 1.0 }
-  let exp = ((b >> 23) & 0xFFU).reinterpret_as_int()
-  let mant = (b & 0x7FFFFFU).to_int64().to_double()
-  if exp == 0 {
-    sign * (mant / 8388608.0) * pow2i(-126)
-  } else if exp == 255 {
-    if mant == 0.0 {
-      sign * (1.0 / 0.0)
-    } else {
-      0.0 / 0.0
-    }
-  } else {
-    sign * (1.0 + mant / 8388608.0) * pow2i(exp - 127)
-  }
-}
-
-///|
 pub fn f32_bits_le(bytes : Bytes, offset : Int32) -> Double {
-  f32_of_bits(u32_le(bytes, offset))
+  Float::reinterpret_from_uint(u32_le(bytes, offset)).to_double()
 }
 
 ///|
@@ -85,7 +52,11 @@ pub fn storage_buf(
   value : @TypeGpu.Value,
   label~ : String = "",
 ) -> @gpu.GpuBuffer raise @gpu.GpuError {
-  let bytes = @TypeGpu.pack(layout, value, space=@TypeGpu.AddressSpace::Storage)
+  let bytes = @TypeGpu.buffer_bytes(
+    layout,
+    value,
+    space=@TypeGpu.AddressSpace::Storage,
+  )
   let buf = device.create_buffer(
     size=bytes.length().to_uint64(),
     usage=@gpu.BUFFER_USAGE_STORAGE |

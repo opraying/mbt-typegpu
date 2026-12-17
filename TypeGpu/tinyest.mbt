@@ -12,15 +12,27 @@
 ///|
 fn esc(s : String) -> String {
   let b = StringBuilder()
+  let hex = "0123456789abcdef"
   b.write_char('"')
   for c in s {
     match c {
       '"' => b.write_string("\\\"")
       '\\' => b.write_string("\\\\")
+      '\b' => b.write_string("\\b")
+      '\u{000C}' => b.write_string("\\f")
       '\n' => b.write_string("\\n")
       '\r' => b.write_string("\\r")
       '\t' => b.write_string("\\t")
-      _ => b.write_char(c)
+      _ => {
+        let cp = c.to_int()
+        if cp < 0x20 {
+          b.write_string("\\u00")
+          b.write_char(hex.code_unit_at((cp >> 4) & 0xF).unsafe_to_char())
+          b.write_char(hex.code_unit_at(cp & 0xF).unsafe_to_char())
+        } else {
+          b.write_char(c)
+        }
+      }
     }
   }
   b.write_char('"')
@@ -35,7 +47,9 @@ fn is_ident(s : String) -> Bool {
   let chars : Array[Char] = s.iter().collect()
   for i in 0..<chars.length() {
     let c = chars[i]
-    let ok = c.is_ascii_alphabetic() || c == '_' || (i > 0 && c.is_numeric())
+    let ok = c.is_ascii_alphabetic() ||
+      c == '_' ||
+      (i > 0 && c.is_ascii_digit())
     if !ok {
       return false
     }
@@ -86,20 +100,33 @@ pub fn normalize_number(text : String) -> String {
   let is_hex = chars.length() > start + 2 &&
     chars[start] == '0' &&
     (chars[start + 1] == 'x' || chars[start + 1] == 'X')
+  let is_bin = chars.length() > start + 2 &&
+    chars[start] == '0' &&
+    (chars[start + 1] == 'b' || chars[start + 1] == 'B')
+  let is_oct = chars.length() > start + 2 &&
+    chars[start] == '0' &&
+    (chars[start + 1] == 'o' || chars[start + 1] == 'O')
   let mut end = chars.length()
   if end > start + 1 {
     let last = chars[end - 1]
-    let is_suffix = if is_hex {
-      last == 'u' || last == 'U'
+    let is_suffix = if is_hex || is_bin || is_oct {
+      last == 'u' || last == 'U' || last == 'i' || last == 'I'
     } else {
-      last == 'u' || last == 'U' || last == 'f' || last == 'F'
+      last == 'u' ||
+      last == 'U' ||
+      last == 'i' ||
+      last == 'I' ||
+      last == 'f' ||
+      last == 'F' ||
+      last == 'h' ||
+      last == 'H'
     }
     if is_suffix {
       end -= 1
     }
   }
   if is_hex {
-    if end <= start + 2 {
+    if end <= start + 2 || end - (start + 2) > 16 {
       return text
     }
     let mut v : UInt64 = 0UL
@@ -118,6 +145,36 @@ pub fn normalize_number(text : String) -> String {
     } else {
       return v.to_string()
     }
+  }
+  if is_bin {
+    if end <= start + 2 || end - (start + 2) > 64 {
+      return text
+    }
+    let mut v : UInt64 = 0UL
+    for i in (start + 2)..<end {
+      let c = chars[i]
+      let d : UInt64 = match c {
+        '0' => 0UL
+        '1' => 1UL
+        _ => return text
+      }
+      v = (v << 1) | d
+    }
+    return if neg { "-" + v.to_string() } else { v.to_string() }
+  }
+  if is_oct {
+    if end <= start + 2 || end - (start + 2) > 21 {
+      return text
+    }
+    let mut v : UInt64 = 0UL
+    for i in (start + 2)..<end {
+      let c = chars[i]
+      if c < '0' || c > '7' {
+        return text
+      }
+      v = (v << 3) | (c.to_int() - '0'.to_int()).to_uint64()
+    }
+    return if neg { "-" + v.to_string() } else { v.to_string() }
   }
   let cleaned_b = StringBuilder()
   for i in 0..<end {
@@ -291,10 +348,11 @@ fn ser_external(ext : External) -> String {
     F64(v) => "() => \{v.to_string()}"
     I64(v) => "() => \{v.to_string()}"
     Bool(b) => "() => \{if b { "true" } else { "false" }}"
-    Vec2F(x, y) => "() => \{x.to_string()},\{y.to_string()}"
-    Vec3F(x, y, z) => "() => \{x.to_string()},\{y.to_string()},\{z.to_string()}"
+    Vec2F(x, y) => "() => [\{x.to_string()},\{y.to_string()}]"
+    Vec3F(x, y, z) =>
+      "() => [\{x.to_string()},\{y.to_string()},\{z.to_string()}]"
     Vec4F(x, y, z, w) =>
-      "() => \{x.to_string()},\{y.to_string()},\{z.to_string()},\{w.to_string()}"
+      "() => [\{x.to_string()},\{y.to_string()},\{z.to_string()},\{w.to_string()}]"
     FnRef(name) => "() => \{name}"
   }
 }

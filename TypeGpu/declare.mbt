@@ -37,7 +37,7 @@
 /// Non-struct layouts yield `""` (mirroring `wgsl_struct`).
 pub fn uniform_struct_wgsl(name : String, layout : Layout) -> String {
   match layout {
-    StructOf(_, fields) => wgsl_struct(StructOf(name, fields))
+    StructOf(_, fields) => emit_struct_decl(name, fields, uniform_space=true)
     _ => wgsl_struct(layout)
   }
 }
@@ -49,8 +49,8 @@ pub fn uniform_struct_wgsl(name : String, layout : Layout) -> String {
 pub fn buffer_size(layout : Layout, space~ : AddressSpace = Uniform) -> Int32 {
   let n = size_of(layout, space)
   match space {
-    Uniform => n.max(16)
-    Storage => n.max(4)
+    Uniform => round_up(n.max(16), 4)
+    Storage => round_up(n.max(4), 4)
   }
 }
 
@@ -63,9 +63,10 @@ pub fn buffer_bytes(
   space~ : AddressSpace = Uniform,
 ) -> Bytes {
   let packed = pack(layout, value, space~)
-  let target = buffer_size(layout, space~)
+  let min_sz = buffer_size(layout, space~)
   let cur = packed.length()
-  if cur >= target {
+  let target = round_up(cur.max(min_sz), 4)
+  if cur == target {
     packed
   } else {
     Bytes::makei(target, fn(i) { if i < cur { packed[i] } else { b'\x00' } })
@@ -828,7 +829,7 @@ fn append_vertex_attribs(
       )
       (offset + 4, location + 1)
     }
-    U32 | Bool => {
+    U32 => {
       push_vertex_attrib(
         attribs,
         @gpu.VertexFormat::Uint32,
@@ -838,6 +839,10 @@ fn append_vertex_attribs(
       )
       (offset + 4, location + 1)
     }
+    Bool =>
+      abort(
+        "TypeGpu declare vertex_layout_for: Bool cannot be used as a WGSL vertex input",
+      )
     F16 =>
       abort(
         "TypeGpu declare vertex_layout_for: scalar f16 has no " +
@@ -1059,16 +1064,32 @@ pub fn vertex_layout_for(
   match layout {
     Aligned(_, inner) =>
       vertex_layout_for(inner, step_mode~, base_location~, buffer_slot~)
-    Sized(_, inner) =>
-      vertex_layout_for(inner, step_mode~, base_location~, buffer_slot~)
-    ArrayOf(StructOf(_, fields), _) => {
+    Sized(n, inner) => {
+      let info = vertex_layout_for(
+        inner,
+        step_mode~,
+        base_location~,
+        buffer_slot~,
+      )
+      let min_stride = n.max(0).reinterpret_as_uint()
+      if min_stride > info.stride {
+        {
+          stride: min_stride,
+          step_mode: info.step_mode,
+          attribs: info.attribs,
+        }
+      } else {
+        info
+      }
+    }
+    ArrayOf(StructOf(_, fields), _) | ArrayOf(UnstructOf(fields), _) => {
       let attribs : Array[VertexAttrib] = []
       let (end, _) = append_vertex_fields(
         fields, attribs, 0, base_location, buffer_slot,
       )
       make_vertex_info(attribs, end, step_mode)
     }
-    DisarrayOf(StructOf(_, fields), _) => {
+    DisarrayOf(StructOf(_, fields), _) | DisarrayOf(UnstructOf(fields), _) => {
       let attribs : Array[VertexAttrib] = []
       let (end, _) = append_vertex_fields(
         fields, attribs, 0, base_location, buffer_slot,
@@ -1078,12 +1099,12 @@ pub fn vertex_layout_for(
     ArrayOf(_, _) =>
       abort(
         "TypeGpu declare vertex_layout_for: ArrayOf is only " +
-        "supported with a StructOf element",
+        "supported with a StructOf/UnstructOf element",
       )
     DisarrayOf(_, _) =>
       abort(
         "TypeGpu declare vertex_layout_for: DisarrayOf is only " +
-        "supported with a StructOf element",
+        "supported with a StructOf/UnstructOf element",
       )
     _ => {
       let attribs : Array[VertexAttrib] = []
@@ -1197,10 +1218,10 @@ pub fn is_contiguous(layout : Layout, space : AddressSpace) -> Bool {
     }
     Aligned(_, inner) =>
       is_contiguous(inner, space) &&
-      decl_packed_size(layout, space) == size_of(layout, space)
+      decl_packed_size(inner, space) == size_of(layout, space)
     Sized(_, inner) =>
       is_contiguous(inner, space) &&
-      decl_packed_size(layout, space) == size_of(layout, space)
+      decl_packed_size(inner, space) == size_of(layout, space)
   }
 }
 
@@ -1275,6 +1296,7 @@ pub fn longest_contiguous_prefix(
       }
       expected
     }
+    RuntimeArrayOf(elem) => longest_contiguous_prefix(elem, space)
     Aligned(_, inner) => longest_contiguous_prefix(inner, space)
     Sized(_, inner) => longest_contiguous_prefix(inner, space)
     _ => decl_packed_size(layout, space)
@@ -1468,11 +1490,18 @@ fn decl_unpack_at(
     // forbids anyway.
     RuntimeArrayOf(elem) => {
       let stride = stride_of(layout, space)
+      let elem_size = size_of(elem, space)
       let remaining = bytes.length() - offset
-      let count = if stride <= 0 || remaining <= 0 {
+      let count = if stride <= 0 || elem_size <= 0 || remaining < elem_size {
         0
       } else {
-        (remaining - 1) / stride + 1
+        let full = remaining / stride
+        let rem = remaining % stride
+        if rem >= elem_size {
+          full + 1
+        } else {
+          full
+        }
       }
       let items : Array[Value] = []
       for i in 0..<count {
