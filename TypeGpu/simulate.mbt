@@ -136,7 +136,8 @@ priv enum SimFlow {
 priv struct Sim {
   func : GpuFn
   env : Map[String, SimValue]
-  scopes : Array[Map[String, SimValue?]]
+  undo_names : Array[String]
+  undo_prev : Array[SimValue?]
   externals : Map[String, SimValue]
   siblings : Map[String, GpuFn]
   fuel : Ref[Int32]
@@ -198,7 +199,15 @@ fn run_simulate(
     let p = f.params[i]
     env[p.name] = coerce_to_type(args[i], p.ty, "param '" + p.name + "'")
   }
-  let sim : Sim = { func: f, env, scopes: [], externals, siblings, fuel, }
+  let sim : Sim = {
+    func: f,
+    env,
+    undo_names: [],
+    undo_prev: [],
+    externals,
+    siblings,
+    fuel,
+  }
   // Mirror wgsl.mbt's effective-return logic: tail-evaluate when
   // `ret` is annotated, or when `ret` is `None` but the body
   // effectively returns a value (contains a `return <expr>`).
@@ -439,8 +448,21 @@ fn broadcast_len(la : Int32, lb : Int32, ctx : String) -> Int32 {
 
 ///|
 fn map1(v : SimValue, f : (Double) -> Double, ctx : String) -> SimValue {
-  let kind = kind_of(v, ctx)
-  rebuild(kind, sim_is_vec(v), comps_of(v, ctx).map(f))
+  match v {
+    Scalar(x) => Scalar(f(x))
+    VecF(a) => {
+      let n = a.length()
+      let out : Array[Double] = Array(capacity=n)
+      for i in 0..<n {
+        out.push(f(a[i]))
+      }
+      VecF(out)
+    }
+    _ => {
+      let kind = kind_of(v, ctx)
+      rebuild(kind, sim_is_vec(v), comps_of(v, ctx).map(f))
+    }
+  }
 }
 
 ///|
@@ -450,11 +472,44 @@ fn map2(
   f : (Double, Double) -> Double,
   ctx : String,
 ) -> SimValue {
+  match (a, b) {
+    (Scalar(x), Scalar(y)) => return Scalar(f(x, y))
+    (Scalar(x), Int(y)) => return Scalar(f(x, y.to_int64().to_double()))
+    (Int(x), Scalar(y)) => return Scalar(f(x.to_int64().to_double(), y))
+    (Scalar(x), UInt(y)) => return Scalar(f(x, y.to_int64().to_double()))
+    (UInt(x), Scalar(y)) => return Scalar(f(x.to_int64().to_double(), y))
+    (VecF(va), VecF(vb)) =>
+      if va.length() == vb.length() {
+        let n = va.length()
+        let out : Array[Double] = Array(capacity=n)
+        for i in 0..<n {
+          out.push(f(va[i], vb[i]))
+        }
+        return VecF(out)
+      }
+    (VecF(va), Scalar(y)) => {
+      let n = va.length()
+      let out : Array[Double] = Array(capacity=n)
+      for i in 0..<n {
+        out.push(f(va[i], y))
+      }
+      return VecF(out)
+    }
+    (Scalar(x), VecF(vb)) => {
+      let n = vb.length()
+      let out : Array[Double] = Array(capacity=n)
+      for i in 0..<n {
+        out.push(f(x, vb[i]))
+      }
+      return VecF(out)
+    }
+    _ => ()
+  }
   let kind = promote_kind(kind_of(a, ctx), kind_of(b, ctx))
   let ca = comps_of(a, ctx)
   let cb = comps_of(b, ctx)
   let n = broadcast_len(ca.length(), cb.length(), ctx)
-  let out : Array[Double] = []
+  let out : Array[Double] = Array(capacity=n)
   for i in 0..<n {
     out.push(f(ca[i % ca.length()], cb[i % cb.length()]))
   }
@@ -469,6 +524,36 @@ fn map3(
   f : (Double, Double, Double) -> Double,
   ctx : String,
 ) -> SimValue {
+  match (a, b, c) {
+    (Scalar(x), Scalar(y), Scalar(z)) => return Scalar(f(x, y, z))
+    (VecF(va), VecF(vb), VecF(vc)) =>
+      if va.length() == vb.length() && va.length() == vc.length() {
+        let n = va.length()
+        let out : Array[Double] = Array(capacity=n)
+        for i in 0..<n {
+          out.push(f(va[i], vb[i], vc[i]))
+        }
+        return VecF(out)
+      }
+    (VecF(va), VecF(vb), Scalar(z)) =>
+      if va.length() == vb.length() {
+        let n = va.length()
+        let out : Array[Double] = Array(capacity=n)
+        for i in 0..<n {
+          out.push(f(va[i], vb[i], z))
+        }
+        return VecF(out)
+      }
+    (VecF(va), Scalar(y), Scalar(z)) => {
+      let n = va.length()
+      let out : Array[Double] = Array(capacity=n)
+      for i in 0..<n {
+        out.push(f(va[i], y, z))
+      }
+      return VecF(out)
+    }
+    _ => ()
+  }
   let kind = promote_kind(
     promote_kind(kind_of(a, ctx), kind_of(b, ctx)),
     kind_of(c, ctx),
@@ -481,7 +566,7 @@ fn map3(
     cc.length(),
     ctx,
   )
-  let out : Array[Double] = []
+  let out : Array[Double] = Array(capacity=n)
   for i in 0..<n {
     out.push(f(ca[i % ca.length()], cb[i % cb.length()], cc[i % cc.length()]))
   }
@@ -533,6 +618,13 @@ fn map3_i64(
   f : (Int64, Int64, Int64) -> Int64,
   ctx : String,
 ) -> SimValue {
+  match (kind, a, b, c) {
+    (I32K, Int(x), Int(y), Int(z)) =>
+      return Int(f(x.to_int64(), y.to_int64(), z.to_int64()).to_int())
+    (U32K, UInt(x), UInt(y), UInt(z)) =>
+      return UInt(f(x.to_int64(), y.to_int64(), z.to_int64()).to_uint())
+    _ => ()
+  }
   let (a2, b2, c2) = if kind == U32K {
     (to_u32_value(a), to_u32_value(b), to_u32_value(c))
   } else {
@@ -546,7 +638,7 @@ fn map3_i64(
     cc.length(),
     ctx,
   )
-  let out : Array[Int64] = []
+  let out : Array[Int64] = Array(capacity=n)
   for i in 0..<n {
     out.push(f(ca[i % ca.length()], cb[i % cb.length()], cc[i % cc.length()]))
   }
@@ -561,6 +653,27 @@ fn map2_i64(
   f : (Int64, Int64) -> Int64,
   ctx : String,
 ) -> SimValue {
+  match (kind, a, b) {
+    (I32K, Int(x), Int(y)) => return Int(f(x.to_int64(), y.to_int64()).to_int())
+    (U32K, UInt(x), UInt(y)) =>
+      return UInt(f(x.to_int64(), y.to_int64()).to_uint())
+    (U32K, Int(x), UInt(y)) =>
+      return UInt(f(x.reinterpret_as_uint().to_int64(), y.to_int64()).to_uint())
+    (U32K, UInt(x), Int(y)) =>
+      return UInt(f(x.to_int64(), y.reinterpret_as_uint().to_int64()).to_uint())
+    (U32K, Int(x), Int(y)) =>
+      return UInt(
+        f(
+          x.reinterpret_as_uint().to_int64(),
+          y.reinterpret_as_uint().to_int64(),
+        ).to_uint(),
+      )
+    (I32K, Int(x), UInt(y)) =>
+      return Int(f(x.to_int64(), y.to_int64()).to_int())
+    (I32K, UInt(x), Int(y)) =>
+      return Int(f(x.to_int64(), y.to_int64()).to_int())
+    _ => ()
+  }
   let (a2, b2) = if kind == U32K {
     (to_u32_value(a), to_u32_value(b))
   } else {
@@ -569,7 +682,7 @@ fn map2_i64(
   let ca = comps_i64(a2, ctx)
   let cb = comps_i64(b2, ctx)
   let n = broadcast_len(ca.length(), cb.length(), ctx)
-  let out : Array[Int64] = []
+  let out : Array[Int64] = Array(capacity=n)
   for i in 0..<n {
     out.push(f(ca[i % ca.length()], cb[i % cb.length()]))
   }
@@ -803,6 +916,90 @@ fn parse_num(text : String) -> SimValue {
 
 ///|
 fn arith(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
+  match (a, b) {
+    (Scalar(x), Scalar(y)) =>
+      return Scalar(
+        match op {
+          Add => x + y
+          Sub => x - y
+          Mul => x * y
+          Div => x / y
+          Mod => if y == 0.0 { sim_nan() } else { x - (x / y).trunc() * y }
+          _ => abort("simulate: arithmetic op on comparison")
+        },
+      )
+    (Scalar(x), Int(y)) => {
+      let yf = y.to_int64().to_double()
+      return Scalar(
+        match op {
+          Add => x + yf
+          Sub => x - yf
+          Mul => x * yf
+          Div => x / yf
+          Mod => if yf == 0.0 { sim_nan() } else { x - (x / yf).trunc() * yf }
+          _ => abort("simulate: arithmetic op on comparison")
+        },
+      )
+    }
+    (Int(x), Scalar(y)) => {
+      let xf = x.to_int64().to_double()
+      return Scalar(
+        match op {
+          Add => xf + y
+          Sub => xf - y
+          Mul => xf * y
+          Div => xf / y
+          Mod => if y == 0.0 { sim_nan() } else { xf - (xf / y).trunc() * y }
+          _ => abort("simulate: arithmetic op on comparison")
+        },
+      )
+    }
+    (Int(x), Int(y)) => {
+      let (xi, yi) = (x.to_int64(), y.to_int64())
+      let r = match op {
+        Add => xi + yi
+        Sub => xi - yi
+        Mul => xi * yi
+        Div =>
+          if yi == 0L {
+            abort("simulate: integer division by zero")
+          } else {
+            xi / yi
+          }
+        Mod =>
+          if yi == 0L {
+            abort("simulate: integer division by zero")
+          } else {
+            xi % yi
+          }
+        _ => abort("simulate: arithmetic op on comparison")
+      }
+      return Int(r.to_int())
+    }
+    (UInt(x), UInt(y)) => {
+      let (xu, yu) = (x.to_int64(), y.to_int64())
+      let r = match op {
+        Add => xu + yu
+        Sub => xu - yu
+        Mul => xu * yu
+        Div =>
+          if yu == 0L {
+            abort("simulate: integer division by zero")
+          } else {
+            xu / yu
+          }
+        Mod =>
+          if yu == 0L {
+            abort("simulate: integer division by zero")
+          } else {
+            xu % yu
+          }
+        _ => abort("simulate: arithmetic op on comparison")
+      }
+      return UInt(r.to_uint())
+    }
+    _ => ()
+  }
   if is_mat_value(a) || is_mat_value(b) {
     return mat_binop(op, a, b)
   }
@@ -894,6 +1091,29 @@ fn sim_neg(v : SimValue) -> SimValue {
 
 ///|
 fn shift_op(a : SimValue, b : SimValue, left : Bool) -> SimValue {
+  match (a, b) {
+    (Int(x), Int(y)) => {
+      let k = (y.to_int64() & 31L).to_int()
+      let xi = x.to_int64()
+      return Int((if left { xi << k } else { xi >> k }).to_int())
+    }
+    (Int(x), UInt(y)) => {
+      let k = (y.to_int64() & 31L).to_int()
+      let xi = x.to_int64()
+      return Int((if left { xi << k } else { xi >> k }).to_int())
+    }
+    (UInt(x), UInt(y)) => {
+      let k = (y.to_int64() & 31L).to_int()
+      let xu = x.to_int64()
+      return UInt((if left { xu << k } else { xu >> k }).to_uint())
+    }
+    (UInt(x), Int(y)) => {
+      let k = (y.to_int64() & 31L).to_int()
+      let xu = x.to_int64()
+      return UInt((if left { xu << k } else { xu >> k }).to_uint())
+    }
+    _ => ()
+  }
   let kind = match kind_of(a, "shift") {
     U32K => U32K
     _ => I32K
@@ -916,6 +1136,45 @@ fn shift_op(a : SimValue, b : SimValue, left : Bool) -> SimValue {
 
 ///|
 fn bitwise_op(a : SimValue, b : SimValue, mode : String) -> SimValue {
+  match (a, b) {
+    (Int(x), Int(y)) => {
+      let (xi, yi) = (x.to_int64(), y.to_int64())
+      let r = match mode {
+        "&" => xi & yi
+        "|" => xi | yi
+        _ => xi ^ yi
+      }
+      return Int(r.to_int())
+    }
+    (UInt(x), UInt(y)) => {
+      let (xu, yu) = (x.to_int64(), y.to_int64())
+      let r = match mode {
+        "&" => xu & yu
+        "|" => xu | yu
+        _ => xu ^ yu
+      }
+      return UInt(r.to_uint())
+    }
+    (Int(x), UInt(y)) => {
+      let (xu, yu) = (x.reinterpret_as_uint().to_int64(), y.to_int64())
+      let r = match mode {
+        "&" => xu & yu
+        "|" => xu | yu
+        _ => xu ^ yu
+      }
+      return UInt(r.to_uint())
+    }
+    (UInt(x), Int(y)) => {
+      let (xu, yu) = (x.to_int64(), y.reinterpret_as_uint().to_int64())
+      let r = match mode {
+        "&" => xu & yu
+        "|" => xu | yu
+        _ => xu ^ yu
+      }
+      return UInt(r.to_uint())
+    }
+    _ => ()
+  }
   let kind = promote_kind(kind_of(a, "bitwise"), kind_of(b, "bitwise"))
   let rk = match kind {
     F32K => I32K
@@ -998,6 +1257,70 @@ fn compare(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
           _ => abort("simulate: ordered comparison on Bool")
         },
       )
+    (Scalar(x), Scalar(y)) =>
+      Bool(
+        match op {
+          Eq => x == y
+          NotEq => x != y
+          Lt => x < y
+          LtEq => x <= y
+          Gt => x > y
+          GtEq => x >= y
+          _ => abort("simulate: bad comparison")
+        },
+      )
+    (Int(x), Int(y)) =>
+      Bool(
+        match op {
+          Eq => x == y
+          NotEq => x != y
+          Lt => x < y
+          LtEq => x <= y
+          Gt => x > y
+          GtEq => x >= y
+          _ => abort("simulate: bad comparison")
+        },
+      )
+    (UInt(x), UInt(y)) =>
+      Bool(
+        match op {
+          Eq => x == y
+          NotEq => x != y
+          Lt => x < y
+          LtEq => x <= y
+          Gt => x > y
+          GtEq => x >= y
+          _ => abort("simulate: bad comparison")
+        },
+      )
+    (Scalar(x), Int(y)) => {
+      let yf = y.to_int64().to_double()
+      Bool(
+        match op {
+          Eq => x == yf
+          NotEq => x != yf
+          Lt => x < yf
+          LtEq => x <= yf
+          Gt => x > yf
+          GtEq => x >= yf
+          _ => abort("simulate: bad comparison")
+        },
+      )
+    }
+    (Int(x), Scalar(y)) => {
+      let xf = x.to_int64().to_double()
+      Bool(
+        match op {
+          Eq => xf == y
+          NotEq => xf != y
+          Lt => xf < y
+          LtEq => xf <= y
+          Gt => xf > y
+          GtEq => xf >= y
+          _ => abort("simulate: bad comparison")
+        },
+      )
+    }
     _ =>
       if promote_kind(kind_of(a, "comparison"), kind_of(b, "comparison")) ==
         U32K {
@@ -1630,40 +1953,35 @@ fn one_like(v : SimValue) -> SimValue {
 }
 
 ///|
-fn push_scope(sim : Sim) -> Unit {
-  sim.scopes.push(Map([]))
+fn push_scope(sim : Sim) -> Int32 {
+  sim.undo_names.length()
 }
 
 ///|
-fn pop_scope(sim : Sim) -> Unit {
-  match sim.scopes.pop() {
-    Some(saved) =>
-      for name, prev in saved {
+fn pop_scope(sim : Sim, mark : Int32) -> Unit {
+  while sim.undo_names.length() > mark {
+    match (sim.undo_names.pop(), sim.undo_prev.pop()) {
+      (Some(name), Some(prev)) =>
         match prev {
           Some(v) => sim.env[name] = v
           None => sim.env.remove(name)
         }
-      }
-    None => ()
+      _ => break
+    }
   }
 }
 
 ///|
 fn bind_local(sim : Sim, name : String, val : SimValue) -> Unit {
-  let n = sim.scopes.length()
-  if n > 0 {
-    let top = sim.scopes[n - 1]
-    if !top.contains(name) {
-      top[name] = sim.env.get(name)
-    }
-  }
+  sim.undo_names.push(name)
+  sim.undo_prev.push(sim.env.get(name))
   sim.env[name] = val
 }
 
 ///|
 fn exec_block(sim : Sim, stmts : Array[Stmt]) -> SimFlow {
-  push_scope(sim)
-  defer pop_scope(sim)
+  let mark = push_scope(sim)
+  defer pop_scope(sim, mark)
   for s in stmts {
     let flow = exec_stmt(sim, s)
     match flow {
@@ -1740,8 +2058,8 @@ fn eval_tail_block(sim : Sim, stmt : Stmt) -> SimFlow {
       if n == 0 {
         return Normal
       }
-      push_scope(sim)
-      defer pop_scope(sim)
+      let mark = push_scope(sim)
+      defer pop_scope(sim, mark)
       for i in 0..<(n - 1) {
         match exec_stmt(sim, ss[i]) {
           Normal => ()
@@ -1751,8 +2069,8 @@ fn eval_tail_block(sim : Sim, stmt : Stmt) -> SimFlow {
       eval_tail_stmt(sim, ss[n - 1])
     }
     other => {
-      push_scope(sim)
-      defer pop_scope(sim)
+      let mark = push_scope(sim)
+      defer pop_scope(sim, mark)
       eval_tail_stmt(sim, other)
     }
   }
@@ -1787,8 +2105,8 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
         }
       }
     For(init, cond, update, body) => {
-      push_scope(sim)
-      defer pop_scope(sim)
+      let mark = push_scope(sim)
+      defer pop_scope(sim, mark)
       let init_flow = exec_stmt(sim, init)
       match init_flow {
         Normal => ()
@@ -1813,8 +2131,8 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
     ForOf(name, _, iter_expr, body) => {
       let iter = eval_expr(sim, iter_expr)
       let items = iter_components(iter)
-      push_scope(sim)
-      defer pop_scope(sim)
+      let mark = push_scope(sim)
+      defer pop_scope(sim, mark)
       for item in items {
         burn(sim)
         bind_local(sim, name, item)
@@ -1847,8 +2165,8 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
       }
       match picked {
         Some(s) => {
-          push_scope(sim)
-          defer pop_scope(sim)
+          let mark = push_scope(sim)
+          defer pop_scope(sim, mark)
           match exec_stmt(sim, s) {
             Break => Normal
             flow => flow
@@ -1889,12 +2207,15 @@ fn iter_components(v : SimValue) -> Array[SimValue] {
 
 ///|
 fn last_segment(name : String) -> String {
-  let parts : Array[String] = name.split(".").map(v => v.to_owned()).collect()
-  if parts.length() == 0 {
-    name
-  } else {
-    parts[parts.length() - 1]
+  let len = name.length()
+  let mut i = len - 1
+  while i >= 0 {
+    if name.code_unit_at(i) == 0x2E {
+      return name.clamped_view(start=i + 1).to_owned()
+    }
+    i -= 1
   }
+  name
 }
 
 ///|
@@ -1911,20 +2232,40 @@ fn chain_expr(parts : Array[String], upto : Int32) -> Expr {
 
 ///|
 fn eval_call(sim : Sim, callee : String, arg_exprs : Array[Expr]) -> SimValue {
-  let parts : Array[String] = callee.split(".").map(v => v.to_owned()).collect()
+  let len = callee.length()
+  let mut dot_count = 0
+  let mut first_dot = -1
+  for i = 0; i < len; i = i + 1 {
+    if callee.code_unit_at(i) == 0x2E {
+      if dot_count == 0 {
+        first_dot = i
+      }
+      dot_count += 1
+    }
+  }
+  let is_bare = dot_count == 0
+  let is_std_or_d = dot_count == 1 &&
+    (
+      (first_dot == 3 && callee.has_prefix("std.")) ||
+      (first_dot == 1 && callee.has_prefix("d."))
+    )
   // Bare/`std.`-prefixed builtin/constructor callees resolve as
   // builtins *before* the externals `FnRef` lookup: the generator
   // registers bare names like `mat4f`/`inverseSqrt`/`faceForward`
   // as `FnRef` externals, which must not shadow the builtin.
-  let bare_callee = last_segment(callee)
-  let is_prefixed_or_bare = parts.length() == 1 ||
-    (parts.length() == 2 && (parts[0] == "std" || parts[0] == "d"))
-  let builtin_shadow = is_prefixed_or_bare &&
-    (
-      bare_callee == "mat4f" ||
-      bare_callee == "inverseSqrt" ||
-      bare_callee == "faceForward"
-    )
+  let builtin_shadow = if is_bare || is_std_or_d {
+    let bare_view = if is_bare {
+      callee.clamped_view(start=0)
+    } else {
+      callee.clamped_view(start=first_dot + 1)
+    }
+    match bare_view {
+      "mat4f" | "inverseSqrt" | "faceForward" => true
+      _ => false
+    }
+  } else {
+    false
+  }
   // A host `FnRef` external named verbatim (or via its WGSL name)
   // resolves to that WGSL name before method normalization.
   let fnref_target : String? = if builtin_shadow {
@@ -1938,18 +2279,26 @@ fn eval_call(sim : Sim, callee : String, arg_exprs : Array[Expr]) -> SimValue {
   let (name, receiver) : (String, Expr?) = match fnref_target {
     Some(n) => (last_segment(n), None)
     None =>
-      if parts.length() == 1 {
+      if is_bare {
         (callee, None)
-      } else if parts.length() == 2 && (parts[0] == "std" || parts[0] == "d") {
-        (parts[1], None)
+      } else if is_std_or_d {
+        (callee.clamped_view(start=first_dot + 1).to_owned(), None)
       } else {
         match wgsl_method_name(callee) {
-          Some(bare) => (bare, Some(chain_expr(parts, parts.length() - 1)))
+          Some(bare) => {
+            let parts : Array[String] = callee
+              .split(".")
+              .map(v => v.to_owned())
+              .collect()
+            (bare, Some(chain_expr(parts, parts.length() - 1)))
+          }
           None => abort("simulate: unknown callee '" + callee + "'")
         }
       }
   }
-  let args : Array[SimValue] = []
+  let args : Array[SimValue] = Array(
+    capacity=arg_exprs.length() + (if receiver is Some(_) { 1 } else { 0 }),
+  )
   match receiver {
     Some(recv) => args.push(eval_expr(sim, recv))
     None => ()

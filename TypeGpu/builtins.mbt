@@ -143,7 +143,7 @@ fn sigw(
 /// `struct_returning_builtin`, `barrier_builtin`,
 /// `comptime_only_builtin`, and generic-`bitcast` helpers (see
 /// the file header for the accounting).
-pub fn all_builtins() -> Array[BuiltinSig] {
+fn build_builtins() -> Array[BuiltinSig] {
   [
     // ---- Numeric: trigonometric (f32) -> f32. ----
     sig1("sin", F32, [F32]),
@@ -433,6 +433,31 @@ pub fn all_builtins() -> Array[BuiltinSig] {
 }
 
 ///|
+let builtin_table : Array[BuiltinSig] = build_builtins()
+
+///|
+let builtin_map : Map[String, BuiltinSig] = {
+  let m : Map[String, BuiltinSig] = Map([], capacity=builtin_table.length() * 2)
+  for b in builtin_table {
+    if !m.contains(b.name) {
+      m[b.name] = b
+    }
+  }
+  m
+}
+
+///|
+/// The full builtin registry, in WGSL-spec grouping order (no
+/// duplicate `name`s). 178 rows representing 178 of TypeGPU
+/// 0.12.7 `std`'s 189 exports; the other 11 are covered by the
+/// `struct_returning_builtin`, `barrier_builtin`,
+/// `comptime_only_builtin`, and generic-`bitcast` helpers (see
+/// the file header for the accounting).
+pub fn all_builtins() -> Array[BuiltinSig] {
+  builtin_table.copy()
+}
+
+///|
 /// Whether `name` is a WGSL/TypeGPU builtin whose return value is a
 /// struct that no `WgslType` variant can represent: `frexp`
 /// (`{ fract, exp }`) and `modf` (`{ fract, int }`-shaped). These
@@ -536,12 +561,7 @@ fn bitcast_width(ty : WgslType) -> Int32 {
 /// the generic `"bitcast"`). Vector overloads share the scalar
 /// entry's name, so they look up the same signature.
 pub fn builtin_sig(name : String) -> BuiltinSig? {
-  for b in all_builtins() {
-    if b.name == name {
-      return Some(b)
-    }
-  }
-  None
+  builtin_map.get(name)
 }
 
 ///|
@@ -558,19 +578,26 @@ pub fn builtin_sig(name : String) -> BuiltinSig? {
 /// logic (the same `std`/`d` prefix stripping `wgsl.mbt` lowering
 /// performs today).
 pub fn wgsl_builtin_name(source_name : String) -> String? {
-  let parts : Array[String] = source_name
-    .split(".")
-    .map(v => v.to_owned())
-    .collect()
-  let bare = match parts.length() {
-    1 => parts[0]
-    2 =>
-      if parts[0] == "std" || parts[0] == "d" {
-        parts[1]
-      } else {
+  let len = source_name.length()
+  let mut dot = -1
+  for i = 0; i < len; i = i + 1 {
+    if source_name.code_unit_at(i) == 0x2E {
+      if dot >= 0 {
         return None
       }
-    _ => return None
+      dot = i
+    }
+  }
+  let bare = if dot < 0 {
+    source_name
+  } else if dot + 1 < len &&
+    (
+      (dot == 3 && source_name.has_prefix("std.")) ||
+      (dot == 1 && source_name.has_prefix("d."))
+    ) {
+    source_name.clamped_view(start=dot + 1).to_owned()
+  } else {
+    return None
   }
   match builtin_sig(bare) {
     Some(b) => Some(b.wgsl)
@@ -593,15 +620,22 @@ pub fn wgsl_builtin_name(source_name : String) -> String? {
 /// WGSL spells with operators, and `pow`, kept out deliberately)
 /// yields `None`.
 pub fn wgsl_method_name(method_name : String) -> String? {
-  let parts : Array[String] = method_name
-    .split(".")
-    .map(v => v.to_owned())
-    .collect()
-  let bare = match parts.length() {
-    0 => return None
-    _ => parts[parts.length() - 1]
+  let len = method_name.length()
+  if len == 0 {
+    return None
   }
-  match bare {
+  let mut last_dot = -1
+  for i = len - 1; i >= 0; i = i - 1 {
+    if method_name.code_unit_at(i) == 0x2E {
+      last_dot = i
+      break
+    }
+  }
+  let start = last_dot + 1
+  if start >= len {
+    return None
+  }
+  match method_name.clamped_view(start~) {
     "abs" => Some("abs")
     "ceil" => Some("ceil")
     "floor" => Some("floor")
@@ -632,9 +666,32 @@ pub fn wgsl_method_name(method_name : String) -> String? {
 /// TypeGPU-dialect spellings that WGSL rejects (`"mat4f"`, `"vec2"`)
 /// or the scalar conversions (`"f32"`, `"i32"`, `"u32"`, `"bool"`).
 pub fn is_constructor_name(name : String) -> Bool {
-  [
-    "vec2f", "vec3f", "vec4f", "vec2i", "vec3i", "vec4i", "vec2u", "vec3u", "vec4u",
-    "vec2h", "vec3h", "vec4h", "vec2b", "vec3b", "vec4b", "mat2x2f", "mat2x3f", "mat2x4f",
-    "mat3x2f", "mat3x3f", "mat3x4f", "mat4x2f", "mat4x3f", "mat4x4f", "array",
-  ].contains(name)
+  match name {
+    "vec2f"
+    | "vec3f"
+    | "vec4f"
+    | "vec2i"
+    | "vec3i"
+    | "vec4i"
+    | "vec2u"
+    | "vec3u"
+    | "vec4u"
+    | "vec2h"
+    | "vec3h"
+    | "vec4h"
+    | "vec2b"
+    | "vec3b"
+    | "vec4b"
+    | "mat2x2f"
+    | "mat2x3f"
+    | "mat2x4f"
+    | "mat3x2f"
+    | "mat3x3f"
+    | "mat3x4f"
+    | "mat4x2f"
+    | "mat4x3f"
+    | "mat4x4f"
+    | "array" => true
+    _ => false
+  }
 }

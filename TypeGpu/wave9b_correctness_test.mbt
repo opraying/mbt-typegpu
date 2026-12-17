@@ -631,3 +631,45 @@ test "w9b simulate non-square matrices, O(1) frexp, snorm clamp, scoping, and bi
     @TypeGpu.SimValue::Scalar(1.0),
   )
 }
+
+///|
+test "wave9c1: Member frexp/modf preserves vector type before $ and fallback" {
+  let f = @TypeGpu.GpuFn::new(
+    "frexp_modf_member_ty",
+    params=[{ name: "v", ty: @TypeGpu.WgslType::Vec3f, }],
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Let(
+        "s",
+        false,
+        @TypeGpu.Expr::Bin(
+          @TypeGpu.BinOp::Add,
+          @TypeGpu.Expr::Member(
+            @TypeGpu.Expr::Call("frexp", [@TypeGpu.Expr::Var("v")]),
+            "$",
+          ),
+          @TypeGpu.Expr::Var("v"),
+        ),
+      ),
+      @TypeGpu.Stmt::Let(
+        "a",
+        false,
+        @TypeGpu.Expr::Member(
+          @TypeGpu.Expr::Call("modf", [@TypeGpu.Expr::Var("v")]),
+          "other",
+        ),
+      ),
+      @TypeGpu.Stmt::Let(
+        "b",
+        false,
+        @TypeGpu.Expr::Bin(
+          @TypeGpu.BinOp::Add,
+          @TypeGpu.Expr::Var("a"),
+          @TypeGpu.Expr::Var("v"),
+        ),
+      ),
+    ]),
+  )
+  let wgsl = f.to_wgsl()
+  w9b_contains(wgsl, "let s = (frexp(v) + v);")
+  w9b_contains(wgsl, "let b = (a + v);")
+}
