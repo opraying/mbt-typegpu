@@ -1,5 +1,5 @@
 import {
-  "opraying/typegpu/TypeGpu" @TypeGpu,
+  "opraying/typegpu/TypeGpu",
   "moonbitlang/core/math" @libm,
 }
 

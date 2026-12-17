@@ -1,0 +1,46 @@
+# Filter for `moon package` / `moon publish`.
+# In this directory `.moonignore` replaces `.gitignore` (they are not merged).
+
+/_build/
+/_cache/
+/_release/
+/target/
+/vendor/
+.build/
+**/.moon/
+**/pkg.generated.mbti
+/node_modules/
+/scratchpad/**
+/.gemini-task/
+/.direnv/
+/.mooncakes/
+/.zed/
+/.envrc
+/.DS_Store
+**/.DS_Store
+/.worktrees/
+
+# Excluded dev/test/fixture/doc directories & scripts (keep scripts/prebuild.mbtx!)
+/BUILD.md
+/AGENTS.public.md
+/docs/
+/examples/
+/GpuLiveTest/
+/TypeGpu/fixtures/
+/TypeGpu/fixtures_gen/
+/scripts/_build/
+/scripts/*.sh
+/scripts/*.mjs
+/scripts/*.json
+/flake.nix
+/flake.lock
+/moon.work*
+*.sh
+*.py
+*.mjs
+*.cjs
+*.ts
+*.patch
+*.yml
+*.yaml
+*.supp

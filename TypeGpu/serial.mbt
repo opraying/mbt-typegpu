@@ -255,7 +255,7 @@ fn JParser::string(self : JParser) -> String {
             let hi = hex_val(self.chars[self.pos + 2])
             let lo = hex_val(self.chars[self.pos + 3])
             let code = hi * 16 + lo
-            b.write_char(Int::unsafe_to_char(code))
+            b.write_char(Int32::unsafe_to_char(code))
             self.pos += 4
           }
           _ => abort("TypeGpu serial: invalid escape in JSON string")
@@ -517,8 +517,7 @@ fn schema_of(v : JVal) -> Layout {
         _ => abort("TypeGpu serial: unknown schema type '" + ty + "'")
       }
     }
-    JBool | JNull =>
-      abort("TypeGpu serial: schema must be a JSON object")
+    JBool | JNull => abort("TypeGpu serial: schema must be a JSON object")
     _ => abort("TypeGpu serial: schema must be a JSON object")
   }
 }

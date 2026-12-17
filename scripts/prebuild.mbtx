@@ -15,11 +15,10 @@
 /// (outputs are then written next to each input as `<base>.gpu.mbt`).
 ///
 /// Prebuild mode (no args) prints exactly one JSON object on stdout.
-
 import {
   "moonbitlang/core/env",
-  "moonbitlang/core/async/fs" @fs,
-  "moonbitlang/core/string" @string,
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/string",
 }
 
 ///|
@@ -53,7 +52,7 @@ fn is_ident_char(c : Char) -> Bool {
 }
 
 ///|
-fn starts_at(chars : Array[Char], pos : Int, pat : String) -> Bool {
+fn starts_at(chars : Array[Char], pos : Int32, pat : String) -> Bool {
   let pc : Array[Char] = pat.iter().collect()
   if pos + pc.length() > chars.length() {
     return false
@@ -105,7 +104,10 @@ fn parse_attr_comment(comment : String, line : Int32) -> Array[Token] {
           for m in (open + 1)..<close {
             b.write_char(chars[m])
           }
-          toks.push({ tok: AttrTok(kind, b.to_string().trim().to_owned()), line, })
+          toks.push({
+            tok: AttrTok(kind, b.to_string().trim().to_owned()),
+            line,
+          })
           k = close + 1
         } else {
           k = chars.length()
@@ -121,6 +123,7 @@ fn parse_attr_comment(comment : String, line : Int32) -> Array[Token] {
   toks
 }
 
+///|
 fn tokenize(src : String) -> Array[Token] {
   let chars : Array[Char] = src.iter().collect()
   let toks : Array[Token] = []
@@ -177,27 +180,41 @@ fn tokenize(src : String) -> Array[Token] {
     }
     if c.is_numeric() {
       let start = i
-      if c == '0' && i + 1 < chars.length() && (chars[i + 1] == 'x' || chars[i + 1] == 'X') {
+      if c == '0' &&
+        i + 1 < chars.length() &&
+        (chars[i + 1] == 'x' || chars[i + 1] == 'X') {
         i += 2
         while i < chars.length() &&
-          (chars[i].is_ascii_alphabetic() || chars[i].is_numeric() ||
-            chars[i] == '_') {
+              (
+                chars[i].is_ascii_alphabetic() ||
+                chars[i].is_numeric() ||
+                chars[i] == '_'
+              ) {
           i += 1
         }
       } else {
         while i < chars.length() &&
-          (chars[i].is_numeric() || chars[i] == '.' ||
-            chars[i] == 'e' || chars[i] == 'E' || chars[i] == '+' ||
-            chars[i] == '-' || chars[i] == '_') {
+              (
+                chars[i].is_numeric() ||
+                chars[i] == '.' ||
+                chars[i] == 'e' ||
+                chars[i] == 'E' ||
+                chars[i] == '+' ||
+                chars[i] == '-' ||
+                chars[i] == '_'
+              ) {
           // '+'/'-' belong to the literal only as an exponent sign
           // (prev consumed char is 'e'/'E'); otherwise they are the
           // binary operator (`1-2`, `1-x` must not be swallowed).
-          if (chars[i] == '+' || chars[i] == '-') && i > start &&
-            chars[i - 1] != 'e' && chars[i - 1] != 'E' {
+          if (chars[i] == '+' || chars[i] == '-') &&
+            i > start &&
+            chars[i - 1] != 'e' &&
+            chars[i - 1] != 'E' {
             break
           }
           // stop '.' when it's really ".." range or member access on int literal
-          if chars[i] == '.' && i + 1 < chars.length() &&
+          if chars[i] == '.' &&
+            i + 1 < chars.length() &&
             (chars[i + 1] == '.' || chars[i + 1].is_ascii_alphabetic()) {
             break
           }
@@ -207,8 +224,12 @@ fn tokenize(src : String) -> Array[Token] {
       // One optional directly-adjacent suffix (`42U`, `1.5f`); the
       // hex loop above already consumes alphabetic suffixes.
       if i < chars.length() &&
-        (chars[i] == 'u' || chars[i] == 'U' || chars[i] == 'f' ||
-          chars[i] == 'F') {
+        (
+          chars[i] == 'u' ||
+          chars[i] == 'U' ||
+          chars[i] == 'f' ||
+          chars[i] == 'F'
+        ) {
         i += 1
       }
       let b = StringBuilder()
@@ -268,7 +289,10 @@ fn tokenize(src : String) -> Array[Token] {
     } else {
       ""
     }
-    if ["..", "==", "!=", "<=", ">=", "&&", "||", "??", "+=", "-=", "*=", "/=", "%=", "++", "--", "->", "=>", "<<", ">>", "&=", "|=", "^="].contains(two) {
+    if [
+        "..", "==", "!=", "<=", ">=", "&&", "||", "??", "+=", "-=", "*=", "/=", "%=",
+        "++", "--", "->", "=>", "<<", ">>", "&=", "|=", "^=",
+      ].contains(two) {
       toks.push({ tok: Sym(two), line, })
       i += 2
       continue
@@ -385,6 +409,7 @@ struct ParamAttrJ {
   interpolate : String?
 }
 
+///|
 fn merge_param_attr(base : ParamAttrJ, over : ParamAttrJ) -> ParamAttrJ {
   let loc = match over.location {
     Some(v) => Some(v)
@@ -401,6 +426,7 @@ fn merge_param_attr(base : ParamAttrJ, over : ParamAttrJ) -> ParamAttrJ {
   { location: loc, builtin: bi, interpolate: ip, }
 }
 
+///|
 fn valid_location_text(s : String) -> Bool {
   if s.is_empty() {
     return false
@@ -493,6 +519,7 @@ enum StmtJ {
   SkipJ
 }
 
+///|
 fn wgsl_type_of(mbt_type : String) -> String {
   if mbt_type.has_prefix("ArrayOf(") && mbt_type.has_suffix(")") {
     let chars : Array[Char] = mbt_type.iter().collect()
@@ -546,6 +573,7 @@ fn wgsl_type_of(mbt_type : String) -> String {
   }
 }
 
+///|
 fn Parser::parse_type(self : Parser) -> String {
   let base = self.expect_ident()
   if self.eat_sym("[") {
@@ -556,6 +584,7 @@ fn Parser::parse_type(self : Parser) -> String {
   base
 }
 
+///|
 fn Parser::parse_block(self : Parser) -> Array[StmtJ] {
   self.expect_sym("{")
   let stmts : Array[StmtJ] = []
@@ -614,13 +643,18 @@ fn Parser::parse_nested_fn(self : Parser) -> StmtJ {
   self.expect_sym(")")
   let ret = if self.eat_sym("->") {
     let rt = self.parse_type()
-    if rt == "Unit" { None } else { Some(wgsl_type_of(rt)) }
+    if rt == "Unit" {
+      None
+    } else {
+      Some(wgsl_type_of(rt))
+    }
   } else {
     None
   }
   if !self.at_sym("{") {
     abort(
-      "gen_typegpu: nested fn '" + name +
+      "gen_typegpu: nested fn '" +
+      name +
       "' without a body at line \{start_line} is not supported",
     )
   }
@@ -651,6 +685,7 @@ fn Parser::parse_nested_fn(self : Parser) -> StmtJ {
   SkipJ
 }
 
+///|
 fn Parser::parse_stmt(self : Parser) -> StmtJ {
   if self.at_ident("fn") {
     return self.parse_nested_fn()
@@ -746,7 +781,9 @@ fn Parser::parse_stmt(self : Parser) -> StmtJ {
   } else {
     let target = self.parse_expr(0)
     match self.peek() {
-      Sym(op) if ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].contains(op) => {
+      Sym(op) if [
+          "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+        ].contains(op) => {
         ignore(self.next())
         let value = self.parse_expr(0)
         AssignJ(target, op, value)
@@ -760,6 +797,7 @@ fn Parser::parse_stmt(self : Parser) -> StmtJ {
   }
 }
 
+///|
 fn Parser::parse_expr(self : Parser, min_prec : Int32) -> ExprJ {
   let mut lhs = self.parse_unary()
   for ;; {
@@ -797,15 +835,12 @@ fn Parser::parse_expr(self : Parser, min_prec : Int32) -> ExprJ {
     }
     ignore(self.next())
     let rhs = self.parse_expr(prec + 1)
-    lhs = if is_log {
-      LogJ(op_text, lhs, rhs)
-    } else {
-      BinJ(op_text, lhs, rhs)
-    }
+    lhs = if is_log { LogJ(op_text, lhs, rhs) } else { BinJ(op_text, lhs, rhs) }
   }
   lhs
 }
 
+///|
 fn Parser::parse_unary(self : Parser) -> ExprJ {
   match self.peek() {
     Sym(op) if ["-", "!", "~", "+"].contains(op) => {
@@ -816,6 +851,7 @@ fn Parser::parse_unary(self : Parser) -> ExprJ {
   }
 }
 
+///|
 fn Parser::parse_postfix(self : Parser) -> ExprJ {
   let mut expr = self.parse_primary()
   for ;; {
@@ -853,6 +889,7 @@ fn Parser::parse_postfix(self : Parser) -> ExprJ {
   expr
 }
 
+///|
 fn Parser::parse_primary(self : Parser) -> ExprJ {
   match self.next().tok {
     Num(text) => NumJ(text)
@@ -870,18 +907,23 @@ fn Parser::parse_primary(self : Parser) -> ExprJ {
           }
           ignore(self.next())
           let else_block = self.parse_block()
-          let pick = (stmts : Array[StmtJ]) =>
+          let pick = (stmts : Array[StmtJ]) => {
             match stmts {
               [ExprStmtJ(e)] => e
               [ReturnJ(Some(e))] => e
-              _ => abort("gen_typegpu: if-expr branches must be single expressions")
+              _ =>
+                abort(
+                  "gen_typegpu: if-expr branches must be single expressions",
+                )
             }
+          }
           TernaryJ(cond, pick(then_block), pick(else_block))
         }
         _ =>
           if is_upper_ident(name) && self.at_sym("{") {
             abort(
-              "gen_typegpu: named record construction `" + name +
+              "gen_typegpu: named record construction `" +
+              name +
               " { ... }` at line \{self.line()} is not supported; " +
               "use an object literal `{ field: value }` for entry " +
               "returns, or a plain constructor call (see docs/TSRS_PARITY.md)",
@@ -945,7 +987,8 @@ struct TopLet {
   storage_elem : String?
 }
 
-fn skip_item(self : Parser) -> Unit {
+///|
+fn Parser::skip_item(self : Parser) -> Unit {
   // Skip a single top-level item we don't model: consume tokens until
   // a balanced closing brace at depth 0 or a newline-free item end.
   let mut depth = 0
@@ -968,6 +1011,7 @@ fn skip_item(self : Parser) -> Unit {
   }
 }
 
+///|
 fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
   // Split doc-marked functions by scanning lines for `/// @gpu`
   // followed (eventually) by a fn item — instead of tokenizing the
@@ -976,7 +1020,13 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
   let marked_entries = marked_fn_entries(src)
   let ret_entries = ret_attr_entries(src)
   let toks = tokenize(src)
-  let parser = Parser::{ toks, pos: 0, hoisted: [], marked_entries, ret_entries, }
+  let parser = Parser::{
+    toks,
+    pos: 0,
+    hoisted: [],
+    marked_entries,
+    ret_entries,
+  }
   let fns : Array[MarkedFn] = []
   let lets : Array[TopLet] = []
   while parser.peek() != Eof {
@@ -1039,7 +1089,11 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
       parser.expect_sym(")")
       let ret = if parser.eat_sym("->") {
         let rt = parser.parse_type()
-        if rt == "Unit" { None } else { Some(wgsl_type_of(rt)) }
+        if rt == "Unit" {
+          None
+        } else {
+          Some(wgsl_type_of(rt))
+        }
       } else {
         None
       }
@@ -1304,6 +1358,7 @@ fn parse_compute_size(line : String) -> Array[Int32] {
 /// When several markers precede one item, a specific kind
 /// (vertex/fragment/compute) wins over plain `@gpu`; among specifics
 /// the later line wins.
+
 ///|
 /// Trimmed content after a leading `///` doc marker, or `None`
 /// when the line is not a doc comment line.
@@ -1387,12 +1442,13 @@ fn doc_marker_of(line : String) -> (Array[Int32], String)? {
   }
 }
 
+///|
 fn marked_fn_entries(src : String) -> Array[(Int32, Array[Int32], String)] {
   let lines : Array[String] = src.split("\n").map(v => v.to_string()).collect()
   let marked : Array[(Int32, Array[Int32], String)] = []
   for i in 0..<lines.length() {
     match doc_marker_of(lines[i]) {
-      Some((entry, kind)) => {
+      Some((entry, kind)) =>
         match anchor_target_line(lines, i + 1) {
           Some(target) => {
             let mut replaced = false
@@ -1415,7 +1471,6 @@ fn marked_fn_entries(src : String) -> Array[(Int32, Array[Int32], String)] {
               "is not attached to a fn/let item; ignoring",
             )
         }
-      }
       None => ()
     }
   }
@@ -1423,6 +1478,7 @@ fn marked_fn_entries(src : String) -> Array[(Int32, Array[Int32], String)] {
 }
 
 ///|
+
 ///|
 /// Inner text of the first `@ret(...)` in a doc line (parens
 /// nesting respected, so `@ret(builtin(position))` yields
@@ -1469,7 +1525,7 @@ fn ret_attr_entries(src : String) -> Array[(Int32, String)] {
       Some(content) =>
         if content.has_prefix("@ret(") {
           match parse_ret_inner(lines[i]) {
-            Some(inner) => {
+            Some(inner) =>
               match anchor_target_line(lines, i + 1) {
                 Some(target) => {
                   let mut exists = false
@@ -1484,7 +1540,6 @@ fn ret_attr_entries(src : String) -> Array[(Int32, String)] {
                 }
                 None => ()
               }
-            }
             None => ()
           }
         }
@@ -1494,10 +1549,8 @@ fn ret_attr_entries(src : String) -> Array[(Int32, String)] {
   out
 }
 
-fn ret_attr_at(
-  entries : Array[(Int32, String)],
-  line : Int32,
-) -> String? {
+///|
+fn ret_attr_at(entries : Array[(Int32, String)], line : Int32) -> String? {
   for (l, v) in entries {
     if l == line {
       return Some(v)
@@ -1506,6 +1559,7 @@ fn ret_attr_at(
   None
 }
 
+///|
 fn entry_at(
   entries : Array[(Int32, Array[Int32], String)],
   line : Int32,
@@ -1518,6 +1572,7 @@ fn entry_at(
   None
 }
 
+///|
 fn is_upper_ident(name : String) -> Bool {
   let cs : Array[Char] = name.iter().collect()
   cs.length() > 0 && cs[0] >= 'A' && cs[0] <= 'Z'
@@ -1537,6 +1592,7 @@ fn callee_name(e : ExprJ) -> String {
   }
 }
 
+///|
 fn expr_code(e : ExprJ) -> String {
   match e {
     NumJ(text) => "@TypeGpu.Expr::Num(\{esc_str(text)})"
@@ -1561,14 +1617,13 @@ fn expr_code(e : ExprJ) -> String {
     ArrayJ(elems) =>
       "@TypeGpu.Expr::ArrayLit([\{elems.map(e => expr_code(e)).join(", ")}])"
     ObjectJ(fields) => {
-      let field_strs = fields.map(f =>
-        "(\{esc_str(f.0)}, \{expr_code(f.1)})"
-      )
+      let field_strs = fields.map(f => "(\{esc_str(f.0)}, \{expr_code(f.1)})")
       "@TypeGpu.Expr::ObjectLit([\{field_strs.join(", ")}])"
     }
   }
 }
 
+///|
 fn bin_variant(op : String) -> String {
   match op {
     "+" => "Add"
@@ -1591,6 +1646,7 @@ fn bin_variant(op : String) -> String {
   }
 }
 
+///|
 fn log_variant(op : String) -> String {
   match op {
     "&&" => "And"
@@ -1600,6 +1656,7 @@ fn log_variant(op : String) -> String {
   }
 }
 
+///|
 fn un_variant(op : String) -> String {
   match op {
     "-" => "Neg"
@@ -1610,6 +1667,7 @@ fn un_variant(op : String) -> String {
   }
 }
 
+///|
 fn esc_str(s : String) -> String {
   let b = StringBuilder()
   b.write_char('"')
@@ -1627,6 +1685,7 @@ fn esc_str(s : String) -> String {
   b.to_string()
 }
 
+///|
 fn stmt_code(s : StmtJ) -> String {
   match s {
     LetJ(name, mutable, init) =>
@@ -1689,13 +1748,14 @@ fn dotted_chain(e : ExprJ) -> (String, String)? {
   }
 }
 
-fn collect_free(e : ExprJ, bound : Map[String, Bool], out : Map[String, Bool]) -> Unit {
+///|
+fn collect_free(
+  e : ExprJ,
+  bound : Map[String, Bool],
+  out : Map[String, Bool],
+) -> Unit {
   match e {
-    VarJ(name) => {
-      if !bound.contains(name) {
-        out[name] = true
-      }
-    }
+    VarJ(name) => if !bound.contains(name) { out[name] = true }
     BinJ(_, l, r) => {
       collect_free(l, bound, out)
       collect_free(r, bound, out)
@@ -1714,44 +1774,41 @@ fn collect_free(e : ExprJ, bound : Map[String, Bool], out : Map[String, Bool]) -
       collect_free(obj, bound, out)
       collect_free(idx, bound, out)
     }
-    MemberJ(obj, prop) => {
+    MemberJ(obj, prop) =>
       match dotted_chain(obj) {
-        Some((base, root)) => {
+        Some((base, root)) =>
           if !bound.contains(root) {
             out[base + "." + prop] = true
           }
-        }
         None => collect_free(obj, bound, out)
       }
-    }
     CallJ(callee, args) => {
       match dotted_chain(callee) {
-        Some((_, root)) => {
-          if !bound.contains(root) {
-            out[root] = true
-          }
-        }
+        Some((_, root)) => if !bound.contains(root) { out[root] = true }
         None => collect_free(callee, bound, out)
       }
       for a in args {
         collect_free(a, bound, out)
       }
     }
-    ArrayJ(elems) => {
+    ArrayJ(elems) =>
       for a in elems {
         collect_free(a, bound, out)
       }
-    }
-    ObjectJ(fields) => {
+    ObjectJ(fields) =>
       for (_, v) in fields {
         collect_free(v, bound, out)
       }
-    }
     _ => ()
   }
 }
 
-fn collect_free_stmt(s : StmtJ, bound : Map[String, Bool], out : Map[String, Bool]) -> Unit {
+///|
+fn collect_free_stmt(
+  s : StmtJ,
+  bound : Map[String, Bool],
+  out : Map[String, Bool],
+) -> Unit {
   match s {
     LetJ(name, _, init) => {
       collect_free(init, bound, out)
@@ -1818,6 +1875,7 @@ fn collect_free_stmt(s : StmtJ, bound : Map[String, Bool], out : Map[String, Boo
   }
 }
 
+///|
 /// Signed numeric literal text for a comptime-constant expression:
 /// a bare number or a negated number (`-1.5`, `-4`, `-0x10`).
 /// `_` separators / suffixes are stripped downstream by
@@ -1830,6 +1888,7 @@ fn const_num_literal(e : ExprJ) -> String? {
   }
 }
 
+///|
 fn head_comptime_code(name : String, lets : Array[TopLet]) -> String? {
   for l in lets {
     if l.name == name {
@@ -1857,30 +1916,30 @@ fn head_comptime_code(name : String, lets : Array[TopLet]) -> String? {
           match l.init {
             BoolJ(b) => return Some("@TypeGpu.External::Bool(\{b.to_string()})")
             CallJ(VarJ("vec4f"), args) if args.length() == 4 => {
-              let parts = args.map(a =>
+              let parts = args.map(a => {
                 match const_num_literal(a) {
                   Some(t) => t
                   None => abort("gen_typegpu: non-literal vec4f component")
                 }
-              )
+              })
               return Some("@TypeGpu.External::Vec4F(\{parts.join(", ")})")
             }
             CallJ(VarJ("vec2f"), args) if args.length() == 2 => {
-              let parts = args.map(a =>
+              let parts = args.map(a => {
                 match const_num_literal(a) {
                   Some(t) => t
                   None => abort("gen_typegpu: non-literal vec2f component")
                 }
-              )
+              })
               return Some("@TypeGpu.External::Vec2F(\{parts.join(", ")})")
             }
             CallJ(VarJ("vec3f"), args) if args.length() == 3 => {
-              let parts = args.map(a =>
+              let parts = args.map(a => {
                 match const_num_literal(a) {
                   Some(t) => t
                   None => abort("gen_typegpu: non-literal vec3f component")
                 }
-              )
+              })
               return Some("@TypeGpu.External::Vec3F(\{parts.join(", ")})")
             }
             _ => ()
@@ -1954,10 +2013,15 @@ fn parse_int64_literal(text : StringView) -> Int64? {
         0L
       }
     }
-    if ok.val { Some(v) } else { None }
+    if ok.val {
+      Some(v)
+    } else {
+      None
+    }
   }
 }
 
+///|
 fn external_of(name : String, lets : Array[TopLet]) -> String {
   match head_comptime_code(name, lets) {
     Some(code) => code
@@ -1965,6 +2029,7 @@ fn external_of(name : String, lets : Array[TopLet]) -> String {
   }
 }
 
+///|
 fn split_dotted(s : String) -> Array[String] {
   s.split(".").map(v => v.to_owned()).collect()
 }
@@ -1975,7 +2040,9 @@ fn head_vec_components(name : String, lets : Array[TopLet]) -> Array[Double]? {
   for l in lets {
     if l.name == name {
       match l.init {
-        CallJ(VarJ(fname), args) if fname == "vec2f" || fname == "vec3f" || fname == "vec4f" => {
+        CallJ(VarJ(fname), args) if fname == "vec2f" ||
+          fname == "vec3f" ||
+          fname == "vec4f" => {
           let comps : Array[Double] = []
           for a in args {
             match const_num_literal(a) {
@@ -2036,6 +2103,7 @@ fn project_vec_code(comps : Array[Double], seg : String) -> String? {
   }
 }
 
+///|
 fn storage_elem_of(name : String, lets : Array[TopLet]) -> String? {
   for l in lets {
     if l.name == name {
@@ -2045,6 +2113,7 @@ fn storage_elem_of(name : String, lets : Array[TopLet]) -> String? {
   None
 }
 
+///|
 fn param_attr_code(a : ParamAttrJ) -> String {
   let loc = match a.location {
     Some(n) => "Some(\{n})"
@@ -2064,10 +2133,12 @@ fn param_attr_code(a : ParamAttrJ) -> String {
   "{ location: \{loc}, builtin: \{bi}, interpolate: \{ip}, }"
 }
 
+///|
 fn param_attr_present_j(a : ParamAttrJ) -> Bool {
   a.location is Some(_) || a.builtin is Some(_) || a.interpolate is Some(_)
 }
 
+///|
 async fn emit_for_file(src_path : String, out_mbt : String) -> Unit {
   let src = @fs.read_text(src_path)
   let (fns, lets) = parse_file(src)
@@ -2112,7 +2183,9 @@ async fn emit_for_file(src_path : String, out_mbt : String) -> Unit {
       let skip = bound.contains(head) || is_storage
       if !skip {
         if segs.length() == 1 {
-          if key != "u32" && key != "i32" && key != "f32" &&
+          if key != "u32" &&
+            key != "i32" &&
+            key != "f32" &&
             !emitted_ext.contains(key) {
             ext_parts.push("\{esc_str(key)}: \{external_of(key, lets)}")
             emitted_ext[key] = true
@@ -2130,35 +2203,38 @@ async fn emit_for_file(src_path : String, out_mbt : String) -> Unit {
                     emitted_ext[key] = true
                   }
                   if !emitted_ext.contains(head) {
-                    ext_parts.push("\{esc_str(head)}: \{external_of(head, lets)}")
+                    ext_parts.push(
+                      "\{esc_str(head)}: \{external_of(head, lets)}",
+                    )
                     emitted_ext[head] = true
                   }
                 }
-                _ => {
+                _ =>
                   // Non-projectable member of a comptime head:
                   // fall back to head-name registration (as before).
                   if !emitted_ext.contains(head) {
-                    ext_parts.push("\{esc_str(head)}: \{external_of(head, lets)}")
+                    ext_parts.push(
+                      "\{esc_str(head)}: \{external_of(head, lets)}",
+                    )
                     emitted_ext[head] = true
                   }
-                }
               }
             None =>
               match head_comptime_code(head, lets) {
-                Some(_) => {
+                Some(_) =>
                   if !emitted_ext.contains(head) {
-                    ext_parts.push("\{esc_str(head)}: \{external_of(head, lets)}")
+                    ext_parts.push(
+                      "\{esc_str(head)}: \{external_of(head, lets)}",
+                    )
                     emitted_ext[head] = true
                   }
-                }
-                None => {
+                None =>
                   if !emitted_ext.contains(key) {
                     ext_parts.push(
                       "\{esc_str(key)}: @TypeGpu.External::FnRef(\{esc_str(key)})",
                     )
                     emitted_ext[key] = true
                   }
-                }
               }
           }
         }
@@ -2209,10 +2285,24 @@ async fn emit_for_file(src_path : String, out_mbt : String) -> Unit {
       "pub let \{stem_of(base_name(src_path))}_\{f.name}_gpu_fn : @TypeGpu.GpuFn = @TypeGpu.GpuFn::new(\{esc_str(f.name)}, params=[\{param_parts.join(", ")}], ret=\{ret_code}\{entry_part}, body=\{body_code}, externals={\{ext_parts.join(", ")}}\{storage_part}\{param_attrs_part}\{ret_attr_part})\n\n",
     )
   }
-  @fs.write_text(out_mbt, b.to_string())
-  eprintln("gen_typegpu: \{fns.length()} marked fn(s) from \{src_path} -> \{out_mbt}")
+  let next = b.to_string()
+  let force = @env.get_env_var("TYPEGPU_PREBUILD_FORCE") == Some("1")
+  let prev = if !force && @fs.exists(out_mbt) {
+    @fs.read_text(out_mbt) catch {
+      _ => ""
+    }
+  } else {
+    ""
+  }
+  if force || prev != next || !@fs.exists(out_mbt) {
+    @fs.write_text(out_mbt, next)
+    eprintln(
+      "gen_typegpu: \{fns.length()} marked fn(s) from \{src_path} -> \{out_mbt}",
+    )
+  }
 }
 
+///|
 async fn module_root() -> String {
   let mut dir = @env.current_dir().unwrap_or(".")
   for _ in 0..<12 {
@@ -2227,83 +2317,57 @@ async fn module_root() -> String {
   @env.current_dir().unwrap_or(".")
 }
 
+///|
 async fn main {
   let args = @env.args()
   let root = module_root()
   if args.length() > 1 {
     for i in 1..<args.length() {
       let path = args[i]
-      let base = {
-        let pcs : Array[Char] = path.iter().collect()
-        let seg = StringBuilder()
-        let mut start = 0
-        for pi in 0..<pcs.length() {
-          if pcs[pi] == '/' {
-            start = pi + 1
-          }
-        }
-        for pi in start..<pcs.length() {
-          seg.write_char(pcs[pi])
-        }
-        seg.to_string()
-      }
-      let mut dir = ""
-      {
-        let pcs2 : Array[Char] = path.iter().collect()
-        let mut last = 0
-        for pi in 0..<pcs2.length() {
-          if pcs2[pi] == '/' {
-            last = pi + 1
-          }
-        }
-        let seg2 = StringBuilder()
-        for pi in 0..<last {
-          seg2.write_char(pcs2[pi])
-        }
-        dir = seg2.to_string()
-      }
+      let base = base_name(path)
+      let dir = dir_prefix(path)
       let stem = stem_of(base)
       emit_for_file(path, dir + stem + ".gpu.mbt")
     }
   } else {
     let fixtures = root + "/TypeGpu/fixtures"
-    for name in @fs.readdir(fixtures) {
-      if name.has_suffix(".mbt") {
-        let stem = stem_of(name)
-        emit_for_file(
-          fixtures + "/" + name,
-          root + "/TypeGpu/fixtures_gen/" + stem + ".gpu.mbt",
-        )
+    if @fs.exists(fixtures) {
+      let names = @fs.readdir(fixtures)
+      names.sort()
+      for name in names {
+        if name.has_suffix(".mbt") {
+          let stem = stem_of(name)
+          emit_for_file(
+            fixtures + "/" + name,
+            root + "/TypeGpu/fixtures_gen/" + stem + ".gpu.mbt",
+          )
+        }
       }
     }
     println("{}")
   }
 }
 
+///|
 fn base_name(path : String) -> String {
-  let chars : Array[Char] = path.iter().collect()
-  let seg = StringBuilder()
-  let mut start = 0
-  for pi in 0..<chars.length() {
-    if chars[pi] == '/' {
-      start = pi + 1
-    }
+  match path.rev_find("/") {
+    Some(i) => path.clamped_view(start=i + 1, end=path.length()).to_owned()
+    None => path
   }
-  let mut i = start
-  while i < chars.length() {
-    seg.write_char(chars[i])
-    i += 1
-  }
-  seg.to_string()
 }
 
-fn stem_of(s : String) -> String {
-  let chars : Array[Char] = s.iter().collect()
-  let b = StringBuilder()
-  let mut i = 0
-  while i < chars.length() - 4 {
-    b.write_char(chars[i])
-    i += 1
+///|
+fn dir_prefix(path : String) -> String {
+  match path.rev_find("/") {
+    Some(i) => path.clamped_view(start=0, end=i + 1).to_owned()
+    None => ""
   }
-  b.to_string()
+}
+
+///|
+fn stem_of(s : String) -> String {
+  match s.strip_suffix(".mbt") {
+    Some(stem) => stem.to_owned()
+    None => s
+  }
 }

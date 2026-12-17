@@ -1,65 +1,52 @@
-# typegpu
+# typegpu (`mbt-typegpu`)
 
-`opraying/typegpu` (`native+js`) is a TypeGPU-equivalent shader authoring
-package for MoonBit: typed data schemas with WGSL layout/packing, a
-tinyest AST mirroring the TypeScript TypeGPU plugin's serialized form,
-WGSL lowering, and a `.mbtx` prebuild generator that rewrites marked
-(`/// @gpu`) MoonBit functions into registered `GpuFn` values.
-Parity targets are the TSRS `ts_ext_typegpu` cases in
-`~/Workspace/github/tsrs/crates/ts_ext_typegpu/cases`.
+Module `opraying/typegpu` (`supported_targets = "native+js"`): TypeGPU-style build-time shader authoring for MoonBit built on `opraying/webgpu`, providing typed data schemas (`Layout` layout/alignment/packing/serde), tinyest AST serialization, WGSL lowering (`Vertex`/`Fragment`/`Compute`, storage/uniform/texture bindings, struct returns), runtime declaration/pipeline helpers (`Root`, `NamedLayout`, `PipelineDesc`), CPU `simulate` interpreter, and the `scripts/prebuild.mbtx` prebuild generator.
 
 ## Layout
 
 | Path | Role |
 | --- | --- |
-| `TypeGpu/` | Core package: AST (`ast.mbt`), tinyest serialization (`tinyest.mbt`), WGSL lowering (`wgsl.mbt`), schemas/layout/packing (`schema.mbt`) |
-| `TypeGpu/fixtures/` | MoonBit translations of TSRS cases (generator inputs, marked `/// @gpu`; subset dialect documented in `scripts/prebuild.mbtx`) |
-| `TypeGpu/fixtures_gen/` | Generated registrations + snapshot tests; **generated files are checked in** — regenerate, never hand-edit |
-| `scripts/prebuild.mbtx` | Generator + prebuild hook (`--moonbit-unstable-prebuild`); no-args mode scans fixtures and prints `{}` JSON on stdout, diagnostics on stderr |
+| `TypeGpu/` | Hand-written core (`ast.mbt`, `tinyest.mbt`, `wgsl.mbt`, `schema.mbt`, `builtins.mbt`, `declare.mbt`, `pipeline.mbt`, `root.mbt`, `serial.mbt`, `simulate.mbt`, `common.mbt`) |
+| `TypeGpu/fixtures/` | Generator dialect inputs mirroring upstream TypeGPU/TSRS cases (`/// @gpu`, arrow lets, `$` deref; not compiled) |
+| `TypeGpu/fixtures_gen/` | Committed `*.gpu.mbt` registrations emitted by `scripts/prebuild.mbtx` + WGSL/tinyest/simulate snapshot tests |
+| `examples/` | Ported Holt and gpu-workbench shader bodies (`*.mbt` inputs, generated `*.gpu.mbt`, and host `support.mbt`) |
+| `GpuLiveTest/` | Native-only real-GPU validation (`wgpu-native`/Metal) comparing GPU compute/render outputs against `simulate` |
+| `scripts/` | `typegpu-build.sh`, `ci.sh`, `check-tree.sh`, `check-fmt.sh`, `check-mbt-idioms.mjs`, `pack-sdk.sh`, `test-sdk-consumer.sh`, `prebuild.mbtx` |
+| `BUILD.md`, `README.md` | Build/packaging cookbook and human introduction (`AGENTS.md` keeps only forced rules) |
 
 ## Invariants
 
-- **Tinyest parity first**: serialization kind codes and shapes follow
-  `theirs.ts` in the TSRS cases; changes to the encoding need a
-  corresponding case update rationale.
-- **Generated code is committed**: `fixtures_gen/` output is the
-  snapshot baseline; `scripts/ci.sh` fails if regeneration changes it.
-- **Core stays dependency-light**: `TypeGpu` depends only on
-  `opraying/webgpu` (IR + `ByteWriter`) and core; no platform surface
-  code (hosts live in consumers such as `opraying/cocos-app`).
-- **Single-process checking**: run `./scripts/ci.sh` once; do not loop
-  `moon check` per package and do not delete `_build` first.
-- **No machine-local paths** in tracked files (TSRS path in docs is the
-  workspace-relative `crates/ts_ext_typegpu` reference).
+- **Core target isolation & dependency lightness**: `TypeGpu/` and `examples/` are strictly `native+js` with zero raw `extern` FFI, depending only on `opraying/webgpu/WebGPU`; `GpuLiveTest/` is `native`-only via `opraying/webgpu/WebGPUNative`.
+- **Snapshot & tinyest parity**: `TypeGpu/fixtures_gen/*.gpu.mbt` and `examples/*.gpu.mbt` are generated outputs of `scripts/prebuild.mbtx` — regenerate instead of hand-editing; `./scripts/typegpu-build.sh generate --check` fails on stale snapshots.
+- **Single-process checking & loop bans**: Always run `./scripts/typegpu-build.sh check` (one `moon check --deny-warn` per target `native`/`js`). Never loop `for p in ...; moon check`, never delete `_build/` first, and never run `ci.sh` per file save.
+- **No machine-local paths or credentials**: Resolve tools via `PATH` and env vars (`MOON_HOME`, `MOON_WORK`, `API_BASELINE_DIR`); never hardcode `/Users/...` or host credentials.
 
 ## Forced Recipes
 
 | # | Situation | Command (from repo root) | Forbidden substitutes |
-| R1 | Regenerate fixtures | `moonx scripts/prebuild.mbtx` (or any `moon build`, prebuild runs it) | hand-editing `TypeGpu/fixtures_gen/*.gpu.mbt` |
-| R2 | Snapshot gate | `./scripts/ci.sh` | skipping the regeneration diff |
-| R3 | Tests | `moon test --target native TypeGpu TypeGpu/fixtures_gen` (+ `--target js`) | — |
+| --- | --- | --- | --- |
+| R1 | Inner loop: regenerate fixtures after edit | `./scripts/typegpu-build.sh generate TypeGpu --with-deps` then `check` | hand-editing `*.gpu.mbt`; `ci.sh` |
+| R2 | Regenerate / verify all `*.gpu.mbt` snapshots | `./scripts/typegpu-build.sh generate --check` | deleting caches first |
+| R3 | Whole-module 0-warning check (`native` + `js`) | `./scripts/typegpu-build.sh check` | `for p in ...; moon check` |
+| R4 | Unit + live GPU tests (`native` + `js`) | `./scripts/typegpu-build.sh test` | skipping `js` or `GpuLiveTest` |
+| R5 | Tree, idiom, fmt & packaging invariants | `./scripts/check-tree.sh` and `./scripts/typegpu-build.sh publish-check` | skipping `--check` |
+| R6 | Full CI gate (**once** at end) | `./scripts/ci.sh` | running `ci.sh` per save |
+| R7 | Consumer SDK tarball & standalone smoke | `./scripts/typegpu-build.sh pack --check` and `./scripts/test-sdk-consumer.sh` | packing without `--check` |
+| R14 | Force rewrite all generated `.gpu.mbt` files | `./scripts/typegpu-build.sh generate --force` | `rm -rf _build` / `_cache` |
+| R15 | Standalone shader file prebuild | `moonx scripts/prebuild.mbtx <file.mbt>` | manual boilerplate registration |
 
 ## Guardrails
 
-- **Write-if-changed**: regeneration must be idempotent; if output
-  differs, review the diff as a deliberate snapshot change.
-- **Subset honesty**: generator/lowering limitations (control-flow
-  subset, family-blind rasterization hooks, runtime-sized array
-  params) are documented in `README.md`; do not silently widen claims.
+- **Write-if-changed**: `scripts/prebuild.mbtx` only writes `<stem>.gpu.mbt` when bytes differ (unless `TYPEGPU_PREBUILD_FORCE=1`), keeping warm incremental `moon check` intact; `.moonignore` keeps `scripts/prebuild.mbtx` in packaged archives while excluding dev scripts/fixtures.
+- **Formatting exclusions**: `scripts/check-fmt.sh` formats all hand-written compiled sources (`TypeGpu/`, `GpuLiveTest/`, `examples/support.mbt`, `scripts/prebuild.mbtx`) while skipping generator dialect inputs (`TypeGpu/fixtures/`, shader `examples/*.mbt`) and single-line `*.gpu.mbt`.
+- **Regression check**: After editing build/CI scripts or generators, run `../../mbt-platforms/verify-script-ux.sh` and `../../mbt-platforms/bench-platforms.py --only typegpu` (or `benchmarks/run-bench.py` for `TypeGpuBench`).
 
 ## Workspace & Temporary Files
 
-- **Shared workspace**: attach via `mbt-workspace` or a consumer's
-  `moon.work` member (e.g. `cocos-app` vendors it under
-  `../../../github/mbt-typegpu`); registry pins live in `moon.mod`.
-  Never commit `_build/` or `.mooncakes/`.
-- **Temp files (`scratchpad/`)**: probes and logs go to the consumer
-  workspace's `scratchpad/`, never `/tmp`.
+- **Shared workspace**: Build/test via `source "$HOME/.cache/mbt/workspaces/core/env.sh"` (or an isolated `mbt-workspace ws init` dir); never leave tracked `_build/`, `.mooncakes/`, or `moon.work` in the repo.
+- **Temp files (`scratchpad/`)**: Put all agent temp files, logs, probes, and consumer smoke workspaces in `scratchpad/` (gitignored & `.moonignore`d) — never `/tmp`, `$TMPDIR`, or `$HOME`. Never commit or import it.
 
 ## Development & Release Workflow
 
-- **Daily loop**: edit `TypeGpu/` core or fixtures → `moonx
-  scripts/prebuild.mbtx` → `moon test --target native TypeGpu
-  TypeGpu/fixtures_gen` → `./scripts/ci.sh` once → commit.
-- **Releases**: milestones are automated by `../mbt-workspace`; never
-  bump versions or `moon publish` by hand in this repo.
+- **Daily loop**: Load workspace env → edit `TypeGpu/` or fixtures → `./scripts/typegpu-build.sh generate` → `./scripts/typegpu-build.sh fmt` → `moon info` (`pkg.generated.mbti`) → `./scripts/typegpu-build.sh check` & `test` → `./scripts/ci.sh` once → commit with Conventional Commits (`feat:`, `fix:`, `feat!:` for breaking public API changes).
+- **No manual versioning**: Never bump `moon.mod` `version`, tag `v*`, or run `moon publish` manually; releases and package audits run in `../mbt-workspace`.
