@@ -44,3 +44,4 @@
 *.yml
 *.yaml
 *.supp
+/lefthook.yml
