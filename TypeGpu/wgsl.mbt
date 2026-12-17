@@ -2294,7 +2294,35 @@ fn lower_expr_typed(env : Env, expr : Expr) -> (String, WgslType) {
           ArrayOf(elem_ty),
         )
       }
-    ObjectLit(fields) =>
+    ObjectLit(fields) => {
+      if env.ret_struct is Some(sn) &&
+        env.ret_fields.length() > 0 &&
+        fields.length() == env.ret_fields.length() {
+        let vals : Array[String] = []
+        let st_fields : Array[(String, WgslType)] = []
+        let mut all_found = true
+        for rf in env.ret_fields {
+          let mut found : String? = None
+          for (fname, fexpr) in fields {
+            if fname == rf.name {
+              found = Some(lower_expr(env, fexpr))
+            }
+          }
+          match found {
+            Some(t) => {
+              vals.push(t)
+              st_fields.push((rf.name, rf.ty))
+            }
+            None => {
+              all_found = false
+              break
+            }
+          }
+        }
+        if all_found {
+          return ("\{sn}(\{vals.join(", ")})", Struct(sn, st_fields))
+        }
+      }
       match fields {
         [(_, e)] => lower_expr_typed(env, e)
         [_, _, _, _, ..] => {
@@ -2329,6 +2357,7 @@ fn lower_expr_typed(env : Env, expr : Expr) -> (String, WgslType) {
         }
         _ => ("vec2f()", Vec4f)
       }
+    }
   }
 }
 

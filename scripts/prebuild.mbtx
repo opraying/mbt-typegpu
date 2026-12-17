@@ -7,22 +7,23 @@ import {
 ----
 
 ///|
-/// TypeGPU prebuild generator (`moon.mod` `--moonbit-unstable-prebuild`).
+/// TypeGPU prebuild generator (`moon.mod` `--moonbit-unstable-prebuild`) — v2.
 ///
-/// Scans `TypeGpu/fixtures/*.mbt` for functions marked with a
-/// `/// @gpu` doc line (or `/// @compute(x, y, z)` for compute
-/// entries, `/// @vertex` / `/// @fragment` for those entry kinds;
-/// top-level arrow lets `(a : T) => { ... }` marked the same way
-/// register under their binding name; `StorageArray[T]` lets referenced by a marked
-/// fn become storage-buffer externals), parses the MoonBit subset, and emits
-/// `TypeGpu/fixtures_gen/<base>.gpu.mbt` registration files
-/// (`@TypeGpu.GpuFn` values with tinyest ASTs). WGSL snapshots are
-/// asserted by the MoonBit test harness over these registrations,
-/// so no `.wgsl` sidecars are emitted. Run standalone with explicit files:
-/// `moonx scripts/prebuild.mbtx <file.mbt>...`
-/// (outputs are then written next to each input as `<base>.gpu.mbt`).
+/// Scans `TypeGpu/fixtures/*.mbt` (in `opraying/typegpu`) or consumer module
+/// sources (`--scan <dir>` or zero-arg consumer scan) for functions marked
+/// with `/// @gpu`, `/// @compute(x, y, z)`, `/// @vertex`, or `/// @fragment`
+/// (as well as arrow lets and `StorageArray`/`UniformVar`/`WorkgroupVar`
+/// declarations), and emits `<dir>/<stem>.gpu.mbt` registrations:
+/// - Consumer-generic ancestor `moon.mod` root discovery and `--scan <dir>`
+/// - `@Prelude.` qualifier stripping (non-Prelude `@Pkg.` names rejected)
+/// - `struct` registry, `Foo::{ ... }` struct literals, vertex `ret_fields`
+/// - `while` loops, multi-line calls, chained method calls (`x.abs().ceil()`)
+/// - `@group(1)` `UniformVar[T]` bindings, `WorkgroupVar[T]` module_vars,
+///   and `workgroup_barrier`/`storage_barrier` -> WGSL barrier renames.
 ///
-/// Prebuild mode (no args) prints exactly one JSON object on stdout.
+/// Run standalone: `moonx scripts/prebuild.mbtx <file.mbt>...` or
+/// `moonx scripts/prebuild.mbtx --scan <dir>`.
+/// Prebuild mode (no args) prints `{}` on stdout.
 
 ///|
 #derive(Eq, Debug)
@@ -30,6 +31,8 @@ enum Tok {
   Ident(String)
   Num(String)
   Str(String)
+  CharTok(String)
+  PkgPrefix(String)
   Sym(String)
   // `@location(...)` / `@builtin(...)` / `@interpolate(...)` found
   // in a `//` (non-doc) trailing comment: kind name + trimmed inner
@@ -169,6 +172,37 @@ fn tokenize(src : String) -> Array[Token] {
       }
       continue
     }
+    if c == '#' {
+      while i < chars.length() && chars[i] != '\n' {
+        i += 1
+      }
+      continue
+    }
+    if c == '@' {
+      if starts_at(chars, i, "@Prelude.") {
+        i += 9
+        continue
+      }
+      if i + 1 < chars.length() && is_ident_start(chars[i + 1]) {
+        let start = i + 1
+        let mut end = start
+        while end < chars.length() && is_ident_char(chars[end]) {
+          end += 1
+        }
+        if end < chars.length() && chars[end] == '.' {
+          let pkg_b = StringBuilder()
+          for j in start..<end {
+            pkg_b.write_char(chars[j])
+          }
+          i = end + 1
+          toks.push({ tok: PkgPrefix(pkg_b.to_string()), line, })
+          continue
+        }
+      }
+      abort(
+        "gen_typegpu: only `@Prelude.`-qualified names are supported in shader sources (line \{line})",
+      )
+    }
     if is_ident_start(c) {
       let start = i
       while i < chars.length() && is_ident_char(chars[i]) {
@@ -240,6 +274,31 @@ fn tokenize(src : String) -> Array[Token] {
         b.write_char(chars[j])
       }
       toks.push({ tok: Num(b.to_string()), line, })
+      continue
+    }
+    if c == '\'' {
+      let ch_line = line
+      i += 1
+      let b = StringBuilder()
+      while i < chars.length() && chars[i] != '\'' {
+        if chars[i] == '\n' {
+          abort("gen_typegpu: unterminated char literal at line \{ch_line}")
+        }
+        if chars[i] == '\\' && i + 1 < chars.length() {
+          b.write_char(chars[i])
+          i += 1
+          b.write_char(chars[i])
+          i += 1
+        } else {
+          b.write_char(chars[i])
+          i += 1
+        }
+      }
+      if i >= chars.length() {
+        abort("gen_typegpu: unterminated char literal at line \{ch_line}")
+      }
+      i += 1
+      toks.push({ tok: CharTok(b.to_string()), line: ch_line, })
       continue
     }
     if c == '"' {
@@ -340,6 +399,15 @@ struct Parser {
 }
 
 ///|
+fn Parser::tok_at(self : Parser, offset : Int32) -> Tok {
+  if self.pos + offset < self.toks.length() {
+    self.toks[self.pos + offset].tok
+  } else {
+    Eof
+  }
+}
+
+///|
 fn Parser::skip_attr_toks(self : Parser) -> Unit {
   while self.pos < self.toks.length() - 1 {
     match self.toks[self.pos].tok {
@@ -424,6 +492,208 @@ struct MarkedFn {
   param_attrs : Array[ParamAttrJ]
   // Inner text of a `/// @ret(...)` doc line, e.g. `"location(0)"`.
   ret_attr : String?
+  // Vertex struct return fields (name, wgsl type code, attr).
+  ret_fields : Array[(String, String, ParamAttrJ)]
+}
+
+///|
+struct StructDefJ {
+  name : String
+  fields : Array[(String, String, ParamAttrJ)]
+}
+
+///|
+let current_structs : Map[String, StructDefJ] = Map([])
+
+///|
+fn struct_has_attrs(sd : StructDefJ) -> Bool {
+  for f in sd.fields {
+    if param_attr_present_j(f.2) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn strip_prelude_prefix(s : String) -> String {
+  if !s.contains("@Prelude.") {
+    return s
+  }
+  let out = StringBuilder()
+  let chars : Array[Char] = s.iter().collect()
+  let mut i = 0
+  while i < chars.length() {
+    if starts_at(chars, i, "@Prelude.") {
+      i += 9
+    } else {
+      out.write_char(chars[i])
+      i += 1
+    }
+  }
+  out.to_string()
+}
+
+///|
+fn attr_from_comment(comment : String, line : Int32) -> ParamAttrJ {
+  if comment.is_empty() {
+    return { location: None, builtin: None, interpolate: None, }
+  }
+  let mut loc : String? = None
+  let mut bi : String? = None
+  let mut ip : String? = None
+  for tok in parse_attr_comment(comment, line) {
+    match tok.tok {
+      AttrTok(kind, inner) =>
+        if kind == "location" {
+          if !valid_location_text(inner) {
+            abort(
+              "gen_typegpu: @location(\{inner}) is not an integer at line \{line}",
+            )
+          }
+          loc = Some(inner)
+        } else if kind == "builtin" {
+          bi = Some(inner)
+        } else if kind == "interpolate" {
+          ip = Some(inner)
+        }
+      _ => ()
+    }
+  }
+  { location: loc, builtin: bi, interpolate: ip, }
+}
+
+///|
+fn extract_struct_name(header_trimmed : String) -> String? {
+  let mut rest = header_trimmed
+  for prefix in ["pub(all) ", "pub(open) ", "pub ", "priv "] {
+    if rest.has_prefix(prefix) {
+      rest = rest.clamped_view(start=prefix.length()).trim().to_owned()
+      break
+    }
+  }
+  if !rest.has_prefix("struct ") || !rest.contains("{") {
+    return None
+  }
+  let after = rest.clamped_view(start=7).trim().to_owned()
+  let name_buf = StringBuilder()
+  for c in after {
+    if is_ident_char(c) {
+      name_buf.write_char(c)
+    } else {
+      break
+    }
+  }
+  let name = name_buf.to_string()
+  if name.is_empty() {
+    None
+  } else {
+    Some(name)
+  }
+}
+
+///|
+fn push_struct_field(
+  fields : Array[(String, String, ParamAttrJ)],
+  code_part : String,
+  comment_part : String,
+  line_num : Int32,
+) -> Unit {
+  let attr = attr_from_comment(comment_part, line_num)
+  let mut code = strip_prelude_prefix(code_part.trim().to_owned())
+  for prefix in ["pub(all) ", "pub(open) ", "pub ", "priv "] {
+    if code.has_prefix(prefix) {
+      code = code.clamped_view(start=prefix.length()).trim().to_owned()
+      break
+    }
+  }
+  if code.has_prefix("mut ") {
+    code = code.clamped_view(start=4).trim().to_owned()
+  }
+  while code.has_suffix(",") || code.has_suffix(";") {
+    code = code.clamped_view(start=0, end=code.length() - 1).trim().to_owned()
+  }
+  match code.find(":") {
+    Some(ci) => {
+      let fname = code.clamped_view(start=0, end=ci).trim().to_owned()
+      let mut fty = code.clamped_view(start=ci + 1).trim().to_owned()
+      if fty.has_prefix("Array[") && fty.has_suffix("]") {
+        let inner = fty
+          .clamped_view(start=6, end=fty.length() - 1)
+          .trim()
+          .to_owned()
+        fty = "ArrayOf(" + inner + ")"
+      }
+      if !fname.is_empty() && !fty.is_empty() {
+        fields.push((fname, fty, attr))
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+fn scan_structs(src : String) -> Unit {
+  let lines : Array[String] = src.split("\n").map(v => v.to_owned()).collect()
+  let mut in_struct = false
+  let mut sname = ""
+  let mut fields : Array[(String, String, ParamAttrJ)] = []
+  for idx in 0..<lines.length() {
+    let line_num = idx + 1
+    let raw = lines[idx]
+    let trimmed = raw.trim().to_owned()
+    if !in_struct {
+      match extract_struct_name(trimmed) {
+        Some(n) => {
+          sname = n
+          fields = []
+          match raw.find("{") {
+            Some(bi) => {
+              let after = raw.clamped_view(start=bi + 1).trim().to_owned()
+              match after.find("}") {
+                Some(close_i) => {
+                  let inline_body = after
+                    .clamped_view(start=0, end=close_i)
+                    .trim()
+                    .to_owned()
+                  if !inline_body.is_empty() {
+                    for part in inline_body.split(";") {
+                      let p = part.trim().to_owned()
+                      if !p.is_empty() {
+                        push_struct_field(fields, p, "", line_num)
+                      }
+                    }
+                  }
+                  current_structs[sname] = { name: sname, fields, }
+                }
+                None => in_struct = true
+              }
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+      continue
+    }
+    if trimmed.has_prefix("}") {
+      current_structs[sname] = { name: sname, fields, }
+      in_struct = false
+      continue
+    }
+    if trimmed.is_empty() || trimmed.has_prefix("//") {
+      continue
+    }
+    let (code_part, comment_part) = match raw.find("//") {
+      Some(ci) =>
+        (
+          raw.clamped_view(start=0, end=ci).to_owned(),
+          raw.clamped_view(start=ci).to_owned(),
+        )
+      None => (raw, "")
+    }
+    push_struct_field(fields, code_part, comment_part, line_num)
+  }
 }
 
 ///|
@@ -523,6 +793,7 @@ enum ExprJ {
   CallJ(ExprJ, Array[ExprJ])
   ArrayJ(Array[ExprJ])
   ObjectJ(Array[(String, ExprJ)])
+  StructLitJ(String, Array[(String, ExprJ)])
 }
 
 ///|
@@ -534,6 +805,7 @@ enum StmtJ {
   IfJ(ExprJ, Array[StmtJ], Array[StmtJ]?)
   ForJ(StmtJ, ExprJ, StmtJ, Array[StmtJ])
   ForOfJ(String, Bool, ExprJ, Array[StmtJ])
+  WhileJ(ExprJ, Array[StmtJ])
   BreakJ
   ContinueJ
   SwitchJ(ExprJ, Array[(ExprJ?, Array[StmtJ])])
@@ -545,6 +817,14 @@ enum StmtJ {
 
 ///|
 fn wgsl_type_of(mbt_type : String) -> String {
+  wgsl_type_of_depth(mbt_type, 0)
+}
+
+///|
+fn wgsl_type_of_depth(mbt_type : String, depth : Int32) -> String {
+  if depth > 16 {
+    abort("gen_typegpu: recursive struct type \{mbt_type}")
+  }
   if mbt_type.has_prefix("ArrayOf(") && mbt_type.has_suffix(")") {
     let chars : Array[Char] = mbt_type.iter().collect()
     let inner = StringBuilder()
@@ -553,7 +833,9 @@ fn wgsl_type_of(mbt_type : String) -> String {
       inner.write_char(chars[i])
       i += 1
     }
-    return "@TypeGpu.WgslType::ArrayOf(" + wgsl_type_of(inner.to_string()) + ")"
+    return "@TypeGpu.WgslType::ArrayOf(" +
+      wgsl_type_of_depth(inner.to_string(), depth + 1) +
+      ")"
   }
   match mbt_type {
     "Float" | "Double" => "@TypeGpu.WgslType::F32"
@@ -590,11 +872,23 @@ fn wgsl_type_of(mbt_type : String) -> String {
     "TextureCube" => "@TypeGpu.WgslType::TextureCube"
     "TextureDepth2d" => "@TypeGpu.WgslType::TextureDepth2d"
     "TextureMultisampled2d" => "@TypeGpu.WgslType::TextureMultisampled2d"
-    "SamplerT" => "@TypeGpu.WgslType::SamplerT"
+    "SamplerT" | "Sampler" => "@TypeGpu.WgslType::SamplerT"
     "ComparisonSamplerT" => "@TypeGpu.WgslType::ComparisonSamplerT"
     "Array[Float]" => "@TypeGpu.WgslType::ArrayOf(@TypeGpu.WgslType::F32)"
     "Array[Int]" => "@TypeGpu.WgslType::ArrayOf(@TypeGpu.WgslType::I32)"
-    _ => abort("gen_typegpu: unsupported param type \{mbt_type}")
+    _ =>
+      match current_structs.get(mbt_type) {
+        Some(sd) => {
+          let fstrs : Array[String] = Array(capacity=sd.fields.length())
+          for fl in sd.fields {
+            fstrs.push(
+              "(\{esc_str(fl.0)}, \{wgsl_type_of_depth(fl.1, depth + 1)})",
+            )
+          }
+          "@TypeGpu.WgslType::Struct(\{esc_str(sd.name)}, [\{fstrs.join(", ")}])"
+        }
+        None => abort("gen_typegpu: unsupported param type \{mbt_type}")
+      }
   }
 }
 
@@ -718,6 +1012,7 @@ fn Parser::parse_nested_fn(self : Parser) -> StmtJ {
         entry_kind: e.1,
         param_attrs,
         ret_attr,
+        ret_fields: [],
       })
     }
     None => ()
@@ -793,6 +1088,11 @@ fn Parser::parse_stmt(self : Parser) -> StmtJ {
       let body = self.parse_block()
       ForOfJ(var_name, false, first, body)
     }
+  } else if self.at_ident("while") {
+    ignore(self.next())
+    let cond = self.parse_expr(0)
+    let body = self.parse_block()
+    WhileJ(cond, body)
   } else if self.at_ident("break") {
     ignore(self.next())
     BreakJ
@@ -974,7 +1274,92 @@ fn Parser::parse_primary(self : Parser) -> ExprJ {
           TernaryJ(cond, pick(then_block), pick(else_block))
         }
         _ =>
-          if is_upper_ident(name) && self.at_sym("{") {
+          if is_upper_ident(name) &&
+            self.tok_at(0) == Sym(":") &&
+            self.tok_at(1) == Sym(":") &&
+            self.tok_at(2) == Sym("{") {
+            ignore(self.next())
+            ignore(self.next())
+            ignore(self.next())
+            let fields : Array[(String, ExprJ)] = []
+            if !self.at_sym("}") {
+              for ;; {
+                self.skip_attr_toks()
+                if self.at_sym("}") {
+                  break
+                }
+                let fname = self.expect_ident()
+                let fval = if self.eat_sym(":") {
+                  self.parse_expr(0)
+                } else {
+                  VarJ(fname)
+                }
+                fields.push((fname, fval))
+                if !self.eat_sym(",") {
+                  break
+                }
+              }
+            }
+            self.expect_sym("}")
+            StructLitJ(name, fields)
+          } else if is_upper_ident(name) &&
+            self.tok_at(0) == Sym(":") &&
+            self.tok_at(1) == Sym(":") &&
+            self.tok_at(2) == Ident("identity") &&
+            self.tok_at(3) == Sym("(") &&
+            self.tok_at(4) == Sym(")") &&
+            (
+              name == "Mat2f" ||
+              name == "Mat2x2f" ||
+              name == "Mat3f" ||
+              name == "Mat3x3f" ||
+              name == "Mat4f" ||
+              name == "Mat4x4f"
+            ) {
+            for _ in 0..<5 {
+              ignore(self.next())
+            }
+            match name {
+              "Mat2f" | "Mat2x2f" =>
+                CallJ(VarJ("mat2x2f"), [
+                  CallJ(VarJ("vec2f"), [NumJ("1.0"), NumJ("0.0")]),
+                  CallJ(VarJ("vec2f"), [NumJ("0.0"), NumJ("1.0")]),
+                ])
+              "Mat3f" | "Mat3x3f" =>
+                CallJ(VarJ("mat3x3f"), [
+                  CallJ(VarJ("vec3f"), [NumJ("1.0"), NumJ("0.0"), NumJ("0.0")]),
+                  CallJ(VarJ("vec3f"), [NumJ("0.0"), NumJ("1.0"), NumJ("0.0")]),
+                  CallJ(VarJ("vec3f"), [NumJ("0.0"), NumJ("0.0"), NumJ("1.0")]),
+                ])
+              _ =>
+                CallJ(VarJ("mat4x4f"), [
+                  CallJ(VarJ("vec4f"), [
+                    NumJ("1.0"),
+                    NumJ("0.0"),
+                    NumJ("0.0"),
+                    NumJ("0.0"),
+                  ]),
+                  CallJ(VarJ("vec4f"), [
+                    NumJ("0.0"),
+                    NumJ("1.0"),
+                    NumJ("0.0"),
+                    NumJ("0.0"),
+                  ]),
+                  CallJ(VarJ("vec4f"), [
+                    NumJ("0.0"),
+                    NumJ("0.0"),
+                    NumJ("1.0"),
+                    NumJ("0.0"),
+                  ]),
+                  CallJ(VarJ("vec4f"), [
+                    NumJ("0.0"),
+                    NumJ("0.0"),
+                    NumJ("0.0"),
+                    NumJ("1.0"),
+                  ]),
+                ])
+            }
+          } else if is_upper_ident(name) && self.at_sym("{") {
             abort(
               "gen_typegpu: named record construction `" +
               name +
@@ -1031,6 +1416,14 @@ fn Parser::parse_primary(self : Parser) -> ExprJ {
       self.expect_sym("}")
       ObjectJ(fields)
     }
+    PkgPrefix(pkg) =>
+      abort(
+        "gen_typegpu: only `@Prelude.`-qualified names are supported in shader sources (@\{pkg} at line \{self.line()})",
+      )
+    CharTok(_) =>
+      abort(
+        "gen_typegpu: char literals are not supported in shader sources (line \{self.line()})",
+      )
     _ => abort("gen_typegpu: unexpected token at line \{self.line()}")
   }
 }
@@ -1044,6 +1437,56 @@ struct TopLet {
   // annotation is intercepted before parse_type() can fold the
   // `StorageArray[T]` spelling into a plain ArrayOf(T) type text.
   storage_elem : String?
+  // WGSL type code when annotated `WorkgroupVar[T]`.
+  workgroup_ty : String?
+  // WGSL type code when annotated `UniformVar[T]`.
+  uniform_ty : String?
+}
+
+///|
+fn Parser::skip_let_init(self : Parser) -> Unit {
+  let mut paren = 0
+  let mut bracket = 0
+  let mut brace = 0
+  let mut last_line = self.line()
+  for ;; {
+    if paren == 0 && bracket == 0 && brace == 0 {
+      match self.peek() {
+        Eof => return
+        Sym(";") => {
+          ignore(self.next())
+          return
+        }
+        Ident("fn")
+        | Ident("let")
+        | Ident("pub")
+        | Ident("priv")
+        | Ident("struct")
+        | Ident("enum")
+        | Ident("type")
+        | Ident("typealias")
+        | Ident("traitalias")
+        | Ident("suberror")
+        | Ident("impl")
+        | Ident("trait")
+        | Ident("const")
+        | Ident("test") if self.line() > last_line => return
+        _ => ()
+      }
+    }
+    let cur_tok = self.next()
+    last_line = cur_tok.line
+    match cur_tok.tok {
+      Eof => return
+      Sym("(") => paren += 1
+      Sym(")") => if paren > 0 { paren -= 1 }
+      Sym("[") => bracket += 1
+      Sym("]") => if bracket > 0 { bracket -= 1 }
+      Sym("{") => brace += 1
+      Sym("}") => if brace > 0 { brace -= 1 }
+      _ => ()
+    }
+  }
 }
 
 ///|
@@ -1112,11 +1555,84 @@ fn Parser::skip_item(self : Parser) -> Unit {
 }
 
 ///|
+fn Parser::peek_is_ident(self : Parser) -> Bool {
+  match self.peek() {
+    Ident(_) => true
+    _ => false
+  }
+}
+
+///|
+fn Parser::skip_type_annotation(self : Parser) -> Unit {
+  let mut depth = 0
+  while self.peek() != Eof {
+    if depth == 0 && (self.at_sym("=") || self.at_sym(";")) {
+      return
+    }
+    match self.next().tok {
+      Sym("(") | Sym("[") | Sym("{") => depth += 1
+      Sym(")") | Sym("]") | Sym("}") => if depth > 0 { depth -= 1 }
+      _ => ()
+    }
+  }
+}
+
+///|
+fn Parser::next_let_init_has_host_tok(self : Parser) -> Bool {
+  let mut k = 0
+  let mut depth = 0
+  let mut prev = Sym("=")
+  let mut last_line = self.line()
+  for ;; {
+    let idx = self.pos + k
+    if idx >= self.toks.length() {
+      return false
+    }
+    let t = self.toks[idx]
+    if depth == 0 && t.line > last_line && prev != Sym("=") {
+      match t.tok {
+        Ident("fn")
+        | Ident("let")
+        | Ident("pub")
+        | Ident("priv")
+        | Ident("struct")
+        | Ident("enum")
+        | Ident("type")
+        | Ident("typealias")
+        | Ident("traitalias")
+        | Ident("suberror")
+        | Ident("impl")
+        | Ident("trait")
+        | Ident("const")
+        | Ident("test") => return false
+        _ => ()
+      }
+    }
+    if depth == 0 && t.tok == Sym(";") {
+      return false
+    }
+    match t.tok {
+      Eof => return false
+      PkgPrefix(_) | CharTok(_) => return true
+      Sym("(") | Sym("[") | Sym("{") => depth += 1
+      Sym(")") | Sym("]") | Sym("}") => if depth > 0 { depth -= 1 }
+      _ => ()
+    }
+    prev = t.tok
+    last_line = t.line
+    k += 1
+  }
+  false
+}
+
+///|
 fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
   // Split doc-marked functions by scanning lines for `/// @gpu`
   // followed (eventually) by a fn item — instead of tokenizing the
   // whole file, we tokenize once and walk items at the token level,
   // tracking doc comments from the raw source lines.
+  current_structs.clear()
+  scan_structs(src)
   let marked_entries = marked_fn_entries(src)
   let ret_entries = ret_attr_entries(src)
   let toks = tokenize(src)
@@ -1150,6 +1666,12 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
       }
     }
     if parser.at_ident("fn") {
+      let fn_tok_line = parser.line()
+      if entry_at(marked_entries, start_line) is None &&
+        entry_at(marked_entries, fn_tok_line) is None {
+        parser.skip_item()
+        continue
+      }
       ignore(parser.next())
       let fn_name_line = parser.line()
       let name = parser.expect_ident()
@@ -1187,8 +1709,10 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
         }
       }
       parser.expect_sym(")")
+      let mut raw_ret_ty : String? = None
       let ret = if parser.eat_sym("->") {
         let rt = parser.parse_type()
+        raw_ret_ty = Some(rt)
         if rt == "Unit" {
           None
         } else {
@@ -1209,15 +1733,33 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
               Some(v) => Some(v)
               None => ret_attr_at(ret_entries, fn_name_line)
             }
+            let (final_ret, ret_fields) = match
+              (e.1 == "vertex" || e.1 == "fragment", raw_ret_ty) {
+              (true, Some(rname)) =>
+                match current_structs.get(rname) {
+                  Some(sd) if struct_has_attrs(sd) => {
+                    let rfs : Array[(String, String, ParamAttrJ)] = Array(
+                      capacity=sd.fields.length(),
+                    )
+                    for fl in sd.fields {
+                      rfs.push((fl.0, wgsl_type_of(fl.1), fl.2))
+                    }
+                    (None, rfs)
+                  }
+                  _ => (ret, [])
+                }
+              _ => (ret, [])
+            }
             fns.push({
               name,
               params,
-              ret,
+              ret: final_ret,
               body,
               entry: e.0,
               entry_kind: e.1,
               param_attrs,
               ret_attr,
+              ret_fields,
             })
           }
           None => ()
@@ -1235,9 +1777,15 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
       }
     } else if parser.at_ident("let") {
       ignore(parser.next())
+      if !parser.peek_is_ident() {
+        parser.skip_item()
+        continue
+      }
       let name_line = parser.line()
       let name = parser.expect_ident()
       let mut storage_elem : String? = None
+      let mut workgroup_ty : String? = None
+      let mut uniform_ty : String? = None
       if parser.eat_sym(":") {
         if parser.at_ident("StorageArray") {
           // Storage convention (`pub let cells : StorageArray[UInt] = []`):
@@ -1249,11 +1797,41 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
           let elem_ty = parser.parse_type()
           parser.expect_sym("]")
           storage_elem = Some(wgsl_type_of(elem_ty))
+        } else if parser.at_ident("WorkgroupVar") {
+          ignore(parser.next())
+          parser.expect_sym("[")
+          let elem_ty = parser.parse_type()
+          parser.expect_sym("]")
+          workgroup_ty = Some(wgsl_type_of(elem_ty))
+        } else if parser.at_ident("UniformVar") {
+          ignore(parser.next())
+          parser.expect_sym("[")
+          let elem_ty = parser.parse_type()
+          parser.expect_sym("]")
+          uniform_ty = Some(wgsl_type_of(elem_ty))
         } else {
-          ignore(parser.parse_type())
+          parser.skip_type_annotation()
         }
       }
       parser.expect_sym("=")
+      if workgroup_ty is Some(_) || uniform_ty is Some(_) {
+        parser.skip_let_init()
+        lets.push({
+          name,
+          init: NullJ,
+          storage_elem: None,
+          workgroup_ty,
+          uniform_ty,
+        })
+        continue
+      }
+      if storage_elem is None &&
+        entry_at(marked_entries, start_line) is None &&
+        entry_at(marked_entries, name_line) is None &&
+        parser.next_let_init_has_host_tok() {
+        parser.skip_let_init()
+        continue
+      }
       // Arrow-let interception: `let name = (a : T, ...) (-> Ret)? => { ... }`
       // (also `: Ret =>` spelling). Speculatively parse a parenthesized
       // param list; when no `=>` follows, rewind and treat the init as a
@@ -1265,6 +1843,7 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
       let arrow_params : Array[(String, String)] = []
       let arrow_param_attrs : Array[ParamAttrJ] = []
       let mut arrow_ret : String? = None
+      let mut arrow_raw_ret : String? = None
       let mut arrow_body : Array[StmtJ] = []
       if parser.at_sym("(") {
         ignore(parser.next())
@@ -1321,10 +1900,12 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
         if shaped {
           if parser.eat_sym("->") {
             let rt = parser.parse_type()
+            arrow_raw_ret = Some(rt)
             arrow_ret = if rt == "Unit" { None } else { Some(wgsl_type_of(rt)) }
           } else if parser.at_sym(":") {
             ignore(parser.next())
             let rt = parser.parse_type()
+            arrow_raw_ret = Some(rt)
             arrow_ret = if rt == "Unit" { None } else { Some(wgsl_type_of(rt)) }
           }
           if parser.eat_sym("=>") {
@@ -1355,15 +1936,33 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
                 Some(v) => Some(v)
                 None => ret_attr_at(ret_entries, name_line)
               }
+              let (final_ret, ret_fields) = match
+                (e.1 == "vertex" || e.1 == "fragment", arrow_raw_ret) {
+                (true, Some(rname)) =>
+                  match current_structs.get(rname) {
+                    Some(sd) if struct_has_attrs(sd) => {
+                      let rfs : Array[(String, String, ParamAttrJ)] = Array(
+                        capacity=sd.fields.length(),
+                      )
+                      for fl in sd.fields {
+                        rfs.push((fl.0, wgsl_type_of(fl.1), fl.2))
+                      }
+                      (None, rfs)
+                    }
+                    _ => (arrow_ret, [])
+                  }
+                _ => (arrow_ret, [])
+              }
               fns.push({
                 name,
                 params: arrow_params,
-                ret: arrow_ret,
+                ret: final_ret,
                 body: arrow_body,
                 entry: e.0,
                 entry_kind: e.1,
                 param_attrs: arrow_param_attrs,
                 ret_attr,
+                ret_fields,
               })
             }
             None => ()
@@ -1392,7 +1991,13 @@ fn parse_file(src : String) -> (Array[MarkedFn], Array[TopLet]) {
             }
           None => ()
         }
-        lets.push({ name, init, storage_elem, })
+        lets.push({
+          name,
+          init,
+          storage_elem,
+          workgroup_ty: None,
+          uniform_ty: None,
+        })
       }
     } else {
       parser.skip_item()
@@ -1472,7 +2077,12 @@ fn doc_content(line : String) -> String? {
   for i in 3..<cs.length() {
     b.write_char(cs[i])
   }
-  Some(b.to_string().trim().to_owned())
+  let trimmed = b.to_string().trim().to_owned()
+  if trimmed.has_prefix("|") {
+    Some(trimmed.clamped_view(start=1).trim().to_owned())
+  } else {
+    Some(trimmed)
+  }
 }
 
 ///|
@@ -1683,12 +2293,50 @@ fn callee_name(e : ExprJ) -> String {
   match e {
     VarJ(name) => name
     MemberJ(obj, prop) => callee_name(obj) + "." + prop
-    _ =>
-      abort(
-        "gen_typegpu: unsupported callee expression (method chains on " +
-        "call results, e.g. `x.abs().ceil()`, are not supported; bind " +
-        "the receiver first: `let t = x.abs()` then `t.ceil()`)",
-      )
+    _ => abort("gen_typegpu: unsupported callee expression")
+  }
+}
+
+///|
+fn struct_lit_code(name : String, fields : Array[(String, ExprJ)]) -> String {
+  let sd = match current_structs.get(name) {
+    Some(s) => s
+    None => abort("gen_typegpu: unknown struct \{name}")
+  }
+  let provided : Map[String, ExprJ] = Map([])
+  for fl in fields {
+    let mut known = false
+    for decl in sd.fields {
+      if decl.0 == fl.0 {
+        known = true
+        break
+      }
+    }
+    if !known {
+      abort("gen_typegpu: struct \{name} has no field \{fl.0}")
+    }
+    provided[fl.0] = fl.1
+  }
+  if struct_has_attrs(sd) {
+    let parts : Array[String] = Array(capacity=sd.fields.length())
+    for decl in sd.fields {
+      let expr = match provided.get(decl.0) {
+        Some(v) => v
+        None => abort("gen_typegpu: missing field \{decl.0} in struct \{name}")
+      }
+      parts.push("(\{esc_str(decl.0)}, \{expr_code(expr)})")
+    }
+    "@TypeGpu.Expr::ObjectLit([\{parts.join(", ")}])"
+  } else {
+    let args : Array[String] = Array(capacity=sd.fields.length())
+    for decl in sd.fields {
+      let expr = match provided.get(decl.0) {
+        Some(v) => v
+        None => abort("gen_typegpu: missing field \{decl.0} in struct \{name}")
+      }
+      args.push(expr_code(expr))
+    }
+    "@TypeGpu.Expr::Call(\{esc_str(sd.name)}, [\{args.join(", ")}])"
   }
 }
 
@@ -1713,13 +2361,32 @@ fn expr_code(e : ExprJ) -> String {
     MemberJ(obj, prop) =>
       "@TypeGpu.Expr::Member(\{expr_code(obj)}, \{esc_str(prop)})"
     CallJ(callee, args) =>
-      "@TypeGpu.Expr::Call(\{esc_str(callee_name(callee))}, [\{args.map(a => expr_code(a)).join(", ")}])"
+      match callee {
+        MemberJ(obj, prop) if dotted_chain(callee) is None => {
+          let all_args : Array[String] = [expr_code(obj)]
+          for a in args {
+            all_args.push(expr_code(a))
+          }
+          "@TypeGpu.Expr::Call(\{esc_str(prop)}, [\{all_args.join(", ")}])"
+        }
+        _ => {
+          let raw_name = callee_name(callee)
+          let emitted_name = match raw_name {
+            "workgroup_barrier" => "workgroupBarrier"
+            "storage_barrier" => "storageBarrier"
+            "texture_barrier" => "textureBarrier"
+            _ => raw_name
+          }
+          "@TypeGpu.Expr::Call(\{esc_str(emitted_name)}, [\{args.map(a => expr_code(a)).join(", ")}])"
+        }
+      }
     ArrayJ(elems) =>
       "@TypeGpu.Expr::ArrayLit([\{elems.map(e => expr_code(e)).join(", ")}])"
     ObjectJ(fields) => {
       let field_strs = fields.map(f => "(\{esc_str(f.0)}, \{expr_code(f.1)})")
       "@TypeGpu.Expr::ObjectLit([\{field_strs.join(", ")}])"
     }
+    StructLitJ(name, fields) => struct_lit_code(name, fields)
   }
 }
 
@@ -1807,6 +2474,8 @@ fn stmt_code(s : StmtJ) -> String {
       "@TypeGpu.Stmt::For(\{stmt_code(init)}, \{expr_code(cond)}, \{stmt_code(update)}, @TypeGpu.Stmt::Block([\{body.map(x => stmt_code(x)).join(", ")}]))"
     ForOfJ(name, mutable, iter, body) =>
       "@TypeGpu.Stmt::ForOf(\{esc_str(name)}, \{mutable.to_string()}, \{expr_code(iter)}, @TypeGpu.Stmt::Block([\{body.map(x => stmt_code(x)).join(", ")}]))"
+    WhileJ(cond, body) =>
+      "@TypeGpu.Stmt::While(\{expr_code(cond)}, @TypeGpu.Stmt::Block([\{body.map(x => stmt_code(x)).join(", ")}]))"
     BreakJ => "@TypeGpu.Stmt::Break"
     ContinueJ => "@TypeGpu.Stmt::Continue"
     SwitchJ(disc, cases) => {
@@ -1899,6 +2568,10 @@ fn collect_free(
       for (_, v) in fields {
         collect_free(v, bound, out)
       }
+    StructLitJ(_, fields) =>
+      for (_, v) in fields {
+        collect_free(v, bound, out)
+      }
     _ => ()
   }
 }
@@ -1964,6 +2637,16 @@ fn collect_free_stmt(
       b_forof[name] = true
       for x in body {
         collect_free_stmt(x, b_forof, out)
+      }
+    }
+    WhileJ(cond, body) => {
+      collect_free(cond, bound, out)
+      let b_while : Map[String, Bool] = Map([])
+      for (k, v) in bound {
+        b_while[k] = v
+      }
+      for x in body {
+        collect_free_stmt(x, b_while, out)
       }
     }
     SwitchJ(disc, cases) => {
@@ -2303,6 +2986,40 @@ fn storage_elem_of(name : String, lets : Array[TopLet]) -> String? {
 }
 
 ///|
+fn free_references(free : Map[String, Bool], name : String) -> Bool {
+  if free.contains(name) {
+    return true
+  }
+  let prefix = name + "."
+  for k in free.keys() {
+    if k.has_prefix(prefix) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn uniform_ty_of(name : String, lets : Array[TopLet]) -> String? {
+  for l in lets {
+    if l.name == name {
+      return l.uniform_ty
+    }
+  }
+  None
+}
+
+///|
+fn workgroup_ty_of(name : String, lets : Array[TopLet]) -> String? {
+  for l in lets {
+    if l.name == name {
+      return l.workgroup_ty
+    }
+  }
+  None
+}
+
+///|
 fn param_attr_code(a : ParamAttrJ) -> String {
   let loc = match a.location {
     Some(n) => "Some(\{n})"
@@ -2328,9 +3045,179 @@ fn param_attr_present_j(a : ParamAttrJ) -> Bool {
 }
 
 ///|
+
+///|
+fn is_swizzle_name(s : String) -> Bool {
+  let len = s.length()
+  if len < 2 || len > 4 {
+    return false
+  }
+  let mut xyzw = true
+  let mut rgba = true
+  for c in s {
+    if c != 'x' && c != 'y' && c != 'z' && c != 'w' {
+      xyzw = false
+    }
+    if c != 'r' && c != 'g' && c != 'b' && c != 'a' {
+      rgba = false
+    }
+  }
+  xyzw || rgba
+}
+
+///|
+fn normalize_expr(
+  e : ExprJ,
+  u_names : Map[String, Bool],
+  w_names : Map[String, Bool],
+) -> ExprJ {
+  match e {
+    NumJ(_) | BoolJ(_) | NullJ | StrJ(_) | VarJ(_) => e
+    BinJ(op, l, r) =>
+      BinJ(
+        op,
+        normalize_expr(l, u_names, w_names),
+        normalize_expr(r, u_names, w_names),
+      )
+    LogJ(op, l, r) =>
+      LogJ(
+        op,
+        normalize_expr(l, u_names, w_names),
+        normalize_expr(r, u_names, w_names),
+      )
+    UnJ(op, inner) => UnJ(op, normalize_expr(inner, u_names, w_names))
+    TernaryJ(c, a, b) =>
+      TernaryJ(
+        normalize_expr(c, u_names, w_names),
+        normalize_expr(a, u_names, w_names),
+        normalize_expr(b, u_names, w_names),
+      )
+    IndexJ(obj, idx) =>
+      IndexJ(
+        normalize_expr(obj, u_names, w_names),
+        normalize_expr(idx, u_names, w_names),
+      )
+    MemberJ(obj, prop) => {
+      let obj2 = normalize_expr(obj, u_names, w_names)
+      match obj2 {
+        VarJ(name) if (u_names.contains(name) || w_names.contains(name)) &&
+          prop == "value" => VarJ(name)
+        _ => MemberJ(obj2, prop)
+      }
+    }
+    CallJ(callee, args) => {
+      let args2 = args.map(a => normalize_expr(a, u_names, w_names))
+      match callee {
+        MemberJ(obj, prop) => {
+          let obj2 = normalize_expr(obj, u_names, w_names)
+          match (obj2, prop, args2) {
+            (VarJ(name), "get", []) if u_names.contains(name) ||
+              w_names.contains(name) => VarJ(name)
+            (_, "mul_vec", [vec]) => BinJ("*", obj2, vec)
+            (_, "scale", [s]) => BinJ("*", obj2, s)
+            (_, "transpose", []) => CallJ(VarJ("transpose"), [obj2])
+            (_, swiz, []) if is_swizzle_name(swiz) => MemberJ(obj2, swiz)
+            _ => CallJ(MemberJ(obj2, prop), args2)
+          }
+        }
+        VarJ("mul_vec") if args2.length() == 2 => BinJ("*", args2[0], args2[1])
+        VarJ("scale") if args2.length() == 2 => BinJ("*", args2[0], args2[1])
+        _ => CallJ(normalize_expr(callee, u_names, w_names), args2)
+      }
+    }
+    ArrayJ(elems) => ArrayJ(elems.map(x => normalize_expr(x, u_names, w_names)))
+    ObjectJ(fields) =>
+      ObjectJ(fields.map(fl => (fl.0, normalize_expr(fl.1, u_names, w_names))))
+    StructLitJ(name, fields) =>
+      StructLitJ(
+        name,
+        fields.map(fl => (fl.0, normalize_expr(fl.1, u_names, w_names))),
+      )
+  }
+}
+
+///|
+fn normalize_stmt(
+  s : StmtJ,
+  u_names : Map[String, Bool],
+  w_names : Map[String, Bool],
+) -> StmtJ {
+  match s {
+    LetJ(name, mutable, init) =>
+      LetJ(name, mutable, normalize_expr(init, u_names, w_names))
+    AssignJ(target, op, value) => {
+      let val2 = normalize_expr(value, u_names, w_names)
+      match target {
+        MemberJ(VarJ(w), "value") if w_names.contains(w) =>
+          AssignJ(VarJ(w), op, val2)
+        _ => AssignJ(normalize_expr(target, u_names, w_names), op, val2)
+      }
+    }
+    ExprStmtJ(e) =>
+      match e {
+        CallJ(MemberJ(VarJ(w), "set"), [rhs]) if w_names.contains(w) =>
+          AssignJ(VarJ(w), "=", normalize_expr(rhs, u_names, w_names))
+        _ => ExprStmtJ(normalize_expr(e, u_names, w_names))
+      }
+    ReturnJ(opt) => ReturnJ(opt.map(e => normalize_expr(e, u_names, w_names)))
+    IfJ(cond, tb, eb) =>
+      IfJ(
+        normalize_expr(cond, u_names, w_names),
+        tb.map(st => normalize_stmt(st, u_names, w_names)),
+        eb.map(xs => xs.map(st => normalize_stmt(st, u_names, w_names))),
+      )
+    ForJ(init, cond, update, body) =>
+      ForJ(
+        normalize_stmt(init, u_names, w_names),
+        normalize_expr(cond, u_names, w_names),
+        normalize_stmt(update, u_names, w_names),
+        body.map(st => normalize_stmt(st, u_names, w_names)),
+      )
+    ForOfJ(name, mutable, iter, body) =>
+      ForOfJ(
+        name,
+        mutable,
+        normalize_expr(iter, u_names, w_names),
+        body.map(st => normalize_stmt(st, u_names, w_names)),
+      )
+    WhileJ(cond, body) =>
+      WhileJ(
+        normalize_expr(cond, u_names, w_names),
+        body.map(st => normalize_stmt(st, u_names, w_names)),
+      )
+    SwitchJ(disc, cases) =>
+      SwitchJ(
+        normalize_expr(disc, u_names, w_names),
+        cases.map(fn(c) {
+          (
+            c.0.map(p => normalize_expr(p, u_names, w_names)),
+            c.1.map(st => normalize_stmt(st, u_names, w_names)),
+          )
+        }),
+      )
+    PostfixJ(op, target) =>
+      PostfixJ(op, normalize_expr(target, u_names, w_names))
+    BreakJ | ContinueJ | SkipJ => s
+  }
+}
+
+///|
 async fn emit_for_file(src_path : String, out_mbt : String) -> Unit {
   let src = @fs.read_text(src_path)
-  let (fns, lets) = parse_file(src)
+  let (raw_fns, lets) = parse_file(src)
+  let u_names : Map[String, Bool] = Map([])
+  let w_names : Map[String, Bool] = Map([])
+  for l in lets {
+    if l.uniform_ty is Some(_) {
+      u_names[l.name] = true
+    }
+    if l.workgroup_ty is Some(_) {
+      w_names[l.name] = true
+    }
+  }
+  let fns = raw_fns.map(fn(f) {
+    { ..f, body: f.body.map(st => normalize_stmt(st, u_names, w_names)), }
+  })
   let b = StringBuilder()
   b.write_string(
     "///|\n/// Generated by `scripts/prebuild.mbtx` (gen_typegpu) — do not edit.\n\n",
@@ -2349,11 +3236,34 @@ async fn emit_for_file(src_path : String, out_mbt : String) -> Unit {
     // via the `storage=` field, not the externals map; a referenced
     // name without a StorageArray annotation falls back to FnRef.
     let storage_parts : Array[String] = []
+    let binding_parts : Array[String] = []
+    let var_parts : Array[String] = []
+    let mut uniform_slot = 0
     for l in lets {
       match l.storage_elem {
         Some(code) =>
           if free.contains(l.name) && !bound.contains(l.name) {
             storage_parts.push("(\{esc_str(l.name)}, \{code})")
+          }
+        None => ()
+      }
+      match l.uniform_ty {
+        Some(ty_code) => {
+          if free_references(free, l.name) && !bound.contains(l.name) {
+            binding_parts.push(
+              "{ group: 1U, binding: \{uniform_slot}U, name: \{esc_str(l.name)}, kind: @TypeGpu.BindingKind::Uniform(\{ty_code}) }",
+            )
+          }
+          uniform_slot += 1
+        }
+        None => ()
+      }
+      match l.workgroup_ty {
+        Some(ty_code) =>
+          if free_references(free, l.name) && !bound.contains(l.name) {
+            var_parts.push(
+              "@TypeGpu.ShaderVar::Workgroup(\{esc_str(l.name)}, \{ty_code})",
+            )
           }
         None => ()
       }
@@ -2367,14 +3277,21 @@ async fn emit_for_file(src_path : String, out_mbt : String) -> Unit {
         Some(_) => true
         None => false
       }
+      let is_module_res = uniform_ty_of(head, lets) is Some(_) ||
+        workgroup_ty_of(head, lets) is Some(_) ||
+        current_structs.contains(head)
       // Scalar conversion callees (u32(...), i32(...), f32(...)) are
       // WGSL builtins handled by lowering, not captured externals.
-      let skip = bound.contains(head) || is_storage
+      let skip = bound.contains(head) || is_storage || is_module_res
       if !skip {
         if segs.length() == 1 {
           if key != "u32" &&
             key != "i32" &&
             key != "f32" &&
+            key != "discard" &&
+            key != "workgroup_barrier" &&
+            key != "storage_barrier" &&
+            key != "texture_barrier" &&
             !emitted_ext.contains(key) {
             ext_parts.push("\{esc_str(key)}: \{external_of(key, lets)}")
             emitted_ext[key] = true
@@ -2470,8 +3387,26 @@ async fn emit_for_file(src_path : String, out_mbt : String) -> Unit {
       Some(r) => ", ret_attr=Some(\{esc_str(r)})"
       None => ""
     }
+    let ret_fields_part = if f.ret_fields.is_empty() {
+      ""
+    } else {
+      let rf_strs = f.ret_fields.map(fn(rf) {
+        "{ name: \{esc_str(rf.0)}, ty: \{rf.1}, attr: \{param_attr_code(rf.2)}, }"
+      })
+      ", ret_fields=[\{rf_strs.join(", ")}]"
+    }
+    let bindings_part = if binding_parts.is_empty() {
+      ""
+    } else {
+      ", bindings=[\{binding_parts.join(", ")}]"
+    }
+    let module_vars_part = if var_parts.is_empty() {
+      ""
+    } else {
+      ", module_vars=[\{var_parts.join(", ")}]"
+    }
     b.write_string(
-      "pub let \{stem_of(base_name(src_path))}_\{f.name}_gpu_fn : @TypeGpu.GpuFn = @TypeGpu.GpuFn::new(\{esc_str(f.name)}, params=[\{param_parts.join(", ")}], ret=\{ret_code}\{entry_part}, body=\{body_code}, externals={\{ext_parts.join(", ")}}\{storage_part}\{param_attrs_part}\{ret_attr_part})\n\n",
+      "pub let \{stem_of(base_name(src_path))}_\{f.name}_gpu_fn : @TypeGpu.GpuFn = @TypeGpu.GpuFn::new(\{esc_str(f.name)}, params=[\{param_parts.join(", ")}], ret=\{ret_code}\{entry_part}, body=\{body_code}, externals={\{ext_parts.join(", ")}}\{storage_part}\{param_attrs_part}\{ret_attr_part}\{ret_fields_part}\{bindings_part}\{module_vars_part})\n\n",
     )
   }
   let next = b.to_string()
@@ -2496,10 +3431,7 @@ async fn module_root() -> String {
   let mut dir = @env.current_dir().unwrap_or(".")
   for _ in 0..<12 {
     if @fs.exists(dir + "/moon.mod") {
-      let text = @fs.read_text(dir + "/moon.mod") catch { _ => "" }
-      if text.contains("opraying/typegpu") {
-        return dir
-      }
+      return dir
     }
     dir = dir + "/.."
   }
@@ -2507,31 +3439,114 @@ async fn module_root() -> String {
 }
 
 ///|
+async fn module_name(root : String) -> String {
+  let text = @fs.read_text(root + "/moon.mod") catch { _ => return "" }
+  for raw_line in text.split("\n") {
+    let line = raw_line.trim()
+    if line.has_prefix("name") {
+      let rest = line.clamped_view(start=4).trim()
+      if rest.has_prefix("=") {
+        match line.find("\"") {
+          Some(q1) => {
+            let after = line.clamped_view(start=q1 + 1)
+            match after.find("\"") {
+              Some(q2) => return after.clamped_view(start=0, end=q2).to_owned()
+              None => ()
+            }
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  ""
+}
+
+///|
+fn file_has_gpu_marker(src : String) -> Bool {
+  for line in src.split("\n") {
+    if doc_marker_of(line.to_owned()) is Some(_) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+async fn scan_dir(dir : String) -> Unit {
+  let base_dir = if dir.has_suffix("/") { dir } else { dir + "/" }
+  let names = @fs.readdir(dir)
+  names.sort()
+  for name in names {
+    if name.has_prefix(".") ||
+      [
+        "_build", "_release", "_cache", ".mooncakes", ".git", "scratchpad", "node_modules",
+        "target",
+      ].contains(name) {
+      continue
+    }
+    let child = base_dir + name
+    let kind = @fs.kind(child, follow_symlink=false) catch { _ => continue }
+    if kind == Directory {
+      scan_dir(child)
+    } else if kind == Regular &&
+      name.has_suffix(".mbt") &&
+      !name.has_suffix("_test.mbt") &&
+      !name.has_suffix("_wbtest.mbt") &&
+      !name.has_suffix(".gpu.mbt") &&
+      !name.has_suffix(".generated.mbt") {
+      let src = @fs.read_text(child) catch { _ => continue }
+      if file_has_gpu_marker(src) {
+        emit_for_file(child, base_dir + stem_of(name) + ".gpu.mbt")
+      }
+    }
+  }
+}
+
+///|
 async fn main {
   let args = @env.args()
   let root = module_root()
   if args.length() > 1 {
-    for i in 1..<args.length() {
-      let path = args[i]
-      let base = base_name(path)
-      let dir = dir_prefix(path)
-      let stem = stem_of(base)
-      emit_for_file(path, dir + stem + ".gpu.mbt")
+    let mut i = 1
+    while i < args.length() {
+      if args[i] == "--scan" {
+        if i + 1 >= args.length() {
+          abort("gen_typegpu: --scan requires a directory argument")
+        }
+        let scan_root = args[i + 1]
+        if !@fs.exists(scan_root) {
+          abort("gen_typegpu: --scan directory does not exist: \{scan_root}")
+        }
+        scan_dir(scan_root)
+        i += 2
+      } else {
+        let path = args[i]
+        let base = base_name(path)
+        let dir = dir_prefix(path)
+        let stem = stem_of(base)
+        emit_for_file(path, dir + stem + ".gpu.mbt")
+        i += 1
+      }
     }
   } else {
-    let fixtures = root + "/TypeGpu/fixtures"
-    if @fs.exists(fixtures) {
-      let names = @fs.readdir(fixtures)
-      names.sort()
-      for name in names {
-        if name.has_suffix(".mbt") {
-          let stem = stem_of(name)
-          emit_for_file(
-            fixtures + "/" + name,
-            root + "/TypeGpu/fixtures_gen/" + stem + ".gpu.mbt",
-          )
+    if module_name(root) == "opraying/typegpu" {
+      let fixtures = root + "/TypeGpu/fixtures"
+      if @fs.exists(fixtures) {
+        let names = @fs.readdir(fixtures)
+        names.sort()
+        for name in names {
+          if name.has_suffix(".mbt") {
+            let stem = stem_of(name)
+            emit_for_file(
+              fixtures + "/" + name,
+              root + "/TypeGpu/fixtures_gen/" + stem + ".gpu.mbt",
+            )
+          }
         }
       }
+    } else {
+      scan_dir(root)
     }
     println("{}")
   }

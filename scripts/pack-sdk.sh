@@ -107,6 +107,10 @@ if [[ ! -f "${STAGE}/scripts/prebuild.mbtx" ]]; then
   echo "error: staged SDK missing required scripts/prebuild.mbtx" >&2
   exit 1
 fi
+if [[ ! -f "${STAGE}/Prelude/prelude.mbt" ]]; then
+  echo "error: staged SDK missing required Prelude/prelude.mbt" >&2
+  exit 1
+fi
 
 for forbidden in BUILD.md AGENTS.public.md docs examples GpuLiveTest TypeGpu/fixtures TypeGpu/fixtures_gen node_modules flake.nix flake.lock .zed .envrc .mooncakes scripts/ci.sh; do
   if [[ -e "${STAGE}/${forbidden}" ]]; then
@@ -127,7 +131,7 @@ if [[ "${DO_CHECK}" -eq 1 ]]; then
   (
     cd "${STAGE}"
     unset MOON_WORK
-    moon check --deny-warn --target native TypeGpu
-    moon check --deny-warn --target js TypeGpu
+    moon check --deny-warn --target native TypeGpu Prelude
+    moon check --deny-warn --target js TypeGpu Prelude
   )
 fi

@@ -92,6 +92,12 @@ pub let literals_f_gpu_fn : @TypeGpu.GpuFn
 
 pub let logical_f_gpu_fn : @TypeGpu.GpuFn
 
+pub let ms2_features_ms2_energy_gpu_fn : @TypeGpu.GpuFn
+
+pub let ms2_features_ms2_step_gpu_fn : @TypeGpu.GpuFn
+
+pub let ms2_features_ms2_vs_gpu_fn : @TypeGpu.GpuFn
+
 pub let numeric_ops_main_gpu_fn : @TypeGpu.GpuFn
 
 pub let switch_f_gpu_fn : @TypeGpu.GpuFn

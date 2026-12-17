@@ -652,6 +652,7 @@ pub fn wgsl_method_name(method_name : String) -> String? {
     "normalize" => Some("normalize")
     "dot" => Some("dot")
     "cross" => Some("cross")
+    "transpose" => Some("transpose")
     _ => None
   }
 }

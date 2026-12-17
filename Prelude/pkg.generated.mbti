@@ -1,0 +1,364 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/typegpu/Prelude"
+
+import {
+  "moonbitlang/core/builtin",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn[T : FloatLike] abs(T) -> T
+
+pub fn[T : FloatLike] acos(T) -> T
+
+pub fn[T : FloatLike] asin(T) -> T
+
+pub fn[T : FloatLike] atan(T) -> T
+
+pub fn[T : FloatLike] atan2(T, T) -> T
+
+pub fn[T : FloatLike] ceil(T) -> T
+
+pub fn[T : FloatLike] clamp(T, T, T) -> T
+
+pub fn[T : FloatLike] cos(T) -> T
+
+pub fn cross(Vec3f, Vec3f) -> Vec3f
+
+pub fn discard() -> Unit
+
+pub fn[T : FloatLike] distance(T, T) -> Double
+
+pub fn[T : FloatLike] dot(T, T) -> Double
+
+pub fn[T : FloatLike] exp(T) -> T
+
+pub fn[T : FloatLike] exp2(T) -> T
+
+pub fn[T : WgslScalar] f32(T) -> Double
+
+pub fn[T : FloatLike] floor(T) -> T
+
+pub fn[T : FloatLike] fract(T) -> T
+
+pub fn[T : WgslScalar] i32(T) -> Int32
+
+pub fn[T : FloatLike] inversesqrt(T) -> T
+
+pub fn[T : FloatLike] length(T) -> Double
+
+pub fn[T : FloatLike] log(T) -> T
+
+pub fn[T : FloatLike] log2(T) -> T
+
+pub fn mat2f(Vec2f, Vec2f) -> Mat2f
+
+pub fn mat2x2f(Vec2f, Vec2f) -> Mat2f
+
+pub fn mat3f(Vec3f, Vec3f, Vec3f) -> Mat3f
+
+pub fn mat3x3f(Vec3f, Vec3f, Vec3f) -> Mat3f
+
+pub fn mat4f(Vec4f, Vec4f, Vec4f, Vec4f) -> Mat4f
+
+pub fn mat4x4f(Vec4f, Vec4f, Vec4f, Vec4f) -> Mat4f
+
+pub fn[T : FloatLike] max(T, T) -> T
+
+pub fn[T : FloatLike] min(T, T) -> T
+
+pub fn[T : FloatLike] mix(T, T, T) -> T
+
+pub fn[T : FloatLike] normalize(T) -> T
+
+pub fn[T : FloatLike] pow(T, T) -> T
+
+pub fn[T : FloatLike] reflect(T, T) -> T
+
+pub fn[T : FloatLike] round(T) -> T
+
+pub fn[T : FloatLike] saturate(T) -> T
+
+pub fn[T] select(T, T, Bool) -> T
+
+pub fn[T : FloatLike] sign(T) -> T
+
+pub fn[T : FloatLike] sin(T) -> T
+
+pub fn[T : FloatLike] smoothstep(T, T, T) -> T
+
+pub fn[T : FloatLike] sqrt(T) -> T
+
+pub fn[T : FloatLike] step(T, T) -> T
+
+pub fn storage_barrier() -> Unit
+
+pub fn[T : FloatLike] tan(T) -> T
+
+pub fn texture_barrier() -> Unit
+
+pub fn[T : FloatLike] trunc(T) -> T
+
+pub fn[T : WgslScalar] u32(T) -> UInt32
+
+pub fn vec2f(Double, Double) -> Vec2f
+
+pub fn vec2i(Int32, Int32) -> Vec2i
+
+pub fn vec2u(UInt32, UInt32) -> Vec2u
+
+pub fn vec3f(Double, Double, Double) -> Vec3f
+
+pub fn vec3i(Int32, Int32, Int32) -> Vec3i
+
+pub fn vec3u(UInt32, UInt32, UInt32) -> Vec3u
+
+pub fn vec4f(Double, Double, Double, Double) -> Vec4f
+
+pub fn vec4i(Int32, Int32, Int32, Int32) -> Vec4i
+
+pub fn vec4u(UInt32, UInt32, UInt32, UInt32) -> Vec4u
+
+pub fn workgroup_barrier() -> Unit
+
+// Errors
+
+// Types and methods
+#alias(Mat2x2f)
+#derive(Eq, @debug.Debug)
+pub(all) struct Mat2f {
+  c0 : Vec2f
+  c1 : Vec2f
+}
+pub fn Mat2f::identity() -> Self
+pub fn Mat2f::mul_vec(Self, Vec2f) -> Vec2f
+pub fn Mat2f::transpose(Self) -> Self
+pub impl Mul for Mat2f
+
+#alias(Mat3x3f)
+#derive(Eq, @debug.Debug)
+pub(all) struct Mat3f {
+  c0 : Vec3f
+  c1 : Vec3f
+  c2 : Vec3f
+}
+pub fn Mat3f::identity() -> Self
+pub fn Mat3f::mul_vec(Self, Vec3f) -> Vec3f
+pub fn Mat3f::transpose(Self) -> Self
+pub impl Mul for Mat3f
+
+#alias(Mat4x4f)
+#derive(Eq, @debug.Debug)
+pub(all) struct Mat4f {
+  c0 : Vec4f
+  c1 : Vec4f
+  c2 : Vec4f
+  c3 : Vec4f
+}
+pub fn Mat4f::identity() -> Self
+pub fn Mat4f::mul_vec(Self, Vec4f) -> Vec4f
+pub fn Mat4f::transpose(Self) -> Self
+pub impl Mul for Mat4f
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Sampler {
+  filtering : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Texture2d {
+  width : Int32
+  height : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct UniformVar[T] {
+  value : T
+}
+pub fn[T : Default] UniformVar::default() -> Self[T]
+pub fn[T] UniformVar::get(Self[T]) -> T
+pub fn[T] UniformVar::new(T) -> Self[T]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Vec2f {
+  x : Double
+  y : Double
+}
+pub fn Vec2f::abs(Self) -> Self
+pub fn Vec2f::ceil(Self) -> Self
+pub fn Vec2f::dot(Self, Self) -> Double
+pub fn Vec2f::floor(Self) -> Self
+pub fn Vec2f::length(Self) -> Double
+pub fn Vec2f::max(Self, Self) -> Self
+pub fn Vec2f::min(Self, Self) -> Self
+pub fn Vec2f::scale(Self, Double) -> Self
+pub impl Add for Vec2f
+pub impl Default for Vec2f
+pub impl Div for Vec2f
+pub impl Mul for Vec2f
+pub impl Neg for Vec2f
+pub impl Sub for Vec2f
+pub impl FloatLike for Vec2f
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Vec2i {
+  x : Int32
+  y : Int32
+}
+pub fn Vec2i::abs(Self) -> Self
+pub fn Vec2i::max(Self, Self) -> Self
+pub fn Vec2i::min(Self, Self) -> Self
+pub impl Add for Vec2i
+pub impl Div for Vec2i
+pub impl Mul for Vec2i
+pub impl Neg for Vec2i
+pub impl Sub for Vec2i
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Vec2u {
+  x : UInt32
+  y : UInt32
+}
+pub fn Vec2u::max(Self, Self) -> Self
+pub fn Vec2u::min(Self, Self) -> Self
+pub impl Add for Vec2u
+pub impl Div for Vec2u
+pub impl Mul for Vec2u
+pub impl Sub for Vec2u
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Vec3f {
+  x : Double
+  y : Double
+  z : Double
+}
+pub fn Vec3f::abs(Self) -> Self
+pub fn Vec3f::ceil(Self) -> Self
+pub fn Vec3f::dot(Self, Self) -> Double
+pub fn Vec3f::floor(Self) -> Self
+pub fn Vec3f::length(Self) -> Double
+pub fn Vec3f::max(Self, Self) -> Self
+pub fn Vec3f::min(Self, Self) -> Self
+pub fn Vec3f::scale(Self, Double) -> Self
+pub fn Vec3f::xy(Self) -> Vec2f
+pub impl Add for Vec3f
+pub impl Default for Vec3f
+pub impl Div for Vec3f
+pub impl Mul for Vec3f
+pub impl Neg for Vec3f
+pub impl Sub for Vec3f
+pub impl FloatLike for Vec3f
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Vec3i {
+  x : Int32
+  y : Int32
+  z : Int32
+}
+pub fn Vec3i::abs(Self) -> Self
+pub fn Vec3i::max(Self, Self) -> Self
+pub fn Vec3i::min(Self, Self) -> Self
+pub impl Add for Vec3i
+pub impl Div for Vec3i
+pub impl Mul for Vec3i
+pub impl Neg for Vec3i
+pub impl Sub for Vec3i
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Vec3u {
+  x : UInt32
+  y : UInt32
+  z : UInt32
+}
+pub fn Vec3u::max(Self, Self) -> Self
+pub fn Vec3u::min(Self, Self) -> Self
+pub impl Add for Vec3u
+pub impl Div for Vec3u
+pub impl Mul for Vec3u
+pub impl Sub for Vec3u
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Vec4f {
+  x : Double
+  y : Double
+  z : Double
+  w : Double
+}
+pub fn Vec4f::abs(Self) -> Self
+pub fn Vec4f::ceil(Self) -> Self
+pub fn Vec4f::dot(Self, Self) -> Double
+pub fn Vec4f::floor(Self) -> Self
+pub fn Vec4f::length(Self) -> Double
+pub fn Vec4f::max(Self, Self) -> Self
+pub fn Vec4f::min(Self, Self) -> Self
+pub fn Vec4f::scale(Self, Double) -> Self
+pub fn Vec4f::xy(Self) -> Vec2f
+pub fn Vec4f::xyz(Self) -> Vec3f
+pub impl Add for Vec4f
+pub impl Default for Vec4f
+pub impl Div for Vec4f
+pub impl Mul for Vec4f
+pub impl Neg for Vec4f
+pub impl Sub for Vec4f
+pub impl FloatLike for Vec4f
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Vec4i {
+  x : Int32
+  y : Int32
+  z : Int32
+  w : Int32
+}
+pub fn Vec4i::abs(Self) -> Self
+pub fn Vec4i::max(Self, Self) -> Self
+pub fn Vec4i::min(Self, Self) -> Self
+pub impl Add for Vec4i
+pub impl Div for Vec4i
+pub impl Mul for Vec4i
+pub impl Neg for Vec4i
+pub impl Sub for Vec4i
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Vec4u {
+  x : UInt32
+  y : UInt32
+  z : UInt32
+  w : UInt32
+}
+pub fn Vec4u::max(Self, Self) -> Self
+pub fn Vec4u::min(Self, Self) -> Self
+pub impl Add for Vec4u
+pub impl Div for Vec4u
+pub impl Mul for Vec4u
+pub impl Sub for Vec4u
+
+#derive(Eq, @debug.Debug)
+pub(all) struct WorkgroupVar[T] {
+  mut value : T
+}
+pub fn[T : Default] WorkgroupVar::default() -> Self[T]
+pub fn[T] WorkgroupVar::get(Self[T]) -> T
+pub fn[T] WorkgroupVar::new(T) -> Self[T]
+pub fn[T] WorkgroupVar::set(Self[T], T) -> Unit
+
+// Type aliases
+pub using @builtin {type Array as StorageArray}
+
+// Traits
+pub(open) trait FloatLike {
+  fn map_f(Self, (Double) -> Double) -> Self
+  fn zip_f(Self, Self, (Double, Double) -> Double) -> Self
+  fn zip3_f(Self, Self, Self, (Double, Double, Double) -> Double) -> Self
+  fn sum_f(Self) -> Double
+}
+pub impl FloatLike for Double
+
+pub(open) trait WgslScalar {
+  fn wgsl_to_f64(Self) -> Double
+  fn wgsl_to_i32(Self) -> Int32
+  fn wgsl_to_u32(Self) -> UInt32
+}
+pub impl WgslScalar for Bool
+pub impl WgslScalar for Int32
+pub impl WgslScalar for UInt32
+pub impl WgslScalar for Double

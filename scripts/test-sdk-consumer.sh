@@ -42,6 +42,10 @@ if [[ ! -f "${WORK}/${SDK}/scripts/prebuild.mbtx" ]]; then
   echo "error: packed SDK missing scripts/prebuild.mbtx" >&2
   exit 1
 fi
+if [[ ! -f "${WORK}/${SDK}/Prelude/prelude.mbt" ]]; then
+  echo "error: packed SDK missing Prelude/prelude.mbt" >&2
+  exit 1
+fi
 
 DEMO="${WORK}/hello-consumer"
 mkdir -p "${DEMO}"
@@ -66,12 +70,84 @@ EOF
 cat > "${DEMO}/moon.pkg" <<'EOF'
 import {
   "opraying/typegpu/TypeGpu",
+  "opraying/typegpu/Prelude",
 }
 
 pkgtype(kind: "executable")
 
 supported_targets = "native+js"
 EOF
+
+cat > "${DEMO}/shader.mbt" <<'EOF'
+///|
+pub struct VertOut {
+  pos : @Prelude.Vec4f // @builtin(position)
+  uv : @Prelude.Vec2f // @location(0)
+}
+
+///|
+pub struct SimCfg {
+  scale : Double
+}
+
+///|
+pub let sim_cfg : @Prelude.UniformVar[SimCfg] = @Prelude.UniformVar::new({
+  scale: 0.5,
+})
+
+///|
+pub let wg_sum : @Prelude.WorkgroupVar[Double] = @Prelude.WorkgroupVar::new(0.0)
+
+///|
+/// Non-GPU host helper with `@TypeGpu.` ref and char literal (must be skipped safely).
+pub fn host_helper(flag : Bool) -> Char {
+  let _ = @TypeGpu.EntryKind::Vertex
+  if flag {
+    'x'
+  } else {
+    'y'
+  }
+}
+
+///|
+/// @vertex
+pub fn vs_main(
+  vi : UInt, // @builtin(vertex_index)
+) -> VertOut {
+  let x = @Prelude.f32(vi) * sim_cfg.get().scale
+  let m = @Prelude.Mat4f::identity()
+  let v = m.mul_vec(@Prelude.vec4f(x, 0.0, 0.0, 1.0))
+  let uv2 = v.xy().scale(1.0)
+  let out = VertOut::{
+    pos: v,
+    uv: @Prelude.vec2f(uv2.x, 1.0),
+  }
+  return out
+}
+
+///| @gpu
+pub fn accumulate(n : Int) -> Double {
+  let mut i = 0
+  let mut acc = 0.0
+  while i < n {
+    acc = acc +
+      @Prelude.clamp(
+        @Prelude.f32(i) * sim_cfg.get().scale,
+        0.0,
+        10.0,
+      )
+    i = i + 1
+  }
+  wg_sum.set(acc)
+  acc
+}
+EOF
+
+(cd "${DEMO}" && moonx "${WORK}/${SDK}/scripts/prebuild.mbtx" --scan "${DEMO}")
+if [[ ! -f "${DEMO}/shader.gpu.mbt" ]]; then
+  echo "error: prebuild --scan did not emit shader.gpu.mbt" >&2
+  exit 1
+fi
 
 cat > "${DEMO}/main.mbt" <<'EOF'
 ///|
@@ -102,13 +178,47 @@ fn main {
     _ => "?"
   }
   println("typegpu sdk consumer: ok (" + ans + ")")
+
+  let mod_wgsl = @TypeGpu.resolve_module([
+    shader_vs_main_gpu_fn, shader_accumulate_gpu_fn,
+  ])
+  if !mod_wgsl.contains("@builtin(position)") ||
+    !mod_wgsl.contains("vs_main_out(") ||
+    !mod_wgsl.contains("while (") ||
+    !mod_wgsl.contains("var<workgroup> wg_sum: f32;") ||
+    !mod_wgsl.contains("var<uniform> sim_cfg: SimCfg;") ||
+    !mod_wgsl.contains("fn accumulate(") {
+    abort("unexpected shader.gpu.mbt resolve_module output:\n" + mod_wgsl)
+  }
+  let sim_ext : Map[String, @TypeGpu.SimValue] = {
+    "sim_cfg": @TypeGpu.SimValue::Struct({
+      "scale": @TypeGpu.SimValue::Scalar(0.5),
+    }),
+  }
+  let sim_acc = @TypeGpu.simulate(
+    shader_accumulate_gpu_fn,
+    [@TypeGpu.SimValue::Int(4)],
+    externals=sim_ext,
+  )
+  if sim_acc != @TypeGpu.SimValue::Scalar(3.0) {
+    abort("expected simulate accumulate(4) == 3.0")
+  }
+  let host_acc = accumulate(4)
+  if host_acc != 3.0 {
+    abort("expected host accumulate(4) == 3.0")
+  }
+  let vs_res = vs_main(2U)
+  if vs_res.pos.x != 1.0 || wg_sum.get() != 3.0 || host_helper(true) != 'x' {
+    abort("unexpected vs_main/wg_sum/host_helper result")
+  }
+  println("typegpu prelude consumer: ok (" + host_acc.to_string() + ")")
 }
 EOF
 
 echo "==> native consumer check + run"
 NATIVE_OUT="$(cd "${DEMO}" && moon check . --target native --deny-warn >/dev/null && moon run . --target native)"
 case "${NATIVE_OUT}" in
-  *"typegpu sdk consumer: ok ("*) ;;
+  *"typegpu sdk consumer: ok ("*"typegpu prelude consumer: ok (3)"*) ;;
   *)
     echo "error: native output mismatch: ${NATIVE_OUT}" >&2
     exit 1
@@ -119,7 +229,7 @@ echo "    ${NATIVE_OUT}"
 echo "==> js consumer check + run"
 JS_OUT="$(cd "${DEMO}" && moon check . --target js --deny-warn >/dev/null && moon run . --target js)"
 case "${JS_OUT}" in
-  *"typegpu sdk consumer: ok ("*) ;;
+  *"typegpu sdk consumer: ok ("*"typegpu prelude consumer: ok (3)"*) ;;
   *)
     echo "error: js output mismatch: ${JS_OUT}" >&2
     exit 1

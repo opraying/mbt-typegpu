@@ -32,7 +32,7 @@ Core commands:
   generate [Pkg ...] [--with-deps] [-j N|--jobs N] [--force] [--check]
                            Regenerate `TypeGpu/fixtures_gen/*.gpu.mbt` and `examples/*.gpu.mbt` via prebuild.mbtx.
   check [Pkg ...]          Run ONE `moon check --deny-warn` per target (`native` and `js`, or `MOON_TARGET`).
-  test [args...]           Run `moon test` on `native` (`TypeGpu`, `TypeGpu/fixtures_gen`, `GpuLiveTest`) and `js`.
+  test [args...]           Run `moon test` on `native` (`TypeGpu`, `TypeGpu/fixtures_gen`, `GpuLiveTest`, `Prelude`) and `js` (`TypeGpu`, `TypeGpu/fixtures_gen`, `Prelude`).
   build <path> [args...]   Run `moon build <path> --target <native|js>`.
   run <path> [-- args...]  Run `moon run <path> --target <native|js>`.
   pack [--generate] [--check] [-j N]
@@ -140,13 +140,13 @@ case "${cmd}" in
     else
       if [[ -n "${MOON_TARGET:-}" ]]; then
         if [[ "${MOON_TARGET}" == "native" ]]; then
-          moon check --deny-warn --target native TypeGpu TypeGpu/fixtures_gen examples GpuLiveTest
+          moon check --deny-warn --target native TypeGpu TypeGpu/fixtures_gen examples GpuLiveTest Prelude
         else
-          moon check --deny-warn --target "${MOON_TARGET}" TypeGpu TypeGpu/fixtures_gen examples
+          moon check --deny-warn --target "${MOON_TARGET}" TypeGpu TypeGpu/fixtures_gen examples Prelude
         fi
       else
-        moon check --deny-warn --target native TypeGpu TypeGpu/fixtures_gen examples GpuLiveTest
-        moon check --deny-warn --target js TypeGpu TypeGpu/fixtures_gen examples
+        moon check --deny-warn --target native TypeGpu TypeGpu/fixtures_gen examples GpuLiveTest Prelude
+        moon check --deny-warn --target js TypeGpu TypeGpu/fixtures_gen examples Prelude
       fi
     fi
     ;;
@@ -160,12 +160,12 @@ case "${cmd}" in
       fi
     else
       if [[ "${MOON_TARGET:-}" == "js" ]]; then
-        moon test --target js TypeGpu TypeGpu/fixtures_gen
+        moon test --target js TypeGpu TypeGpu/fixtures_gen Prelude
       elif [[ "${MOON_TARGET:-}" == "native" ]]; then
-        moon test --target native TypeGpu TypeGpu/fixtures_gen GpuLiveTest
+        moon test --target native TypeGpu TypeGpu/fixtures_gen GpuLiveTest Prelude
       else
-        moon test --target native TypeGpu TypeGpu/fixtures_gen GpuLiveTest
-        moon test --target js TypeGpu TypeGpu/fixtures_gen
+        moon test --target native TypeGpu TypeGpu/fixtures_gen GpuLiveTest Prelude
+        moon test --target js TypeGpu TypeGpu/fixtures_gen Prelude
       fi
     fi
     ;;
@@ -205,6 +205,10 @@ case "${cmd}" in
     fi
     if ! grep -qx 'scripts/prebuild\.mbtx' <<<"${list}"; then
       echo "error: archive is missing required prebuild script scripts/prebuild.mbtx" >&2
+      exit 1
+    fi
+    if ! grep -qx 'Prelude/prelude\.mbt' <<<"${list}" || ! grep -qx 'Prelude/moon\.pkg' <<<"${list}"; then
+      echo "error: archive is missing required Prelude package files" >&2
       exit 1
     fi
     echo "publish-check: ok ($(awk '/^[A-Za-z0-9_.\/-]+$/{n++} END{print n+0}' <<<"${list}") files in the archive)"

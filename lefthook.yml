@@ -2,9 +2,8 @@ pre-commit:
   parallel: false
   commands:
     fmt:
-      glob: "*.mbt"
-      exclude: "(*.generated.mbt|*.gpu.mbt|TypeGpu/fixtures/*)"
-      run: export PATH="$HOME/.moon/bin:$PATH"; moon fmt --check {staged_files}
+      glob: "*.{mbt,mbtx,pkg,mod}"
+      run: ./scripts/check-fmt.sh check
     check:
       glob: "*.{mbt,mbtx,mbti,pkg,mod}"
       run: export PATH="$HOME/.moon/bin:$PATH"; if [ -z "${MOON_WORK:-}" ] && [ -f "$HOME/.cache/mbt/workspaces/core/env.sh" ]; then set -a; source "$HOME/.cache/mbt/workspaces/core/env.sh"; set +a; fi; moon check --deny-warn
