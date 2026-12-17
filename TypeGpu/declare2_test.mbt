@@ -439,7 +439,7 @@ test "declare2 alignment, contiguity, and longest prefix" {
       @TypeGpu.Layout::ArrayOf(@TypeGpu.Layout::F32, 4),
       uni,
     ),
-    16,
+    4,
   ) catch {
     err => abort(err.to_string())
   }
@@ -464,7 +464,7 @@ test "declare2 alignment, contiguity, and longest prefix" {
   ) catch {
     err => abort(err.to_string())
   }
-  assert_eq(@TypeGpu.alignment_of(@TypeGpu.StructOf("E", []), uni), 4) catch {
+  assert_eq(@TypeGpu.alignment_of(@TypeGpu.StructOf("E", []), uni), 1) catch {
     err => abort(err.to_string())
   }
   assert_eq(
@@ -473,14 +473,14 @@ test "declare2 alignment, contiguity, and longest prefix" {
   ) catch {
     err => abort(err.to_string())
   }
-  // is_contiguous: leaves (vec3 forms and Mat3f excluded).
+  // is_contiguous: all vector leaves including Vec3* are contiguous; Mat3f is not.
   assert_eq(@TypeGpu.is_contiguous(@TypeGpu.Layout::F32, uni), true) catch {
     err => abort(err.to_string())
   }
   assert_eq(@TypeGpu.is_contiguous(@TypeGpu.Layout::Vec2f, uni), true) catch {
     err => abort(err.to_string())
   }
-  assert_eq(@TypeGpu.is_contiguous(@TypeGpu.Layout::Vec3f, uni), false) catch {
+  assert_eq(@TypeGpu.is_contiguous(@TypeGpu.Layout::Vec3f, uni), true) catch {
     err => abort(err.to_string())
   }
   assert_eq(@TypeGpu.is_contiguous(@TypeGpu.Layout::Vec4f, uni), true) catch {
@@ -495,7 +495,7 @@ test "declare2 alignment, contiguity, and longest prefix" {
   assert_eq(@TypeGpu.is_contiguous(@TypeGpu.Layout::F16, uni), true) catch {
     err => abort(err.to_string())
   }
-  assert_eq(@TypeGpu.is_contiguous(@TypeGpu.Layout::Vec3h, sto), false) catch {
+  assert_eq(@TypeGpu.is_contiguous(@TypeGpu.Layout::Vec3h, sto), true) catch {
     err => abort(err.to_string())
   }
   // Arrays depend on the space's element stride.
@@ -503,7 +503,7 @@ test "declare2 alignment, contiguity, and longest prefix" {
   assert_eq(@TypeGpu.is_contiguous(f32_arr, sto), true) catch {
     err => abort(err.to_string())
   }
-  assert_eq(@TypeGpu.is_contiguous(f32_arr, uni), false) catch {
+  assert_eq(@TypeGpu.is_contiguous(f32_arr, uni), true) catch {
     err => abort(err.to_string())
   }
   assert_eq(
@@ -583,7 +583,7 @@ test "declare2 alignment, contiguity, and longest prefix" {
   assert_eq(@TypeGpu.longest_contiguous_prefix(three, uni), 12) catch {
     err => abort(err.to_string())
   }
-  assert_eq(@TypeGpu.longest_contiguous_prefix(f32_arr, uni), 4) catch {
+  assert_eq(@TypeGpu.longest_contiguous_prefix(f32_arr, uni), 16) catch {
     err => abort(err.to_string())
   }
   assert_eq(@TypeGpu.longest_contiguous_prefix(f32_arr, sto), 16) catch {
@@ -815,7 +815,7 @@ test "declare2 create_buffer2 honors raw usages and space minimums" {
       @TypeGpu.Layout::ArrayOf(@TypeGpu.Layout::F32, 4),
       @gpu.BUFFER_USAGE_VERTEX,
     ),
-    64,
+    16,
   ) catch {
     err => abort(err.to_string())
   }

@@ -286,10 +286,46 @@ test "round2 is_host_shareable uniform nested structs and aligned runtime" {
   ) catch {
     err => abort(err.to_string())
   }
-  // Uniform scalar arrays stride by 16 under uniform rules.
+  // Bare scalar uniform array fails WGSL %16 stride check; Vec4f / Aligned(16, F32) pass.
   assert_eq(
     @TypeGpu.is_host_shareable(
       @TypeGpu.Layout::ArrayOf(@TypeGpu.Layout::F32, 4),
+      @TypeGpu.AddressSpace::Uniform,
+    ),
+    false,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(
+    @TypeGpu.is_host_shareable(
+      @TypeGpu.Layout::ArrayOf(@TypeGpu.Layout::Vec4f, 4),
+      @TypeGpu.AddressSpace::Uniform,
+    ),
+    true,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  // Directly decorated ArrayOf elements are invalid WGSL; wrap in StructOf instead.
+  assert_eq(
+    @TypeGpu.is_host_shareable(
+      @TypeGpu.Layout::ArrayOf(
+        @TypeGpu.Layout::Aligned(16, @TypeGpu.Layout::F32),
+        4,
+      ),
+      @TypeGpu.AddressSpace::Uniform,
+    ),
+    false,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(
+    @TypeGpu.is_host_shareable(
+      @TypeGpu.Layout::ArrayOf(
+        @TypeGpu.StructOf("WrappedAligned", [
+          ("v", @TypeGpu.Layout::Aligned(16, @TypeGpu.Layout::F32)),
+        ]),
+        4,
+      ),
       @TypeGpu.AddressSpace::Uniform,
     ),
     true,

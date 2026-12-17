@@ -719,6 +719,52 @@ pub fn create_render_pipeline2(
 }
 
 ///|
+fn wgsl_storage_elem_min_size(elem : WgslType) -> UInt64? {
+  match elem {
+    F16 => Some(2UL)
+    F32 | I32 | U32 | Bool | AtomicU32 | AtomicI32 | Vec2h => Some(4UL)
+    Vec2f | Vec2i | Vec2u | Vec3h | Vec4h => Some(8UL)
+    Vec3f | Vec4f | Vec3i | Vec4i | Vec3u | Vec4u | Mat2x2f => Some(16UL)
+    Mat3x3f => Some(48UL)
+    Mat4f => Some(64UL)
+    _ => None
+  }
+}
+
+///|
+fn wgsl_param_align_size(ty : WgslType) -> (Int32, Int32) {
+  match ty {
+    F16 => (2, 2)
+    F32 | I32 | U32 | Bool => (4, 4)
+    Vec2h => (4, 4)
+    Vec3h => (8, 6)
+    Vec4h => (8, 8)
+    Vec2f | Vec2i | Vec2u | Vec2b => (8, 8)
+    Vec3f | Vec3i | Vec3u | Vec3b => (16, 12)
+    Vec4f | Vec4i | Vec4u | Vec4b => (16, 16)
+    Mat2x2f => (8, 16)
+    Mat3x3f => (16, 48)
+    Mat4f => (16, 64)
+    _ => (4, 4)
+  }
+}
+
+///|
+fn compute_uniform_params_min_size(f : GpuFn) -> UInt64 {
+  let mut cursor = 0
+  let mut max_align = 1
+  for i in 0..<f.params.length() {
+    if compute_builtin_for_index(f, i) is None {
+      let (a, sz) = wgsl_param_align_size(f.params[i].ty)
+      max_align = max_align.max(a)
+      cursor = round_up(cursor, a) + sz
+    }
+  }
+  let total = round_up(cursor, max_align)
+  total.max(2).to_uint64()
+}
+
+///|
 /// Derive an explicit `@group(0)` bind group layout for a compute
 /// fn from its declared storage buffers (binding = declaration
 /// index, mirroring lowering) plus the `<fn>_params` uniform when
@@ -728,18 +774,15 @@ pub fn create_render_pipeline2(
 /// `ReadOnlyStorage` entry (`"readonly_storage"` kind; a plain
 /// writable `Storage` entry would fail WebGPU validation against
 /// `var<storage, read>`), a written one a `Storage` entry
-/// (`"storage"` kind). Entries carry no minimum binding size
-/// (the declarations are runtime-sized `WgslType`s with no
-/// `Layout` available to size them).
+/// (`"storage"` kind).
 ///
-/// Group-equivalence caveat: these entries use
-/// `min_binding_size: None` while `declare_bind_group` uses
-/// `Some(min_binding_size_of(...))`, and WebGPU group equivalence
-/// requires `minBindingSize` to match exactly — pipelines and
-/// bind groups derived through the two paths do not mix unless
-/// they share the same `GpuBindGroupLayout` object (pass this
-/// layout to the bind-group creation, or use
-/// `pipeline.get_bind_group_layout(0)`).
+/// Each storage entry carries `min_binding_size` matching one WGSL
+/// array element stride (`wgsl_storage_elem_min_size`: e.g. `4` for
+/// `f32`, `8` for `vec3h`, `16` for `vec3f`/`vec4f`), and any
+/// `<fn>_u_params` uniform entry carries the exact aligned WGSL
+/// struct size (`compute_uniform_params_min_size`), matching
+/// `declare_bind_group` / `bind_group_layout_named` on equivalent
+/// layouts.
 ///
 /// The returned `NamedLayout` carries the storage names, the
 /// `<fn>_u_params` uniform variable name (as lowered), and kind
@@ -756,7 +799,7 @@ pub fn derive_compute_layout(
   let kinds : Map[UInt32, String] = Map([])
   let with_access = storage_with_access(f.storage, f.body)
   for i in 0..<with_access.length() {
-    let (name, _, access) = with_access[i]
+    let (name, elem, access) = with_access[i]
     let b = i.reinterpret_as_uint()
     let (binding_ty, kind) = if access == "read" {
       (@gpu.BufferBindingType::ReadOnlyStorage, "readonly_storage")
@@ -768,7 +811,7 @@ pub fn derive_compute_layout(
       visibility: @gpu.SHADER_STAGE_COMPUTE,
       layout: @gpu.BindingLayout::Buffer(binding_ty),
       has_dynamic_offset: false,
-      min_binding_size: None,
+      min_binding_size: wgsl_storage_elem_min_size(elem),
     })
     names[name] = b
     kinds[b] = kind
@@ -780,7 +823,7 @@ pub fn derive_compute_layout(
       visibility: @gpu.SHADER_STAGE_COMPUTE,
       layout: @gpu.BindingLayout::Buffer(@gpu.BufferBindingType::Uniform),
       has_dynamic_offset: false,
-      min_binding_size: None,
+      min_binding_size: Some(compute_uniform_params_min_size(f)),
     })
     kinds[b] = "uniform"
     names[wgsl_emit_name(f.name) + "_u_params"] = b

@@ -2260,7 +2260,14 @@ fn eval_call(sim : Sim, callee : String, arg_exprs : Array[Expr]) -> SimValue {
       callee.clamped_view(start=first_dot + 1)
     }
     match bare_view {
-      "mat4f" | "inverseSqrt" | "faceForward" => true
+      "mat2f"
+      | "mat3f"
+      | "mat4f"
+      | "mat2x2f"
+      | "mat3x3f"
+      | "mat4x4f"
+      | "inverseSqrt"
+      | "faceForward" => true
       _ => false
     }
   } else {
@@ -2327,6 +2334,9 @@ fn dispatch_call(
   let name = match name0 {
     "inverseSqrt" => "inversesqrt"
     "faceForward" => "faceforward"
+    "mat2f" => "mat2x2f"
+    "mat3f" => "mat3x3f"
+    "mat4f" => "mat4x4f"
     _ => name0
   }
   // Constructors first: scalar conversions and vecN constructors
@@ -2857,16 +2867,30 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
     "pack4x8snorm" => pack4x8(a1(name, args), name, Pack8Snorm)
     "pack2x16unorm" => pack2x16(a1(name, args), name, false)
     "pack2x16snorm" => pack2x16(a1(name, args), name, true)
-    "pack2x16float" =>
-      abort("simulate: 'pack2x16float' needs f16 conversion (simulate v1)")
+    "pack2x16float" => {
+      let v = a1(name, args)
+      let ca = comps_of(v, name)
+      if ca.length() != 2 {
+        abort(
+          "simulate: 'pack2x16float' expects vec2f, got \{ca.length()} components",
+        )
+      }
+      let lo = double_to_f16_bits(ca[0]).to_uint()
+      let hi = double_to_f16_bits(ca[1]).to_uint()
+      UInt(lo | (hi << 16))
+    }
     "unpack4xU8" => unpack4x8(a1(name, args), name, PackU8)
     "unpack4xI8" => unpack4x8(a1(name, args), name, PackI8)
     "unpack4x8unorm" => unpack4x8(a1(name, args), name, Pack8Unorm)
     "unpack4x8snorm" => unpack4x8(a1(name, args), name, Pack8Snorm)
     "unpack2x16unorm" => unpack2x16(a1(name, args), name, false)
     "unpack2x16snorm" => unpack2x16(a1(name, args), name, true)
-    "unpack2x16float" =>
-      abort("simulate: 'unpack2x16float' needs f16 conversion (simulate v1)")
+    "unpack2x16float" => {
+      let bits = to_uint32(a1(name, args), name)
+      let lo = (bits & 0xFFFFU).to_uint16()
+      let hi = ((bits >> 16) & 0xFFFFU).to_uint16()
+      VecF([decl_f16_bits_to_double(lo), decl_f16_bits_to_double(hi)])
+    }
     // --- Bitcast aliases. ---
     "bitcastU32toF32" =>
       Scalar(bitcast_u32_to_f32(to_uint32(a1(name, args), name)))
@@ -2890,7 +2914,7 @@ fn unsupported_builtin_msg(name : String) -> String {
   } else {
     "simulate: builtin '" +
     name +
-    "' not implemented in simulate v1 (supported: componentwise float/int math, transcendentals, geometric, bit ops, pack4x8/pack2x16 non-f16, select/logic)"
+    "' not implemented in simulate v1 (supported: componentwise float/int math, transcendentals, geometric, bit ops, pack4x8/pack2x16, select/logic)"
   }
 }
 

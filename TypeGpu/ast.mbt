@@ -2,7 +2,7 @@
 /// Typed shader AST mirroring the `tinyest` serialized form used by
 /// the TypeScript TypeGPU build plugin (see `tinyest.mbt` for the
 /// wire encoding and numeric kind codes). The MoonBit generator
-/// (`scripts/gen_typegpu.mbtx`) produces these nodes from marked
+/// (`scripts/prebuild.mbtx`) produces these nodes from marked
 /// MoonBit functions; hand-written code may also build them directly.
 
 ///|

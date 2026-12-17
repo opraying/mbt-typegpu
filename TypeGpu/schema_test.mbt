@@ -294,7 +294,14 @@ test "schema unstructof: packed offsets, size, pack bytes" {
   assert_eq(@TypeGpu.size_of(u, Uniform), 20) catch {
     err => abort(err.to_string())
   }
-  assert_eq(@TypeGpu.align_of(u, Uniform), 16) catch {
+  assert_eq(@TypeGpu.align_of(u, Uniform), 1) catch {
+    err => abort(err.to_string())
+  }
+  let u_aligned = @TypeGpu.Layout::UnstructOf([
+    ("a", @TypeGpu.Layout::Aligned(16, @TypeGpu.Layout::F32)),
+    ("b", @TypeGpu.Layout::Vec3f),
+  ])
+  assert_eq(@TypeGpu.align_of(u_aligned, Uniform), 16) catch {
     err => abort(err.to_string())
   }
   assert_eq(
@@ -362,14 +369,18 @@ test "schema disarrayof: packed stride vs arrayof stride" {
 ///|
 test "schema arrayof stride: uniform vs storage (pinned)" {
   let arr = @TypeGpu.Layout::ArrayOf(@TypeGpu.Layout::F32, 4)
-  // Uniform: array alignment bumps to 16, so stride 16 * 4 = 64.
-  assert_eq(@TypeGpu.stride_of(arr, Uniform), 16) catch {
+  // Both spaces use element alignment (align 4, stride 4, size 16);
+  // uniform array shareability fails WGSL %16 stride rule.
+  assert_eq(@TypeGpu.stride_of(arr, Uniform), 4) catch {
     err => abort(err.to_string())
   }
-  assert_eq(@TypeGpu.size_of(arr, Uniform), 64) catch {
+  assert_eq(@TypeGpu.size_of(arr, Uniform), 16) catch {
     err => abort(err.to_string())
   }
-  assert_eq(@TypeGpu.align_of(arr, Uniform), 16) catch {
+  assert_eq(@TypeGpu.align_of(arr, Uniform), 4) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(@TypeGpu.is_host_shareable(arr, Uniform), false) catch {
     err => abort(err.to_string())
   }
   // Storage: element alignment governs, stride 4 * 4 = 16.
@@ -380,6 +391,33 @@ test "schema arrayof stride: uniform vs storage (pinned)" {
     err => abort(err.to_string())
   }
   assert_eq(@TypeGpu.align_of(arr, Storage), 4) catch {
+    err => abort(err.to_string())
+  }
+  let aligned_arr = @TypeGpu.Layout::ArrayOf(
+    @TypeGpu.Layout::Aligned(16, @TypeGpu.Layout::F32),
+    4,
+  )
+  assert_eq(@TypeGpu.stride_of(aligned_arr, Uniform), 16) catch {
+    err => abort(err.to_string())
+  }
+  // Decorated array elements are forbidden by WGSL; wrap in a StructOf instead.
+  assert_eq(@TypeGpu.is_host_shareable(aligned_arr, Uniform), false) catch {
+    err => abort(err.to_string())
+  }
+  let struct_cell_arr = @TypeGpu.Layout::ArrayOf(
+    @TypeGpu.StructOf("AlignedCell", [
+      ("v", @TypeGpu.Layout::Aligned(16, @TypeGpu.Layout::F32)),
+    ]),
+    4,
+  )
+  assert_eq(@TypeGpu.is_host_shareable(struct_cell_arr, Uniform), true) catch {
+    err => abort(err.to_string())
+  }
+  let vec4_arr = @TypeGpu.Layout::ArrayOf(@TypeGpu.Layout::Vec4f, 4)
+  assert_eq(@TypeGpu.stride_of(vec4_arr, Uniform), 16) catch {
+    err => abort(err.to_string())
+  }
+  assert_eq(@TypeGpu.is_host_shareable(vec4_arr, Uniform), true) catch {
     err => abort(err.to_string())
   }
 }

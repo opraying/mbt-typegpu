@@ -524,8 +524,7 @@ pub fn comptime_only_builtin(name : String) -> Bool {
 /// for the `Vec3*`/`Vec4*` families (including identity pairs).
 /// Unsupported (`None`): `Bool` (scalar or via any future bool
 /// vector), `Mat4f`, `ArrayOf(_)`, cross-width pairs
-/// (`F32` <-> `Vec2f`, `Vec2f` <-> `Vec3f`), and f16 forms (no
-/// f16 `WgslType` variants exist yet).
+/// (`F32` <-> `Vec2f`, `Vec2f` <-> `Vec3f`).
 pub fn bitcast_wgsl(from : WgslType, to : WgslType) -> String? {
   let from_width = bitcast_width(from)
   let to_width = bitcast_width(to)

@@ -821,7 +821,9 @@ fn normalized_call_name(callee : String) -> String? {
   match bare_builtin_callee(callee) {
     "inverseSqrt" => Some("inversesqrt")
     "faceForward" => Some("faceforward")
-    "mat4f" => Some("mat4x4f")
+    "mat2f" | "mat2x2f" => Some("mat2x2f")
+    "mat3f" | "mat3x3f" => Some("mat3x3f")
+    "mat4f" | "mat4x4f" => Some("mat4x4f")
     _ => None
   }
 }
@@ -1478,6 +1480,9 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
       let ot = type_of(env, obj)
       match ot {
         ArrayOf(elem) => elem
+        Mat2x2f => Vec2f
+        Mat3x3f => Vec3f
+        Mat4f => Vec4f
         _ => if is_vec(ot) { component_ty(ot) } else { F32 }
       }
     }
@@ -1568,9 +1573,24 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
         "d.vec2b" | "vec2b" => Vec2b
         "d.vec3b" | "vec3b" => Vec3b
         "d.vec4b" | "vec4b" => Vec4b
-        "d.mat2x2f" | "mat2x2f" => Mat2x2f
-        "d.mat3x3f" | "mat3x3f" => Mat3x3f
-        "d.mat4f" | "mat4f" => Mat4f
+        "d.mat2x2f"
+        | "mat2x2f"
+        | "std.mat2x2f"
+        | "d.mat2f"
+        | "mat2f"
+        | "std.mat2f" => Mat2x2f
+        "d.mat3x3f"
+        | "mat3x3f"
+        | "std.mat3x3f"
+        | "d.mat3f"
+        | "mat3f"
+        | "std.mat3f" => Mat3x3f
+        "d.mat4f"
+        | "mat4f"
+        | "std.mat4f"
+        | "d.mat4x4f"
+        | "mat4x4f"
+        | "std.mat4x4f" => Mat4f
         "d.u32" | "u32" => U32
         "d.i32" | "i32" => I32
         "d.f32" | "f32" => F32
@@ -1642,9 +1662,24 @@ fn call_result_type(
     "d.vec2b" | "vec2b" => Vec2b
     "d.vec3b" | "vec3b" => Vec3b
     "d.vec4b" | "vec4b" => Vec4b
-    "d.mat2x2f" | "mat2x2f" => Mat2x2f
-    "d.mat3x3f" | "mat3x3f" => Mat3x3f
-    "d.mat4f" | "mat4f" => Mat4f
+    "d.mat2x2f"
+    | "mat2x2f"
+    | "std.mat2x2f"
+    | "d.mat2f"
+    | "mat2f"
+    | "std.mat2f" => Mat2x2f
+    "d.mat3x3f"
+    | "mat3x3f"
+    | "std.mat3x3f"
+    | "d.mat3f"
+    | "mat3f"
+    | "std.mat3f" => Mat3x3f
+    "d.mat4f"
+    | "mat4f"
+    | "std.mat4f"
+    | "d.mat4x4f"
+    | "mat4x4f"
+    | "std.mat4x4f" => Mat4f
     "d.u32" | "u32" => U32
     "d.i32" | "i32" => I32
     "d.f32" | "f32" => F32
@@ -1819,6 +1854,9 @@ fn lower_expr_typed(env : Env, expr : Expr) -> (String, WgslType) {
       let (obj_s, ot) = lower_expr_typed(env, obj)
       let ty = match ot {
         ArrayOf(elem) => elem
+        Mat2x2f => Vec2f
+        Mat3x3f => Vec3f
+        Mat4f => Vec4f
         _ => if is_vec(ot) { component_ty(ot) } else { F32 }
       }
       let s = match idx {
@@ -2106,6 +2144,8 @@ fn lower_expr_typed(env : Env, expr : Expr) -> (String, WgslType) {
                               let bare2 = match bare {
                                 "inverseSqrt" => "inversesqrt"
                                 "faceForward" => "faceforward"
+                                "mat2f" => "mat2x2f"
+                                "mat3f" => "mat3x3f"
                                 "mat4f" => "mat4x4f"
                                 other =>
                                   if env.sibling_rets.contains(other) {
@@ -2358,7 +2398,11 @@ fn lower_stmt(
       }
       out.write_string("\{pad}\{lower_target(env, target)} \{op} \{v};\n")
     }
+    ExprStmt(Call(callee, [])) if bare_builtin_callee(callee) == "discard" =>
+      out.write_string("\{pad}discard;\n")
     ExprStmt(e) => out.write_string("\{pad}\{lower_expr(env, e)};\n")
+    Return(Some(Call(callee, []))) if bare_builtin_callee(callee) == "discard" =>
+      out.write_string("\{pad}discard;\n")
     Return(Some(e)) =>
       out.write_string("\{pad}return \{lower_return_value(env, e)};\n")
     Return(None) => out.write_string("\{pad}return;\n")
@@ -3034,6 +3078,8 @@ fn lower_tail_stmt(
 ) -> Unit {
   let pad = indent_str(indent)
   match stmt {
+    ExprStmt(Call(callee, [])) if bare_builtin_callee(callee) == "discard" =>
+      out.write_string("\{pad}discard;\n")
     ExprStmt(e) =>
       out.write_string("\{pad}return \{lower_return_value(env, e)};\n")
     If(cond, then_block, else_block) => {

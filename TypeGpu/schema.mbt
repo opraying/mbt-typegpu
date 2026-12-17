@@ -115,11 +115,37 @@ fn round_up(v : Int32, align : Int32) -> Int32 {
 }
 
 ///|
+/// Custom alignment override of a layout (upstream
+/// `customAlignmentOf`), returning `n` when decorated via `Aligned`
+/// (recursing through `StructOf`/`UnstructOf` first field) and `1`
+/// for undecorated types.
+fn custom_align_of(layout : Layout) -> Int32 {
+  match layout {
+    Aligned(n, inner) => n.max(custom_align_of(inner))
+    Sized(_, inner) => custom_align_of(inner)
+    StructOf(_, fields) | UnstructOf(fields) =>
+      match fields {
+        [(_, f), ..] => custom_align_of(f)
+        [] => 1
+      }
+    _ => 1
+  }
+}
+
+///|
+fn has_layout_decorator(layout : Layout) -> Bool {
+  match layout {
+    Aligned(_, _) | Sized(_, _) => true
+    _ => false
+  }
+}
+
+///|
 /// WGSL alignment of a layout in an address space. `Aligned(n, x)`
-/// reports `max(n, align_of(x))`. `UnstructOf` reports the maximum
-/// field alignment (1 for an empty field list); `DisarrayOf`
-/// reports the element alignment with no uniform bump (packed,
-/// vertex-only form).
+/// reports `max(n, align_of(x))`. Empty `StructOf` has alignment
+/// `1`. `UnstructOf` reports the first field's custom alignment (`1` when
+/// undecorated or empty); `ArrayOf` and `DisarrayOf` report
+/// `align_of(elem, space)`.
 pub fn align_of(layout : Layout, space : AddressSpace) -> Int32 {
   match layout {
     F32 | I32 | U32 | Bool => 4
@@ -131,19 +157,11 @@ pub fn align_of(layout : Layout, space : AddressSpace) -> Int32 {
     Vec3h | Vec4h => 8
     Mat2f => 8
     Mat3f | Mat4f => 16
-    ArrayOf(elem, _) => {
-      let ea = align_of(elem, space)
-      match space {
-        Uniform => ea.max(16)
-        Storage => ea
-      }
-    }
+    ArrayOf(elem, _) => align_of(elem, space)
     DisarrayOf(elem, _) => align_of(elem, space)
-    // No uniform bump (unlike `ArrayOf`): runtime arrays are not
-    // legal in uniform space at all (see `is_host_shareable`).
     RuntimeArrayOf(elem) => align_of(elem, space)
     StructOf(_, fields) => {
-      let mut m = if fields.is_empty() { 4 } else { 1 }
+      let mut m = 1
       for (_, f) in fields {
         let base_a = align_of(f, space)
         let nested_a = if space == Uniform && is_struct_layout(f) {
@@ -155,13 +173,11 @@ pub fn align_of(layout : Layout, space : AddressSpace) -> Int32 {
       }
       m
     }
-    UnstructOf(fields) => {
-      let mut m = 1
-      for (_, f) in fields {
-        m = m.max(align_of(f, space))
+    UnstructOf(fields) =>
+      match fields {
+        [(_, f), ..] => custom_align_of(f)
+        [] => 1
       }
-      m
-    }
     Aligned(n, inner) => n.max(align_of(inner, space))
     Sized(_, inner) => align_of(inner, space)
   }
@@ -519,9 +535,12 @@ fn host_shareable_inner(
   match layout {
     Bool => false
     RuntimeArrayOf(elem) =>
-      allow_runtime && host_shareable_inner(elem, space, false)
+      allow_runtime &&
+      !has_layout_decorator(elem) &&
+      host_shareable_inner(elem, space, false)
     ArrayOf(elem, count) =>
       count >= 1 &&
+      !has_layout_decorator(elem) &&
       host_shareable_inner(elem, space, false) &&
       (match space {
         // WGSL uniform arrays require a 16-byte-multiple stride,

@@ -43,20 +43,12 @@ fn exp(x : Double) -> Double {
 
 ///|
 fn sqrt(x : Double) -> Double {
-  if x <= 0.0 {
-    0.0
-  } else {
-    let mut r = x
-    for _ in 0..<10 {
-      r = 0.5 * (r + x / r)
-    }
-    r
-  }
+  x.sqrt()
 }
 
 ///|
 fn floor(x : Double) -> Double {
-  x.to_int().to_double()
+  x.floor()
 }
 
 ///|

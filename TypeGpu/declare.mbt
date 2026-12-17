@@ -1174,13 +1174,13 @@ fn decl_packed_size(layout : Layout, space : AddressSpace) -> Int32 {
 
 ///|
 /// Whether `layout` packs with no padding anywhere in `space`
-/// (upstream `d.isContiguous` equivalent, as defined here):
-/// - leaves are contiguous except the `vec3*` forms and `Mat3f`,
-///   whose WGSL slot is padded to their 16-byte alignment/column
-///   stride (packed component bytes < footprint);
+/// (upstream `d.isContiguous` equivalent):
+/// - all scalar and vector leaves (including `Vec3*`, whose
+///   `size == trueSize` with no internal padding) are contiguous;
+///   only `Mat3f` has 16-byte padded columns (`48 > 36`);
 /// - `ArrayOf` is contiguous when its element is and the element
-///   stride (`stride_of`) equals the packed element size (uniform
-///   arrays of scalars fail this: 16-byte stride);
+///   stride (`stride_of`) equals the packed element size (arrays of
+///   `Vec3*` fail this because their stride rounds up to 16);
 /// - `DisarrayOf`/`UnstructOf` are packed by construction, so they
 ///   are contiguous exactly when their elements/fields are;
 /// - `StructOf` is contiguous when every field is, each field sits
@@ -1192,8 +1192,18 @@ fn decl_packed_size(layout : Layout, space : AddressSpace) -> Int32 {
 pub fn is_contiguous(layout : Layout, space : AddressSpace) -> Bool {
   match layout {
     F32 | I32 | U32 | Bool | F16 => true
-    Vec2f | Vec4f | Vec2i | Vec4i | Vec2u | Vec4u | Vec2h | Vec4h => true
-    Vec3f | Vec3i | Vec3u | Vec3h => false
+    Vec2f
+    | Vec3f
+    | Vec4f
+    | Vec2i
+    | Vec3i
+    | Vec4i
+    | Vec2u
+    | Vec3u
+    | Vec4u
+    | Vec2h
+    | Vec3h
+    | Vec4h => true
     Mat2f | Mat4f => true
     Mat3f => false
     ArrayOf(elem, count) =>
