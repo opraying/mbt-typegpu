@@ -452,3 +452,431 @@ test "gpu live: boids step matches simulate on real Metal" {
   }
   assert_eq(device.take_uncaptured_errors(), [])
 }
+
+///|
+test "gpu live: m2a struct storage array + while + resolve_module matches simulate on real Metal" {
+  let exec = @GpuLiveTest.new_executor()
+  defer exec.destroy()
+  let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
+
+  let boid_ty = @TypeGpu.WgslType::Struct("Boid", [
+    ("pos", @TypeGpu.WgslType::Vec2f),
+    ("vel", @TypeGpu.WgslType::Vec2f),
+  ])
+  let helper_b = @TypeGpu.GpuFn::new(
+    "m2a_scale_vel",
+    params=[
+      { name: "v", ty: @TypeGpu.WgslType::Vec2f, },
+      { name: "s", ty: @TypeGpu.WgslType::F32, },
+    ],
+    ret=Some(@TypeGpu.WgslType::Vec2f),
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Mul,
+            @TypeGpu.Expr::Var("v"),
+            @TypeGpu.Expr::Var("s"),
+          ),
+        ),
+      ),
+    ]),
+  )
+  let step_pos = @TypeGpu.GpuFn::new(
+    "m2a_step_pos",
+    params=[
+      { name: "p", ty: @TypeGpu.WgslType::Vec2f, },
+      { name: "v", ty: @TypeGpu.WgslType::Vec2f, },
+      { name: "step_dt", ty: @TypeGpu.WgslType::F32, },
+    ],
+    ret=Some(@TypeGpu.WgslType::Vec2f),
+    deps=[helper_b],
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Add,
+            @TypeGpu.Expr::Var("p"),
+            @TypeGpu.Expr::Call("m2a_scale_vel", [
+              @TypeGpu.Expr::Var("v"),
+              @TypeGpu.Expr::Var("step_dt"),
+            ]),
+          ),
+        ),
+      ),
+    ]),
+  )
+  let f = @TypeGpu.GpuFn::new(
+    "m2a_boids_while",
+    params=[{ name: "gid", ty: @TypeGpu.WgslType::Vec3u, }],
+    param_attrs=[
+      {
+        location: None,
+        builtin: Some("global_invocation_id"),
+        interpolate: None,
+      },
+    ],
+    entry=@TypeGpu.EntryKind::Compute(4, 1, 1),
+    bindings=[
+      {
+        group: 0U,
+        binding: 0U,
+        name: "boids",
+        kind: @TypeGpu.BindingKind::StorageReadWrite(boid_ty),
+      },
+      {
+        group: 0U,
+        binding: 1U,
+        name: "dt",
+        kind: @TypeGpu.BindingKind::Uniform(@TypeGpu.WgslType::F32),
+      },
+    ],
+    deps=[step_pos],
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Let(
+        "idx",
+        false,
+        @TypeGpu.Expr::Member(@TypeGpu.Expr::Var("gid"), "x"),
+      ),
+      @TypeGpu.Stmt::Let("k", true, @TypeGpu.Expr::Num("0")),
+      @TypeGpu.Stmt::While(
+        @TypeGpu.Expr::Bin(
+          @TypeGpu.BinOp::Lt,
+          @TypeGpu.Expr::Var("k"),
+          @TypeGpu.Expr::Num("3"),
+        ),
+        @TypeGpu.Stmt::Block([
+          @TypeGpu.Stmt::Assign(
+            @TypeGpu.Expr::Member(
+              @TypeGpu.Expr::Index(
+                @TypeGpu.Expr::Var("boids"),
+                @TypeGpu.Expr::Var("idx"),
+              ),
+              "pos",
+            ),
+            "=",
+            @TypeGpu.Expr::Call("m2a_step_pos", [
+              @TypeGpu.Expr::Member(
+                @TypeGpu.Expr::Index(
+                  @TypeGpu.Expr::Var("boids"),
+                  @TypeGpu.Expr::Var("idx"),
+                ),
+                "pos",
+              ),
+              @TypeGpu.Expr::Member(
+                @TypeGpu.Expr::Index(
+                  @TypeGpu.Expr::Var("boids"),
+                  @TypeGpu.Expr::Var("idx"),
+                ),
+                "vel",
+              ),
+              @TypeGpu.Expr::Var("dt"),
+            ]),
+          ),
+          @TypeGpu.Stmt::Assign(
+            @TypeGpu.Expr::Var("k"),
+            "+=",
+            @TypeGpu.Expr::Num("1"),
+          ),
+        ]),
+      ),
+    ]),
+  )
+
+  let pipeline = @TypeGpu.create_compute_pipeline2(
+    device,
+    f,
+    [],
+    label="m2a-boids",
+  )
+  defer pipeline.release()
+  let layouts = @TypeGpu.derive_bind_group_layouts(
+    device,
+    [f],
+    label="m2a-boids-bgl",
+  )
+  defer (for nl in layouts {
+    nl.layout.release()
+  })
+  assert_eq(layouts.length(), 1)
+
+  let init_pos : Array[(Double, Double)] = [
+    (0.0, 1.0),
+    (2.0, -1.0),
+    (-3.0, 4.0),
+    (10.0, -5.0),
+  ]
+  let init_vel : Array[(Double, Double)] = [
+    (0.5, -0.25),
+    (1.0, 0.5),
+    (0.25, 0.75),
+    (-1.5, 2.0),
+  ]
+  let boid_layout = @TypeGpu.StructOf("Boid", [
+    ("pos", @TypeGpu.Layout::Vec2f),
+    ("vel", @TypeGpu.Layout::Vec2f),
+  ])
+  let boid_elems : Array[@TypeGpu.Value] = Array::makei(4, i => {
+    @TypeGpu.Value::FieldsOf([
+      @TypeGpu.Value::VecOf([init_pos[i].0, init_pos[i].1]),
+      @TypeGpu.Value::VecOf([init_vel[i].0, init_vel[i].1]),
+    ])
+  })
+  let boids_buf = @GpuLiveTest.storage_buf(
+    device,
+    @TypeGpu.Layout::RuntimeArrayOf(boid_layout),
+    @TypeGpu.Value::ElemsOf(boid_elems),
+    label="m2a-boids",
+  )
+  defer boids_buf.destroy()
+  let dt_val = 0.1
+  let dt_buf = root.uniform_buffer(
+    @TypeGpu.Layout::F32,
+    @TypeGpu.Value::ScalarF(dt_val),
+    label="m2a-dt",
+  )
+  let bg = device.create_bind_group(layouts[0].layout, [
+    { binding: 0U, resource: boids_buf.as_binding(), },
+    { binding: 1U, resource: dt_buf.as_binding(), },
+  ])
+  defer bg.release()
+
+  let encoder = device.create_command_encoder(label="m2a-boids-step")
+  let pass = encoder.begin_compute_pass()
+  pass.set_pipeline(pipeline)
+  pass.set_bind_group(0U, bg)
+  pass.dispatch_workgroups(1U)
+  pass.end()
+  let cmd = encoder.finish()
+  ignore(device.submit([cmd]))
+
+  let out = boids_buf.read()
+  assert_eq(out.length(), 64)
+
+  // CPU simulate reference via simulate_module (per global invocation).
+  let sim_boids : Array[@TypeGpu.SimValue] = Array::makei(4, i => {
+    @TypeGpu.SimValue::Struct({
+      "pos": @TypeGpu.SimValue::VecF([init_pos[i].0, init_pos[i].1]),
+      "vel": @TypeGpu.SimValue::VecF([init_vel[i].0, init_vel[i].1]),
+    })
+  })
+  let externals : Map[String, @TypeGpu.SimValue] = {
+    "boids": @TypeGpu.SimValue::Elems(sim_boids),
+    "dt": @TypeGpu.SimValue::Scalar(dt_val),
+  }
+  for i in 0..<4 {
+    ignore(
+      @TypeGpu.simulate_module(
+        [helper_b, step_pos, f],
+        "m2a_boids_while",
+        [@TypeGpu.SimValue::VecU([i.reinterpret_as_uint(), 0U, 0U])],
+        externals~,
+      ),
+    )
+  }
+  let sim_after = match externals.get("boids") {
+    Some(@TypeGpu.SimValue::Elems(xs)) => xs
+    _ => abort("simulate m2a_boids_while: boids missing")
+  }
+  for i in 0..<4 {
+    let base = i * 16
+    let gx = @GpuLiveTest.f32_bits_le(out, base)
+    let gy = @GpuLiveTest.f32_bits_le(out, base + 4)
+    let gvx = @GpuLiveTest.f32_bits_le(out, base + 8)
+    let gvy = @GpuLiveTest.f32_bits_le(out, base + 12)
+    let (spos, svel) = match sim_after[i] {
+      @TypeGpu.SimValue::Struct(fields) =>
+        match (fields.get("pos"), fields.get("vel")) {
+          (Some(@TypeGpu.SimValue::VecF(p)), Some(@TypeGpu.SimValue::VecF(v))) =>
+            (p, v)
+          _ => abort("simulate boid pos/vel malformed")
+        }
+      _ => abort("simulate boid entry malformed")
+    }
+    assert_true((gx - spos[0]).abs() < 0.00001)
+    assert_true((gy - spos[1]).abs() < 0.00001)
+    assert_true((gvx - svel[0]).abs() < 0.00001)
+    assert_true((gvy - svel[1]).abs() < 0.00001)
+  }
+  assert_eq(device.take_uncaptured_errors(), [])
+}
+
+///|
+test "gpu live: m2a texture + sampler + uniform + discard render pass on real Metal" {
+  let exec = @GpuLiveTest.new_executor()
+  defer exec.destroy()
+  let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
+
+  let vert = @TypeGpu.full_screen_triangle_uv()
+  let frag = @TypeGpu.GpuFn::new(
+    "m2a_tex_frag",
+    params=[{ name: "uv", ty: @TypeGpu.WgslType::Vec2f, }],
+    param_attrs=[{ location: Some(0), builtin: None, interpolate: None, }],
+    ret=Some(@TypeGpu.WgslType::Vec4f),
+    entry=@TypeGpu.EntryKind::Fragment,
+    as_entry=true,
+    bindings=[
+      {
+        group: 0U,
+        binding: 0U,
+        name: "tex",
+        kind: @TypeGpu.BindingKind::Texture(@TypeGpu.WgslType::Texture2d),
+      },
+      {
+        group: 0U,
+        binding: 1U,
+        name: "samp",
+        kind: @TypeGpu.BindingKind::Sampler,
+      },
+      {
+        group: 0U,
+        binding: 2U,
+        name: "tint",
+        kind: @TypeGpu.BindingKind::Uniform(@TypeGpu.WgslType::Vec4f),
+      },
+    ],
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::If(
+        @TypeGpu.Expr::Log(
+          @TypeGpu.LogOp::And,
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Lt,
+            @TypeGpu.Expr::Member(@TypeGpu.Expr::Var("uv"), "x"),
+            @TypeGpu.Expr::Num("0.5"),
+          ),
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Lt,
+            @TypeGpu.Expr::Member(@TypeGpu.Expr::Var("uv"), "y"),
+            @TypeGpu.Expr::Num("0.5"),
+          ),
+        ),
+        @TypeGpu.Stmt::Block([
+          @TypeGpu.Stmt::ExprStmt(@TypeGpu.Expr::Call("discard", [])),
+        ]),
+        None,
+      ),
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Mul,
+            @TypeGpu.Expr::Call("textureSample", [
+              @TypeGpu.Expr::Var("tex"),
+              @TypeGpu.Expr::Var("samp"),
+              @TypeGpu.Expr::Var("uv"),
+            ]),
+            @TypeGpu.Expr::Var("tint"),
+          ),
+        ),
+      ),
+    ]),
+  )
+
+  let layouts = @TypeGpu.derive_bind_group_layouts(
+    device,
+    [vert, frag],
+    label="m2a-tex-bgl",
+  )
+  defer (for nl in layouts {
+    nl.layout.release()
+  })
+  let desc = @TypeGpu.PipelineDesc::new(
+    vert,
+    fragment=frag,
+    bind_groups=layouts,
+  )
+  let pipeline = root.render_pipeline(desc, label="m2a-tex-pipe")
+
+  // 2x2 RGBA8 source texture (row 0 = top v<0.5, row 1 = bottom v>=0.5):
+  //   (0,0): (11,22,33,255)   [discarded quadrant]
+  //   (1,0): (255,0,0,255)    [Red -> bottom-right in 4x4 target]
+  //   (0,1): (0,255,0,255)    [Green -> top-left in 4x4 target]
+  //   (1,1): (0,0,255,255)    [Blue -> top-right in 4x4 target]
+  let src_tex = root.texture2(
+    2,
+    2,
+    @gpu.TextureFormat::RGBA8Unorm,
+    usages=@gpu.TEXTURE_USAGE_TEXTURE_BINDING | @gpu.TEXTURE_USAGE_COPY_DST,
+    label="m2a-src-tex",
+  )
+  let src_view = root.texture_view(src_tex)
+  let src_bytes = Bytes::from_array([
+    b'\x0b', b'\x16', b'\x21', b'\xff', b'\xff', b'\x00', b'\x00', b'\xff', b'\x00',
+    b'\xff', b'\x00', b'\xff', b'\x00', b'\x00', b'\xff', b'\xff',
+  ])
+  device.write_texture(src_tex, src_bytes[:], bytes_per_row=8U)
+
+  let samp = device.create_sampler(
+    mag_filter=@gpu.FilterMode::Nearest,
+    min_filter=@gpu.FilterMode::Nearest,
+    label="m2a-nearest",
+  )
+  defer samp.release()
+
+  let tint_buf = root.uniform_buffer(
+    @TypeGpu.Layout::Vec4f,
+    @TypeGpu.Value::VecOf([1.0, 1.0, 1.0, 1.0]),
+    label="m2a-tint",
+  )
+
+  let bg = device.create_bind_group(layouts[0].layout, [
+    { binding: 0U, resource: src_view.as_binding(), },
+    { binding: 1U, resource: samp.as_binding(), },
+    { binding: 2U, resource: tint_buf.as_binding(), },
+  ])
+  defer bg.release()
+
+  let dst_tex = root.texture2(
+    4,
+    4,
+    @gpu.TextureFormat::RGBA8Unorm,
+    usages=@gpu.TEXTURE_USAGE_RENDER_ATTACHMENT | @gpu.TEXTURE_USAGE_COPY_SRC,
+    label="m2a-dst-tex",
+  )
+  let dst_view = root.texture_view(dst_tex)
+  let encoder = device.create_command_encoder(label="m2a-render")
+  let pass = encoder.begin_render_pass([
+    Some({
+      view: dst_view.handle,
+      resolve_target: None,
+      load: @gpu.LoadOp::Clear,
+      store: @gpu.StoreOp::Store,
+      clear: { r: 0.0, g: 0.0, b: 0.0, a: 0.0, },
+    }),
+  ])
+  pass.set_pipeline(pipeline)
+  pass.set_bind_group(0U, bg)
+  pass.draw(3U)
+  pass.end()
+  let cmd = encoder.finish()
+  ignore(device.submit([cmd]))
+
+  let rgba = dst_tex.read_rgba8()
+  assert_eq(rgba.length(), 64)
+  for py in 0..<4 {
+    for px in 0..<4 {
+      let off = (py * 4 + px) * 4
+      let r = rgba[off].to_int()
+      let g = rgba[off + 1].to_int()
+      let b = rgba[off + 2].to_int()
+      let a = rgba[off + 3].to_int()
+      if px < 2 && py < 2 {
+        // Top-left: u < 0.5, v > 0.5 => Green (0, 255, 0, 255)
+        assert_eq((r, g, b, a), (0, 255, 0, 255))
+      } else if px >= 2 && py < 2 {
+        // Top-right: u > 0.5, v > 0.5 => Blue (0, 0, 255, 255)
+        assert_eq((r, g, b, a), (0, 0, 255, 255))
+      } else if px < 2 && py >= 2 {
+        // Bottom-left: u < 0.5, v < 0.5 => Discarded => clear (0, 0, 0, 0)
+        assert_eq((r, g, b, a), (0, 0, 0, 0))
+      } else {
+        // Bottom-right: u > 0.5, v < 0.5 => Red (255, 0, 0, 255)
+        assert_eq((r, g, b, a), (255, 0, 0, 255))
+      }
+    }
+  }
+  assert_eq(device.take_uncaptured_errors(), [])
+}

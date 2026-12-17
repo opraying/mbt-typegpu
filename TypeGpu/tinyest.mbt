@@ -487,6 +487,13 @@ fn write_stmt(stmt : Stmt, out : StringBuilder) -> Unit {
       write_target(target, out)
       out.write_char(']')
     }
+    While(cond, body) => {
+      out.write_string("[15,")
+      write_expr(cond, out)
+      out.write_char(',')
+      write_block(body, out)
+      out.write_char(']')
+    }
   }
 }
 

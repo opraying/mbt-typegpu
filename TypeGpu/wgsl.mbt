@@ -45,6 +45,23 @@ fn type_name(ty : WgslType) -> String {
       "texture_storage_2d<\{format}, \{access}>"
     SamplerT => "sampler"
     ComparisonSamplerT => "sampler_comparison"
+    Struct(name, _) => wgsl_emit_name(name)
+    Ptr(space, inner) => {
+      let mut comma = -1
+      for i = 0; i < space.length(); i = i + 1 {
+        if space.code_unit_at(i) == 0x2C {
+          comma = i
+          break
+        }
+      }
+      if comma >= 0 {
+        let addr = space.clamped_view(start=0, end=comma).trim()
+        let acc = space.clamped_view(start=comma + 1).trim()
+        "ptr<\{addr}, \{type_name(inner)}, \{acc}>"
+      } else {
+        "ptr<\{space}, \{type_name(inner)}>"
+      }
+    }
   }
 }
 
@@ -431,6 +448,10 @@ priv struct Env {
   /// returns are skipped — they have no single `WgslType`). Consulted
   /// by `type_of` for cross-`GpuFn` calls before the `F32` fallback.
   sibling_rets : Map[String, WgslType]
+  /// Struct definitions in the current module (name -> ordered fields).
+  struct_defs : Map[String, Array[(String, WgslType)]]
+  /// Function's declared `ret` type (for `ObjectLit` return lowering to `Struct`).
+  ret_ty : WgslType?
   var_undo_names : Array[String]
   var_undo_prev : Array[WgslType?]
   alias_undo_names : Array[String]
@@ -1336,6 +1357,8 @@ fn ty_uses_f16(ty : WgslType) -> Bool {
   match ty {
     F16 | Vec2h | Vec3h | Vec4h => true
     ArrayOf(elem) => ty_uses_f16(elem)
+    Struct(_, fields) => fields.any(f => ty_uses_f16(f.1))
+    Ptr(_, inner) => ty_uses_f16(inner)
     _ => false
   }
 }
@@ -1396,7 +1419,34 @@ fn stmt_uses_f16(stmt : Stmt) -> Bool {
     Switch(disc, cases) =>
       expr_uses_f16(disc) || cases.any(c => stmt_uses_f16(c.1))
     Postfix(_, e) => expr_uses_f16(e)
+    While(c, b) => expr_uses_f16(c) || stmt_uses_f16(b)
     _ => false
+  }
+}
+
+///|
+fn binding_uses_f16(kind : BindingKind) -> Bool {
+  match kind {
+    Uniform(ty)
+    | StorageRead(ty)
+    | StorageReadWrite(ty)
+    | StorageStruct(ty)
+    | Texture(ty) => ty_uses_f16(ty)
+    Sampler | ComparisonSampler | StorageTexture(_, _) => false
+  }
+}
+
+///|
+fn var_uses_f16(sv : ShaderVar) -> Bool {
+  match sv {
+    Const(_, ty, init) => ty_uses_f16(ty) || expr_uses_f16(init)
+    Private(_, ty, init_opt) =>
+      ty_uses_f16(ty) ||
+      (match init_opt {
+        Some(e) => expr_uses_f16(e)
+        None => false
+      })
+    Workgroup(_, ty) => ty_uses_f16(ty)
   }
 }
 
@@ -1409,6 +1459,8 @@ fn fn_uses_f16(f : GpuFn) -> Bool {
   }) ||
   f.storage.any(s => ty_uses_f16(s.1)) ||
   f.ret_fields.any(rf => ty_uses_f16(rf.ty)) ||
+  f.bindings.any(b => binding_uses_f16(b.kind)) ||
+  f.module_vars.any(v => var_uses_f16(v)) ||
   stmt_uses_f16(f.body)
 }
 
@@ -1424,6 +1476,37 @@ fn is_hex_literal(text : String) -> Bool {
   len > start + 1 &&
   text.code_unit_at(start) == 0x30 &&
   (text.code_unit_at(start + 1) == 0x78 || text.code_unit_at(start + 1) == 0x58)
+}
+
+///|
+fn emit_member_prop(ot : WgslType, prop : String) -> String {
+  let unwrapped = match ot {
+    Ptr(_, inner) => inner
+    _ => ot
+  }
+  match unwrapped {
+    Struct(_, _) => wgsl_emit_name(prop)
+    _ => prop
+  }
+}
+
+///|
+fn resolve_member_type(ot : WgslType, prop : String) -> WgslType {
+  let unwrapped = match ot {
+    Ptr(_, inner) => inner
+    _ => ot
+  }
+  match unwrapped {
+    Struct(_, fields) => {
+      for pair in fields {
+        if pair.0 == prop {
+          return pair.1
+        }
+      }
+      F32
+    }
+    _ => if is_vec(unwrapped) { swizzle_type(unwrapped, prop) } else { F32 }
+  }
 }
 
 ///|
@@ -1476,14 +1559,22 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
         arith_result_type(at, bt)
       }
     }
-    Index(obj, _) => {
-      let ot = type_of(env, obj)
-      match ot {
-        ArrayOf(elem) => elem
-        Mat2x2f => Vec2f
-        Mat3x3f => Vec3f
-        Mat4f => Vec4f
-        _ => if is_vec(ot) { component_ty(ot) } else { F32 }
+    Index(obj, idx) => {
+      let ot0 = type_of(env, obj)
+      let ot = match ot0 {
+        Ptr(_, inner) => inner
+        _ => ot0
+      }
+      match (idx, ot) {
+        (Str(prop), Struct(_, _)) => resolve_member_type(ot, prop)
+        _ =>
+          match ot {
+            ArrayOf(elem) => elem
+            Mat2x2f => Vec2f
+            Mat3x3f => Vec3f
+            Mat4f => Vec4f
+            _ => if is_vec(ot) { component_ty(ot) } else { F32 }
+          }
       }
     }
     Member(obj, prop) => {
@@ -1547,10 +1638,8 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
               let ot = type_of(env, obj)
               if prop == "$" {
                 ot
-              } else if is_vec(ot) {
-                swizzle_type(ot, prop)
               } else {
-                F32
+                resolve_member_type(ot, prop)
               }
             }
           }
@@ -1596,27 +1685,31 @@ fn type_of(env : Env, expr : Expr) -> WgslType {
         "d.f32" | "f32" => F32
         "d.f16" | "f16" => F16
         name =>
-          match bitcast_target_type(name) {
-            Some(t) => t
+          match env.struct_defs.get(name) {
+            Some(fields) => Struct(name, fields)
             None =>
-              match atomic_ret_type(env, name, args) {
+              match bitcast_target_type(name) {
                 Some(t) => t
                 None =>
-                  match texture_ret_type(env, name, args) {
+                  match atomic_ret_type(env, name, args) {
                     Some(t) => t
                     None =>
-                      match method_ret_type(env, name) {
+                      match texture_ret_type(env, name, args) {
                         Some(t) => t
                         None =>
-                          match builtin_result_type(env, name, args) {
+                          match method_ret_type(env, name) {
                             Some(t) => t
                             None =>
-                              match env.sibling_rets.get(name) {
+                              match builtin_result_type(env, name, args) {
                                 Some(t) => t
                                 None =>
-                                  match env.externals.get(name) {
-                                    Some(ext) => external_type(ext)
-                                    None => F32
+                                  match env.sibling_rets.get(name) {
+                                    Some(t) => t
+                                    None =>
+                                      match env.externals.get(name) {
+                                        Some(ext) => external_type(ext)
+                                        None => F32
+                                      }
                                   }
                               }
                           }
@@ -1685,39 +1778,45 @@ fn call_result_type(
     "d.f32" | "f32" => F32
     "d.f16" | "f16" => F16
     name =>
-      match bitcast_target_type(name) {
-        Some(t) => t
-        None => {
-          let first_ty : WgslType? = if arg_tys.length() > 0 {
-            Some(arg_tys[0])
-          } else {
-            None
-          }
-          match atomic_ret_type_from_first(name, first_ty) {
+      match env.struct_defs.get(name) {
+        Some(fields) => Struct(name, fields)
+        None =>
+          match bitcast_target_type(name) {
             Some(t) => t
-            None =>
-              match texture_ret_type_from_first(name, first_ty.unwrap_or(F32)) {
+            None => {
+              let first_ty : WgslType? = if arg_tys.length() > 0 {
+                Some(arg_tys[0])
+              } else {
+                None
+              }
+              match atomic_ret_type_from_first(name, first_ty) {
                 Some(t) => t
                 None =>
-                  match method_ret_type(env, name) {
+                  match
+                    texture_ret_type_from_first(name, first_ty.unwrap_or(F32)) {
                     Some(t) => t
                     None =>
-                      match builtin_result_type_from_arg_tys(name, arg_tys) {
+                      match method_ret_type(env, name) {
                         Some(t) => t
                         None =>
-                          match env.sibling_rets.get(name) {
+                          match
+                            builtin_result_type_from_arg_tys(name, arg_tys) {
                             Some(t) => t
                             None =>
-                              match env.externals.get(name) {
-                                Some(ext) => external_type(ext)
-                                None => F32
+                              match env.sibling_rets.get(name) {
+                                Some(t) => t
+                                None =>
+                                  match env.externals.get(name) {
+                                    Some(ext) => external_type(ext)
+                                    None => F32
+                                  }
                               }
                           }
                       }
                   }
               }
+            }
           }
-        }
       }
   }
 }
@@ -1851,16 +1950,24 @@ fn lower_expr_typed(env : Env, expr : Expr) -> (String, WgslType) {
       ("select(\{pb}, \{pa}, \{cond})", ty)
     }
     Index(obj, idx) => {
-      let (obj_s, ot) = lower_expr_typed(env, obj)
-      let ty = match ot {
-        ArrayOf(elem) => elem
-        Mat2x2f => Vec2f
-        Mat3x3f => Vec3f
-        Mat4f => Vec4f
-        _ => if is_vec(ot) { component_ty(ot) } else { F32 }
+      let (obj_s, ot0) = lower_expr_typed(env, obj)
+      let ot = match ot0 {
+        Ptr(_, inner) => inner
+        _ => ot0
+      }
+      let ty = match (idx, ot) {
+        (Str(prop), Struct(_, _)) => resolve_member_type(ot, prop)
+        _ =>
+          match ot {
+            ArrayOf(elem) => elem
+            Mat2x2f => Vec2f
+            Mat3x3f => Vec3f
+            Mat4f => Vec4f
+            _ => if is_vec(ot) { component_ty(ot) } else { F32 }
+          }
       }
       let s = match idx {
-        Str(prop) => "\{obj_s}.\{prop}"
+        Str(prop) => "\{obj_s}.\{emit_member_prop(ot, prop)}"
         _ => "\{obj_s}[\{lower_expr_typed(env, idx).0}]"
       }
       (s, ty)
@@ -1973,11 +2080,7 @@ fn lower_expr_typed(env : Env, expr : Expr) -> (String, WgslType) {
                         Some(st) => st
                         None => {
                           let ot = type_of(env, obj)
-                          if is_vec(ot) {
-                            swizzle_type(ot, prop)
-                          } else {
-                            F32
-                          }
+                          resolve_member_type(ot, prop)
                         }
                       }
                   }
@@ -1998,11 +2101,7 @@ fn lower_expr_typed(env : Env, expr : Expr) -> (String, WgslType) {
                             Some(st) => st
                             None => {
                               let ot = type_of(env, obj)
-                              if is_vec(ot) {
-                                swizzle_type(ot, prop)
-                              } else {
-                                F32
-                              }
+                              resolve_member_type(ot, prop)
                             }
                           }
                       }
@@ -2015,15 +2114,10 @@ fn lower_expr_typed(env : Env, expr : Expr) -> (String, WgslType) {
                         None =>
                           match special_ty {
                             Some(st) => st
-                            None =>
-                              if is_vec(ot) {
-                                swizzle_type(ot, prop)
-                              } else {
-                                F32
-                              }
+                            None => resolve_member_type(ot, prop)
                           }
                       }
-                      ("\{obj_s}.\{prop}", ty)
+                      ("\{obj_s}.\{emit_member_prop(ot, prop)}", ty)
                     }
                   }
               }
@@ -2035,15 +2129,10 @@ fn lower_expr_typed(env : Env, expr : Expr) -> (String, WgslType) {
                 None =>
                   match special_ty {
                     Some(st) => st
-                    None =>
-                      if is_vec(ot) {
-                        swizzle_type(ot, prop)
-                      } else {
-                        F32
-                      }
+                    None => resolve_member_type(ot, prop)
                   }
               }
-              ("\{obj_s}.\{prop}", ty)
+              ("\{obj_s}.\{emit_member_prop(ot, prop)}", ty)
             }
           }
       }
@@ -2104,62 +2193,80 @@ fn lower_expr_typed(env : Env, expr : Expr) -> (String, WgslType) {
                 }
                 b.to_string()
               }
-              match bitcast_target_type(callee) {
-                Some(target) => "bitcast<\{type_name(target)}>(\{arg_strs})"
-                None =>
-                  match normalized_call_name(callee) {
-                    Some(nname) => "\{nname}(\{arg_strs})"
-                    None =>
-                      match env.externals.get(callee) {
-                        Some(FnRef(wgsl_name)) => "\{wgsl_name}(\{arg_strs})"
-                        Some(ext) => external_literal(ext)
-                        None => {
-                          let method_text : String? = match
-                            wgsl_method_name(callee) {
-                            Some(mname) =>
-                              match receiver_expr_of(callee) {
-                                Some(recv) => {
-                                  let recv_text = lower_expr_typed(env, recv).0
-                                  if arg_strs.is_empty() {
-                                    Some("\{mname}(\{recv_text})")
-                                  } else {
-                                    Some("\{mname}(\{recv_text}, \{arg_strs})")
+              if bare_builtin_callee(callee) == "arrayLength" &&
+                args.length() == 1 &&
+                arg_typed.length() == 1 {
+                let use_amp = match root_of(args[0]) {
+                  Some(vname) => env.storage_names.any(n => n == vname)
+                  None => false
+                }
+                if use_amp {
+                  "arrayLength(&\{arg_typed[0].0})"
+                } else {
+                  "arrayLength(\{arg_typed[0].0})"
+                }
+              } else if env.struct_defs.contains(callee) {
+                "\{wgsl_emit_name(callee)}(\{arg_strs})"
+              } else {
+                match bitcast_target_type(callee) {
+                  Some(target) => "bitcast<\{type_name(target)}>(\{arg_strs})"
+                  None =>
+                    match normalized_call_name(callee) {
+                      Some(nname) => "\{nname}(\{arg_strs})"
+                      None =>
+                        match env.externals.get(callee) {
+                          Some(FnRef(wgsl_name)) => "\{wgsl_name}(\{arg_strs})"
+                          Some(ext) => external_literal(ext)
+                          None => {
+                            let method_text : String? = match
+                              wgsl_method_name(callee) {
+                              Some(mname) =>
+                                match receiver_expr_of(callee) {
+                                  Some(recv) => {
+                                    let recv_text = lower_expr_typed(env, recv).0
+                                    if arg_strs.is_empty() {
+                                      Some("\{mname}(\{recv_text})")
+                                    } else {
+                                      Some(
+                                        "\{mname}(\{recv_text}, \{arg_strs})",
+                                      )
+                                    }
                                   }
+                                  None => None
                                 }
-                                None => None
+                              None => None
+                            }
+                            match method_text {
+                              Some(t) => t
+                              None => {
+                                let bare = if callee.has_prefix("std.") ||
+                                  callee.has_prefix("d.") {
+                                  strip_callee_prefix(callee)
+                                } else if callee.contains(".") {
+                                  callee.replace_all(old=".", new="_")
+                                } else {
+                                  callee
+                                }
+                                let bare2 = match bare {
+                                  "inverseSqrt" => "inversesqrt"
+                                  "faceForward" => "faceforward"
+                                  "mat2f" => "mat2x2f"
+                                  "mat3f" => "mat3x3f"
+                                  "mat4f" => "mat4x4f"
+                                  other =>
+                                    if env.sibling_rets.contains(other) {
+                                      wgsl_emit_name(other)
+                                    } else {
+                                      other
+                                    }
+                                }
+                                "\{bare2}(\{arg_strs})"
                               }
-                            None => None
-                          }
-                          match method_text {
-                            Some(t) => t
-                            None => {
-                              let bare = if callee.has_prefix("std.") ||
-                                callee.has_prefix("d.") {
-                                strip_callee_prefix(callee)
-                              } else if callee.contains(".") {
-                                callee.replace_all(old=".", new="_")
-                              } else {
-                                callee
-                              }
-                              let bare2 = match bare {
-                                "inverseSqrt" => "inversesqrt"
-                                "faceForward" => "faceforward"
-                                "mat2f" => "mat2x2f"
-                                "mat3f" => "mat3x3f"
-                                "mat4f" => "mat4x4f"
-                                other =>
-                                  if env.sibling_rets.contains(other) {
-                                    wgsl_emit_name(other)
-                                  } else {
-                                    other
-                                  }
-                              }
-                              "\{bare2}(\{arg_strs})"
                             }
                           }
                         }
-                      }
-                  }
+                    }
+                }
               }
             }
           }
@@ -2310,20 +2417,74 @@ fn lower_target(env : Env, target : Expr) -> String {
       if prop == "$" {
         lower_target(env, obj)
       } else {
-        "\{lower_target(env, obj)}.\{prop}"
+        let eprop = if is_wgsl_reserved(prop) {
+          emit_member_prop(type_of(env, obj), prop)
+        } else {
+          prop
+        }
+        "\{lower_target(env, obj)}.\{eprop}"
       }
-    Index(obj, idx) => "\{lower_target(env, obj)}[\{lower_expr(env, idx)}]"
+    Index(obj, idx) =>
+      match idx {
+        Str(prop) => {
+          let eprop = if is_wgsl_reserved(prop) {
+            emit_member_prop(type_of(env, obj), prop)
+          } else {
+            prop
+          }
+          "\{lower_target(env, obj)}.\{eprop}"
+        }
+        _ => "\{lower_target(env, obj)}[\{lower_expr(env, idx)}]"
+      }
     other => lower_expr(env, other)
   }
+}
+
+///|
+fn lower_struct_object_lit(
+  env : Env,
+  sname : String,
+  sfields : Array[(String, WgslType)],
+  fields : Array[(String, Expr)],
+) -> String {
+  let vals : Array[String] = Array(capacity=sfields.length())
+  for sf in sfields {
+    let (sfname, sfty) = sf
+    let mut found : (String, WgslType)? = None
+    for (fname, fexpr) in fields {
+      if fname == sfname {
+        match (sfty, fexpr) {
+          (Struct(sub_name, sub_fields), ObjectLit(sub_lit)) =>
+            found = Some(
+              (
+                lower_struct_object_lit(env, sub_name, sub_fields, sub_lit),
+                sfty,
+              ),
+            )
+          _ => found = Some(lower_expr_typed(env, fexpr))
+        }
+      }
+    }
+    match found {
+      Some((ftext, fty)) => vals.push(convert(ftext, fty, sfty))
+      None =>
+        abort(
+          "lowering: object missing field '" + sfname + "' for struct " + sname,
+        )
+    }
+  }
+  let s = vals.join(", ")
+  "\{wgsl_emit_name(sname)}(\{s})"
 }
 
 ///|
 /// Lower a returned expression: when the fn returns a `ret_fields`
 /// struct (`env.ret_struct`), an object literal is rewritten to a
 /// `<fn>_out(...)` positional constructor (fields in `ret_fields`
-/// order, aborting on a missing field); any other expression lowers
-/// plainly. Shared by explicit `Return` and implicit tail-expression
-/// returns (`lower_tail_stmt`).
+/// order, aborting on a missing field); when the fn's `ret` is a
+/// `Struct`, an object literal is rewritten to `<StructName>(...)`;
+/// any other expression lowers plainly. Shared by explicit `Return`
+/// and implicit tail-expression returns (`lower_tail_stmt`).
 fn lower_return_value(env : Env, expr : Expr) -> String {
   match env.ret_struct {
     Some(sn) =>
@@ -2352,7 +2513,12 @@ fn lower_return_value(env : Env, expr : Expr) -> String {
         }
         _ => lower_expr(env, expr)
       }
-    None => lower_expr(env, expr)
+    None =>
+      match (env.ret_ty, expr) {
+        (Some(Struct(sname, sfields)), ObjectLit(fields)) =>
+          lower_struct_object_lit(env, sname, sfields, fields)
+        _ => lower_expr(env, expr)
+      }
   }
 }
 
@@ -2384,17 +2550,23 @@ fn lower_stmt(
     }
     Assign(target, op, value) => {
       let tt = type_of(env, target)
-      let (value_text, vt) = lower_expr_typed(env, value)
-      // Plain `=` keeps `convert` to the target type. Compound ops
-      // fit the value to the target (splat for a vector target);
-      // shift-assign fits to the u32 shift-count type instead, so
-      // `acc <<= k` (k: i32) emits `u32(k)`, never `i32(k)`.
-      let v = if op == "=" {
-        convert(value_text, vt, tt)
-      } else if op == "<<=" || op == ">>=" {
-        fit_to(value_text, vt, shift_rhs_ty(tt))
-      } else {
-        fit_to(value_text, vt, tt)
+      let v = match (op, tt, value) {
+        ("=", Struct(sname, sfields), ObjectLit(fields)) =>
+          lower_struct_object_lit(env, sname, sfields, fields)
+        _ => {
+          let (value_text, vt) = lower_expr_typed(env, value)
+          // Plain `=` keeps `convert` to the target type. Compound ops
+          // fit the value to the target (splat for a vector target);
+          // shift-assign fits to the u32 shift-count type instead, so
+          // `acc <<= k` (k: i32) emits `u32(k)`, never `i32(k)`.
+          if op == "=" {
+            convert(value_text, vt, tt)
+          } else if op == "<<=" || op == ">>=" {
+            fit_to(value_text, vt, shift_rhs_ty(tt))
+          } else {
+            fit_to(value_text, vt, tt)
+          }
+        }
       }
       out.write_string("\{pad}\{lower_target(env, target)} \{op} \{v};\n")
     }
@@ -2441,13 +2613,16 @@ fn lower_stmt(
       let idx_name = "_idx" + indent.to_string()
       let len_text = match iter {
         ArrayLit(elems) => elems.length().to_string() + "u"
-        Var(vname) =>
-          if env.storage_names.any(n => n == vname) {
-            "arrayLength(&" + lower_expr(env, iter) + ")"
-          } else {
-            "arrayLength(" + lower_expr(env, iter) + ")"
+        _ =>
+          match root_of(iter) {
+            Some(vname) =>
+              if env.storage_names.any(n => n == vname) {
+                "arrayLength(&" + lower_expr(env, iter) + ")"
+              } else {
+                "arrayLength(" + lower_expr(env, iter) + ")"
+              }
+            None => "arrayLength(" + lower_expr(env, iter) + ")"
           }
-        _ => "arrayLength(" + lower_expr(env, iter) + ")"
       }
       out.write_string(
         "\{pad}for (var \{idx_name} = 0u; \{idx_name} < \{len_text}; \{idx_name}++) {\n",
@@ -2500,6 +2675,10 @@ fn lower_stmt(
     }
     Postfix(op, target) =>
       out.write_string("\{pad}\{lower_target(env, target)}\{op};\n")
+    While(cond, body) => {
+      out.write_string("\{pad}while (\{lower_cond(env, cond)}) ")
+      lower_block(env, body, indent, out)
+    }
   }
 }
 
@@ -2585,6 +2764,12 @@ fn first_return_type(env : Env, stmt : Stmt) -> WgslType? {
         }
       }
       None
+    }
+    While(_, body) => {
+      let saved = scope_mark(env)
+      let res = first_return_type(env, body)
+      restore_scope(env, saved)
+      res
     }
     _ => None
   }
@@ -2733,6 +2918,10 @@ fn stmt_write_roots(stmt : Stmt, acc : Map[String, Bool]) -> Unit {
       }
       expr_write_roots(target, acc)
     }
+    While(cond, body) => {
+      expr_write_roots(cond, acc)
+      stmt_write_roots(body, acc)
+    }
     Break | Continue => ()
   }
 }
@@ -2871,16 +3060,615 @@ fn compute_builtin_for_index(f : GpuFn, idx : Int32) -> String? {
 }
 
 ///|
+
+///|
+priv struct ModuleGlobals {
+  struct_defs : Array[(String, Array[(String, WgslType)])]
+  bindings : Array[ShaderBinding]
+  module_vars : Array[ShaderVar]
+  all_writes : Map[String, Bool]
+}
+
+///|
+fn collect_structs_from_ty(
+  ty : WgslType,
+  seen : Map[String, Array[(String, WgslType)]],
+  visiting : Map[String, Bool],
+  ordered : Array[(String, Array[(String, WgslType)])],
+) -> Unit {
+  match ty {
+    ArrayOf(elem) | Ptr(_, elem) =>
+      collect_structs_from_ty(elem, seen, visiting, ordered)
+    Struct(name, fields) => {
+      match seen.get(name) {
+        Some(prev) => {
+          if prev != fields {
+            abort(
+              "lower_module: struct '" +
+              name +
+              "' declared with conflicting fields",
+            )
+          }
+          return
+        }
+        None => ()
+      }
+      if visiting.contains(name) {
+        abort("lower_module: recursive struct '" + name + "'")
+      }
+      visiting[name] = true
+      for pair in fields {
+        collect_structs_from_ty(pair.1, seen, visiting, ordered)
+      }
+      visiting.remove(name)
+      seen[name] = fields
+      ordered.push((name, fields))
+    }
+    _ => ()
+  }
+}
+
+///|
+fn binding_var_type(kind : BindingKind) -> WgslType {
+  match kind {
+    Uniform(t) | StorageStruct(t) | Texture(t) => t
+    StorageRead(t) | StorageReadWrite(t) => ArrayOf(t)
+    Sampler => SamplerT
+    ComparisonSampler => ComparisonSamplerT
+    StorageTexture(fmt, acc) => StorageTexture2d(fmt, acc)
+  }
+}
+
+///|
+fn binding_is_storage(kind : BindingKind) -> Bool {
+  match kind {
+    StorageRead(_) | StorageReadWrite(_) | StorageStruct(_) => true
+    _ => false
+  }
+}
+
+///|
+fn shader_var_name(sv : ShaderVar) -> String {
+  match sv {
+    Const(n, _, _) | Private(n, _, _) | Workgroup(n, _) => n
+  }
+}
+
+///|
+fn shader_var_ty(sv : ShaderVar) -> WgslType {
+  match sv {
+    Const(_, t, _) | Private(_, t, _) | Workgroup(_, t) => t
+  }
+}
+
+///|
+fn expr_propagate_calls(
+  expr : Expr,
+  fn_written_params : Map[String, Array[Bool]],
+  caller_writes : Map[String, Bool],
+) -> Bool {
+  let mut changed = false
+  match expr {
+    Call(callee, args) => {
+      let bare = strip_callee_prefix(callee)
+      match fn_written_params.get(bare) {
+        Some(wp) =>
+          for i in 0..<args.length() {
+            if i < wp.length() && wp[i] {
+              match root_of(args[i]) {
+                Some(r) =>
+                  if !caller_writes.contains(r) {
+                    caller_writes[r] = true
+                    changed = true
+                  }
+                None => ()
+              }
+            }
+          }
+        None => ()
+      }
+      for a in args {
+        if expr_propagate_calls(a, fn_written_params, caller_writes) {
+          changed = true
+        }
+      }
+    }
+    Bin(_, l, r) | Log(_, l, r) => {
+      if expr_propagate_calls(l, fn_written_params, caller_writes) {
+        changed = true
+      }
+      if expr_propagate_calls(r, fn_written_params, caller_writes) {
+        changed = true
+      }
+    }
+    Un(_, e) | Member(e, _) =>
+      if expr_propagate_calls(e, fn_written_params, caller_writes) {
+        changed = true
+      }
+    Index(obj, idx) => {
+      if expr_propagate_calls(obj, fn_written_params, caller_writes) {
+        changed = true
+      }
+      if expr_propagate_calls(idx, fn_written_params, caller_writes) {
+        changed = true
+      }
+    }
+    Ternary(c, a, b) => {
+      if expr_propagate_calls(c, fn_written_params, caller_writes) {
+        changed = true
+      }
+      if expr_propagate_calls(a, fn_written_params, caller_writes) {
+        changed = true
+      }
+      if expr_propagate_calls(b, fn_written_params, caller_writes) {
+        changed = true
+      }
+    }
+    ArrayLit(elems) =>
+      for e in elems {
+        if expr_propagate_calls(e, fn_written_params, caller_writes) {
+          changed = true
+        }
+      }
+    ObjectLit(fields) =>
+      for (_, e) in fields {
+        if expr_propagate_calls(e, fn_written_params, caller_writes) {
+          changed = true
+        }
+      }
+    _ => ()
+  }
+  changed
+}
+
+///|
+fn stmt_propagate_calls(
+  stmt : Stmt,
+  fn_written_params : Map[String, Array[Bool]],
+  caller_writes : Map[String, Bool],
+) -> Bool {
+  let mut changed = false
+  match stmt {
+    Block(ss) =>
+      for s in ss {
+        if stmt_propagate_calls(s, fn_written_params, caller_writes) {
+          changed = true
+        }
+      }
+    Let(_, _, e) | ExprStmt(e) | Return(Some(e)) =>
+      if expr_propagate_calls(e, fn_written_params, caller_writes) {
+        changed = true
+      }
+    Assign(t, _, e) => {
+      if expr_propagate_calls(t, fn_written_params, caller_writes) {
+        changed = true
+      }
+      if expr_propagate_calls(e, fn_written_params, caller_writes) {
+        changed = true
+      }
+    }
+    If(c, a, b) => {
+      if expr_propagate_calls(c, fn_written_params, caller_writes) {
+        changed = true
+      }
+      if stmt_propagate_calls(a, fn_written_params, caller_writes) {
+        changed = true
+      }
+      match b {
+        Some(bb) =>
+          if stmt_propagate_calls(bb, fn_written_params, caller_writes) {
+            changed = true
+          }
+        None => ()
+      }
+    }
+    For(init, cond, update, body) => {
+      if stmt_propagate_calls(init, fn_written_params, caller_writes) {
+        changed = true
+      }
+      if expr_propagate_calls(cond, fn_written_params, caller_writes) {
+        changed = true
+      }
+      if stmt_propagate_calls(update, fn_written_params, caller_writes) {
+        changed = true
+      }
+      if stmt_propagate_calls(body, fn_written_params, caller_writes) {
+        changed = true
+      }
+    }
+    ForOf(_, _, iter, body) => {
+      if expr_propagate_calls(iter, fn_written_params, caller_writes) {
+        changed = true
+      }
+      if stmt_propagate_calls(body, fn_written_params, caller_writes) {
+        changed = true
+      }
+    }
+    Switch(disc, cases) => {
+      if expr_propagate_calls(disc, fn_written_params, caller_writes) {
+        changed = true
+      }
+      for (_, body) in cases {
+        if stmt_propagate_calls(body, fn_written_params, caller_writes) {
+          changed = true
+        }
+      }
+    }
+    While(cond, body) => {
+      if expr_propagate_calls(cond, fn_written_params, caller_writes) {
+        changed = true
+      }
+      if stmt_propagate_calls(body, fn_written_params, caller_writes) {
+        changed = true
+      }
+    }
+    Postfix(_, t) =>
+      if expr_propagate_calls(t, fn_written_params, caller_writes) {
+        changed = true
+      }
+    Return(None) | Break | Continue => ()
+  }
+  changed
+}
+
+///|
+fn collect_module_writes(fns : Array[GpuFn]) -> Map[String, Bool] {
+  let fn_writes : Map[String, Map[String, Bool]] = Map([])
+  let fn_written_params : Map[String, Array[Bool]] = Map([])
+  for f in fns {
+    let w : Map[String, Bool] = Map([])
+    stmt_write_roots(f.body, w)
+    fn_writes[f.name] = w
+    let wp : Array[Bool] = Array::makei(f.params.length(), i => {
+      let p = f.params[i]
+      let rw_ptr = match p.ty {
+        Ptr(space, _) => space.contains("read_write")
+        _ => false
+      }
+      w.contains(p.name) || rw_ptr
+    })
+    fn_written_params[f.name] = wp
+  }
+  let mut progress = true
+  while progress {
+    progress = false
+    for f in fns {
+      let w = fn_writes.get(f.name).unwrap()
+      if stmt_propagate_calls(f.body, fn_written_params, w) {
+        progress = true
+      }
+      let wp = fn_written_params.get(f.name).unwrap()
+      for i in 0..<f.params.length() {
+        if !wp[i] && w.contains(f.params[i].name) {
+          wp[i] = true
+          progress = true
+        }
+      }
+    }
+  }
+  let all_writes : Map[String, Bool] = Map([])
+  for f in fns {
+    match fn_writes.get(f.name) {
+      Some(w) =>
+        for k, v in w {
+          if v {
+            all_writes[k] = true
+          }
+        }
+      None => ()
+    }
+  }
+  all_writes
+}
+
+///|
+fn collect_module_globals(
+  fns : Array[GpuFn],
+  legacy_reserved_group0 : Int32,
+) -> ModuleGlobals {
+  let all_writes = collect_module_writes(fns)
+  let seen_structs : Map[String, Array[(String, WgslType)]] = Map([])
+  let visiting_structs : Map[String, Bool] = Map([])
+  let struct_defs : Array[(String, Array[(String, WgslType)])] = []
+  let merged_bindings : Array[ShaderBinding] = []
+  let merged_vars : Array[ShaderVar] = []
+  let seen_vars : Map[String, ShaderVar] = Map([])
+  let seen_global_kinds : Map[String, String] = Map([])
+  for f in fns {
+    for s in f.storage {
+      match seen_global_kinds.get(s.0) {
+        Some("storage") | None => seen_global_kinds[s.0] = "storage"
+        Some(other) =>
+          abort(
+            "lower_module: global name '" +
+            s.0 +
+            "' conflicts between storage and " +
+            other,
+          )
+      }
+    }
+    if compute_uniform_param_count(f) > 0 {
+      let uname = wgsl_emit_name(f.name) + "_u_params"
+      match seen_global_kinds.get(uname) {
+        Some("u_params") | None => seen_global_kinds[uname] = "u_params"
+        Some(other) =>
+          abort(
+            "lower_module: global name '" +
+            uname +
+            "' conflicts between u_params and " +
+            other,
+          )
+      }
+    }
+  }
+  for f in fns {
+    for p in f.params {
+      collect_structs_from_ty(p.ty, seen_structs, visiting_structs, struct_defs)
+    }
+    match f.ret {
+      Some(rty) =>
+        collect_structs_from_ty(
+          rty, seen_structs, visiting_structs, struct_defs,
+        )
+      None => ()
+    }
+    for rf in f.ret_fields {
+      collect_structs_from_ty(
+        rf.ty,
+        seen_structs,
+        visiting_structs,
+        struct_defs,
+      )
+    }
+    for s in f.storage {
+      collect_structs_from_ty(s.1, seen_structs, visiting_structs, struct_defs)
+    }
+    for b in f.bindings {
+      collect_structs_from_ty(
+        binding_var_type(b.kind),
+        seen_structs,
+        visiting_structs,
+        struct_defs,
+      )
+      if b.group == 0U &&
+        b.binding < legacy_reserved_group0.reinterpret_as_uint() {
+        abort(
+          "lower_module: @group(0) @binding(\{b.binding}) collides with storage/u_params binding",
+        )
+      }
+      let mut dup = false
+      for prev in merged_bindings {
+        if prev.group == b.group && prev.binding == b.binding {
+          if prev == b {
+            dup = true
+          } else {
+            abort(
+              "lower_module: conflicting binding at @group(\{b.group}) @binding(\{b.binding})",
+            )
+          }
+        } else if prev.name == b.name {
+          abort(
+            "lower_module: binding '" +
+            b.name +
+            "' declared at multiple @group/@binding slots",
+          )
+        }
+      }
+      if !dup {
+        match seen_global_kinds.get(b.name) {
+          Some(other) =>
+            abort(
+              "lower_module: global name '" +
+              b.name +
+              "' conflicts between binding and " +
+              other,
+            )
+          None => seen_global_kinds[b.name] = "binding"
+        }
+        merged_bindings.push(b)
+      }
+    }
+    for sv in f.module_vars {
+      collect_structs_from_ty(
+        shader_var_ty(sv),
+        seen_structs,
+        visiting_structs,
+        struct_defs,
+      )
+      let vname = shader_var_name(sv)
+      match seen_vars.get(vname) {
+        Some(prev) =>
+          if prev != sv {
+            abort("lower_module: conflicting module_var '" + vname + "'")
+          }
+        None => {
+          match seen_global_kinds.get(vname) {
+            Some(other) =>
+              abort(
+                "lower_module: global name '" +
+                vname +
+                "' conflicts between module_var and " +
+                other,
+              )
+            None => seen_global_kinds[vname] = "module_var"
+          }
+          seen_vars[vname] = sv
+          merged_vars.push(sv)
+        }
+      }
+    }
+  }
+  {
+    struct_defs,
+    bindings: merged_bindings,
+    module_vars: merged_vars,
+    all_writes,
+  }
+}
+
+///|
+fn struct_decl_block(
+  defs : Array[(String, Array[(String, WgslType)])],
+) -> String {
+  if defs.is_empty() {
+    return ""
+  }
+  let out = StringBuilder()
+  for pair in defs {
+    let (sname, fields) = pair
+    out.write_string("struct \{wgsl_emit_name(sname)} {\n")
+    for fpair in fields {
+      out.write_string("  \{wgsl_emit_name(fpair.0)}: \{type_name(fpair.1)},\n")
+    }
+    out.write_string("};\n")
+  }
+  out.to_string()
+}
+
+///|
+fn bindings_decl_block(globals : ModuleGlobals) -> String {
+  if globals.bindings.is_empty() {
+    return ""
+  }
+  let out = StringBuilder()
+  for b in globals.bindings {
+    let ename = wgsl_emit_name(b.name)
+    out.write_string("@group(\{b.group}) @binding(\{b.binding}) ")
+    match b.kind {
+      Uniform(t) =>
+        out.write_string("var<uniform> \{ename}: \{type_name(t)};\n")
+      StorageRead(t) =>
+        out.write_string(
+          "var<storage, read> \{ename}: array<\{type_name(t)}>;\n",
+        )
+      StorageReadWrite(t) =>
+        out.write_string(
+          "var<storage, read_write> \{ename}: array<\{type_name(t)}>;\n",
+        )
+      StorageStruct(t) => {
+        let access = match globals.all_writes.get(b.name) {
+          Some(true) => "read_write"
+          _ => "read"
+        }
+        out.write_string("var<storage, \{access}> \{ename}: \{type_name(t)};\n")
+      }
+      Texture(t) => out.write_string("var \{ename}: \{type_name(t)};\n")
+      Sampler => out.write_string("var \{ename}: sampler;\n")
+      ComparisonSampler =>
+        out.write_string("var \{ename}: sampler_comparison;\n")
+      StorageTexture(fmt, acc) =>
+        out.write_string("var \{ename}: texture_storage_2d<\{fmt}, \{acc}>;\n")
+    }
+  }
+  out.to_string()
+}
+
+///|
+fn vars_decl_block(globals : ModuleGlobals) -> String {
+  if globals.module_vars.is_empty() {
+    return ""
+  }
+  let sdefs : Map[String, Array[(String, WgslType)]] = Map([])
+  for pair in globals.struct_defs {
+    sdefs[pair.0] = pair.1
+  }
+  let env : Env = {
+    vars: {},
+    externals: {},
+    aliases: {},
+    ret_struct: None,
+    ret_fields: [],
+    storage_names: [],
+    sibling_rets: {},
+    struct_defs: sdefs,
+    ret_ty: None,
+    var_undo_names: [],
+    var_undo_prev: [],
+    alias_undo_names: [],
+    alias_undo_prev: [],
+  }
+  for b in globals.bindings {
+    env.vars[b.name] = binding_var_type(b.kind)
+    let ename = wgsl_emit_name(b.name)
+    if ename != b.name {
+      env.aliases[b.name] = ename
+    }
+    if binding_is_storage(b.kind) {
+      env.storage_names.push(b.name)
+    }
+  }
+  let out = StringBuilder()
+  for sv in globals.module_vars {
+    match sv {
+      Const(vname, vty, init) => {
+        let ename = wgsl_emit_name(vname)
+        let init_s = match (vty, init) {
+          (Struct(sname, sfields), ObjectLit(fields)) =>
+            lower_struct_object_lit(env, sname, sfields, fields)
+          _ => {
+            let (ls, lt) = lower_expr_typed(env, init)
+            convert(ls, lt, vty)
+          }
+        }
+        out.write_string("const \{ename}: \{type_name(vty)} = \{init_s};\n")
+        env.vars[vname] = vty
+        if ename != vname {
+          env.aliases[vname] = ename
+        }
+      }
+      Private(vname, vty, init_opt) => {
+        let ename = wgsl_emit_name(vname)
+        match init_opt {
+          Some(init) => {
+            let init_s = match (vty, init) {
+              (Struct(sname, sfields), ObjectLit(fields)) =>
+                lower_struct_object_lit(env, sname, sfields, fields)
+              _ => {
+                let (ls, lt) = lower_expr_typed(env, init)
+                convert(ls, lt, vty)
+              }
+            }
+            out.write_string(
+              "var<private> \{ename}: \{type_name(vty)} = \{init_s};\n",
+            )
+          }
+          None =>
+            out.write_string("var<private> \{ename}: \{type_name(vty)};\n")
+        }
+        env.vars[vname] = vty
+        if ename != vname {
+          env.aliases[vname] = ename
+        }
+      }
+      Workgroup(vname, vty) => {
+        let ename = wgsl_emit_name(vname)
+        out.write_string("var<workgroup> \{ename}: \{type_name(vty)};\n")
+        env.vars[vname] = vty
+        if ename != vname {
+          env.aliases[vname] = ename
+        }
+      }
+    }
+  }
+  out.to_string()
+}
+
+///|
 fn GpuFn::to_wgsl_inner(
   self : GpuFn,
   include_storage : Bool,
   uniform_binding : Int32,
   sibling_rets : Map[String, WgslType],
+  globals : ModuleGlobals,
 ) -> String {
   let ret_struct_name : String? = if self.ret_fields.length() > 0 {
     Some(wgsl_emit_name(self.name) + "_out")
   } else {
     None
+  }
+  let sdefs : Map[String, Array[(String, WgslType)]] = Map([])
+  for pair in globals.struct_defs {
+    sdefs[pair.0] = pair.1
   }
   let env : Env = {
     vars: {},
@@ -2890,16 +3678,38 @@ fn GpuFn::to_wgsl_inner(
     ret_fields: self.ret_fields,
     storage_names: self.storage.map(s => s.0),
     sibling_rets,
+    struct_defs: sdefs,
+    ret_ty: self.ret,
     var_undo_names: [],
     var_undo_prev: [],
     alias_undo_names: [],
     alias_undo_prev: [],
+  }
+  for b in globals.bindings {
+    env.vars[b.name] = binding_var_type(b.kind)
+    let ename = wgsl_emit_name(b.name)
+    if ename != b.name {
+      env.aliases[b.name] = ename
+    }
+    if binding_is_storage(b.kind) {
+      env.storage_names.push(b.name)
+    }
+  }
+  for sv in globals.module_vars {
+    let vname = shader_var_name(sv)
+    env.vars[vname] = shader_var_ty(sv)
+    let ename = wgsl_emit_name(vname)
+    if ename != vname {
+      env.aliases[vname] = ename
+    }
   }
   for p in self.params {
     env.vars[p.name] = p.ty
     let ename = wgsl_emit_name(p.name)
     if ename != p.name {
       env.aliases[p.name] = ename
+    } else {
+      env.aliases.remove(p.name)
     }
   }
   for (name, elem) in self.storage {
@@ -3052,9 +3862,23 @@ fn GpuFn::to_wgsl_inner(
     ""
   }
   if include_storage {
+    let struct_str = struct_decl_block(globals.struct_defs)
+    let struct_head = if struct_str.is_empty() { "" } else { struct_str + "\n" }
     let decl = storage_decl_block(storage_with_access(self.storage, self.body))
     let head = if decl.is_empty() { "" } else { decl + "\n\n" }
-    enable_line + head + params_decl + ret_decl + entry_line + fn_text
+    let bind_str = bindings_decl_block(globals)
+    let bind_head = if bind_str.is_empty() { "" } else { bind_str + "\n" }
+    let var_str = vars_decl_block(globals)
+    let var_head = if var_str.is_empty() { "" } else { var_str + "\n" }
+    enable_line +
+    struct_head +
+    head +
+    bind_head +
+    var_head +
+    params_decl +
+    ret_decl +
+    entry_line +
+    fn_text
   } else {
     params_decl + ret_decl + entry_line + fn_text
   }
@@ -3062,7 +3886,10 @@ fn GpuFn::to_wgsl_inner(
 
 ///|
 pub fn GpuFn::to_wgsl(self : GpuFn) -> String {
-  self.to_wgsl_inner(true, self.storage.length(), Map([]))
+  let reserved = self.storage.length() +
+    (if compute_uniform_param_count(self) > 0 { 1 } else { 0 })
+  let globals = collect_module_globals([self], reserved)
+  self.to_wgsl_inner(true, self.storage.length(), Map([]), globals)
 }
 
 ///|
@@ -3170,10 +3997,7 @@ fn lower_tail_block(
 fn merged_module_storage(
   fns : Array[GpuFn],
 ) -> Array[(String, WgslType, String)] {
-  let all_writes : Map[String, Bool] = Map([])
-  for f in fns {
-    stmt_write_roots(f.body, all_writes)
-  }
+  let all_writes = collect_module_writes(fns)
   let all_storage : Array[(String, WgslType, String)] = []
   for f in fns {
     for (name, elem) in f.storage {
@@ -3212,6 +4036,13 @@ fn merged_module_storage(
 /// `GpuFn::to_wgsl`.
 pub fn lower_module(fns : Array[GpuFn]) -> String {
   let all_storage = merged_module_storage(fns)
+  let mut reserved = all_storage.length()
+  for f in fns {
+    if compute_uniform_param_count(f) > 0 {
+      reserved += 1
+    }
+  }
+  let globals = collect_module_globals(fns, reserved)
   // Sibling return types for cross-`GpuFn` calls in `type_of`:
   // every fn's scalar `ret`, skipping `ret_fields` struct returns
   // (they have no single `WgslType` representation).
@@ -3224,8 +4055,14 @@ pub fn lower_module(fns : Array[GpuFn]) -> String {
       }
     }
   }
+  let struct_str = struct_decl_block(globals.struct_defs)
+  let struct_head = if struct_str.is_empty() { "" } else { struct_str + "\n" }
   let decl = storage_decl_block(all_storage)
   let head = if decl.is_empty() { "" } else { decl + "\n\n" }
+  let bind_str = bindings_decl_block(globals)
+  let bind_head = if bind_str.is_empty() { "" } else { bind_str + "\n" }
+  let var_str = vars_decl_block(globals)
+  let var_head = if var_str.is_empty() { "" } else { var_str + "\n" }
   let enable = if fns.any(f => fn_uses_f16(f)) { "enable f16;\n" } else { "" }
   let mut next_binding = all_storage.length()
   let parts : Array[String] = []
@@ -3234,9 +4071,80 @@ pub fn lower_module(fns : Array[GpuFn]) -> String {
     if compute_uniform_param_count(f) > 0 {
       next_binding += 1
     }
-    parts.push(f.to_wgsl_inner(false, b, sibling_rets))
+    parts.push(f.to_wgsl_inner(false, b, sibling_rets, globals))
   }
-  enable + head + parts.join("\n")
+  enable + struct_head + head + bind_head + var_head + parts.join("\n")
+}
+
+///|
+fn gpu_fn_same_def(a : GpuFn, b : GpuFn) -> Bool {
+  if physical_equal(a, b) {
+    return true
+  }
+  if a.name != b.name ||
+    a.params != b.params ||
+    a.ret != b.ret ||
+    a.entry != b.entry ||
+    a.body != b.body ||
+    a.externals != b.externals ||
+    a.storage != b.storage ||
+    a.param_attrs != b.param_attrs ||
+    a.ret_attr != b.ret_attr ||
+    a.ret_fields != b.ret_fields ||
+    a.as_entry != b.as_entry ||
+    a.bindings != b.bindings ||
+    a.module_vars != b.module_vars ||
+    a.deps.length() != b.deps.length() {
+    return false
+  }
+  for i in 0..<a.deps.length() {
+    if a.deps[i].name != b.deps[i].name {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn resolve_dfs(
+  f : GpuFn,
+  visiting : Map[String, Bool],
+  seen : Map[String, GpuFn],
+  collected : Array[GpuFn],
+) -> Unit {
+  if visiting.contains(f.name) {
+    abort("resolve_module: cyclic dependency involving '" + f.name + "'")
+  }
+  match seen.get(f.name) {
+    Some(prev) => {
+      if !gpu_fn_same_def(prev, f) {
+        abort("resolve_module: conflicting definitions for '" + f.name + "'")
+      }
+      return
+    }
+    None => ()
+  }
+  visiting[f.name] = true
+  for dep in f.deps {
+    resolve_dfs(dep, visiting, seen, collected)
+  }
+  visiting.remove(f.name)
+  seen[f.name] = f
+  collected.push(f)
+}
+
+///|
+/// Resolve a graph of entry `GpuFn`s and their transitive `deps` in
+/// DFS post-order (dependencies emitted before callers, deduplicated
+/// across diamonds) and lower the full module to WGSL.
+pub fn resolve_module(entries : ArrayView[GpuFn]) -> String {
+  let visiting : Map[String, Bool] = Map([])
+  let seen : Map[String, GpuFn] = Map([])
+  let collected : Array[GpuFn] = []
+  for entry in entries {
+    resolve_dfs(entry, visiting, seen, collected)
+  }
+  lower_module(collected)
 }
 
 ///|

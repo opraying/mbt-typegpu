@@ -114,6 +114,10 @@ pub(all) enum SimValue {
   VecU(Array[UInt32])
   /// f32 matrix, column-major flat components: (cols, rows, comps).
   MatF(Int32, Int32, Array[Double])
+  /// Struct value mapping field names to field values.
+  Struct(Map[String, SimValue])
+  /// Homogeneous element sequence for struct/vector/bool arrays.
+  Elems(Array[SimValue])
 }
 
 ///|
@@ -140,7 +144,183 @@ priv struct Sim {
   undo_prev : Array[SimValue?]
   externals : Map[String, SimValue]
   siblings : Map[String, GpuFn]
+  struct_defs : Map[String, Array[(String, WgslType)]]
+  module_env : Map[String, SimValue]
   fuel : Ref[Int32]
+}
+
+///|
+fn sim_deep_copy(v : SimValue) -> SimValue {
+  match v {
+    Scalar(_) | Int(_) | UInt(_) | Bool(_) => v
+    VecF(a) => VecF(a.copy())
+    VecI(a) => VecI(a.copy())
+    VecU(a) => VecU(a.copy())
+    MatF(c, r, a) => MatF(c, r, a.copy())
+    Struct(fields) => {
+      let copy_fields : Map[String, SimValue] = Map(
+        [],
+        capacity=fields.length(),
+      )
+      for k, fv in fields {
+        copy_fields[k] = sim_deep_copy(fv)
+      }
+      Struct(copy_fields)
+    }
+    Elems(arr) => {
+      let copy_arr : Array[SimValue] = Array(capacity=arr.length())
+      for item in arr {
+        copy_arr.push(sim_deep_copy(item))
+      }
+      Elems(copy_arr)
+    }
+  }
+}
+
+///|
+fn collect_struct_defs_ty(
+  ty : WgslType,
+  out : Map[String, Array[(String, WgslType)]],
+) -> Unit {
+  match ty {
+    Struct(name, fields) => {
+      match out.get(name) {
+        Some(prev) =>
+          if prev != fields {
+            abort("simulate: conflicting definitions for struct '" + name + "'")
+          }
+        None => out[name] = fields.copy()
+      }
+      for fl in fields {
+        collect_struct_defs_ty(fl.1, out)
+      }
+    }
+    ArrayOf(inner) | Ptr(_, inner) => collect_struct_defs_ty(inner, out)
+    _ => ()
+  }
+}
+
+///|
+fn collect_struct_defs_fn(
+  f : GpuFn,
+  out : Map[String, Array[(String, WgslType)]],
+  visited : Map[String, Bool],
+) -> Unit {
+  if visited.contains(f.name) {
+    return
+  }
+  visited[f.name] = true
+  for p in f.params {
+    collect_struct_defs_ty(p.ty, out)
+  }
+  match f.ret {
+    Some(r) => collect_struct_defs_ty(r, out)
+    None => ()
+  }
+  for rf in f.ret_fields {
+    collect_struct_defs_ty(rf.ty, out)
+  }
+  for s in f.storage {
+    collect_struct_defs_ty(s.1, out)
+  }
+  for b in f.bindings {
+    match b.kind {
+      Uniform(ty)
+      | StorageRead(ty)
+      | StorageReadWrite(ty)
+      | StorageStruct(ty) => collect_struct_defs_ty(ty, out)
+      _ => ()
+    }
+  }
+  for mv in f.module_vars {
+    match mv {
+      Const(_, ty, _) | Private(_, ty, _) | Workgroup(_, ty) =>
+        collect_struct_defs_ty(ty, out)
+    }
+  }
+  for dep in f.deps {
+    collect_struct_defs_fn(dep, out, visited)
+  }
+}
+
+///|
+fn register_fn_deps(
+  f : GpuFn,
+  siblings : Map[String, GpuFn],
+  visited : Map[String, Bool],
+  order : Array[GpuFn],
+) -> Unit {
+  for dep in f.deps {
+    if !visited.contains(dep.name) {
+      visited[dep.name] = true
+      if !siblings.contains(dep.name) {
+        siblings[dep.name] = dep
+      }
+      register_fn_deps(dep, siblings, visited, order)
+      order.push(dep)
+    }
+  }
+}
+
+///|
+fn init_module_env(
+  all_fns : Array[GpuFn],
+  externals : Map[String, SimValue],
+  siblings : Map[String, GpuFn],
+  struct_defs : Map[String, Array[(String, WgslType)]],
+  fuel : Ref[Int32],
+) -> Map[String, SimValue] {
+  let module_env : Map[String, SimValue] = Map([])
+  let seen_vars : Map[String, ShaderVar] = Map([])
+  for sf in all_fns {
+    if !sf.module_vars.is_empty() {
+      let init_sim : Sim = {
+        func: sf,
+        env: Map([]),
+        undo_names: [],
+        undo_prev: [],
+        externals,
+        siblings,
+        struct_defs,
+        module_env,
+        fuel,
+      }
+      for mv in sf.module_vars {
+        let name = match mv {
+          Const(n, _, _) | Private(n, _, _) | Workgroup(n, _) => n
+        }
+        match seen_vars.get(name) {
+          Some(prev) =>
+            if prev != mv {
+              abort("simulate: conflicting module_var '" + name + "'")
+            }
+          None => {
+            seen_vars[name] = mv
+            match mv {
+              Const(n, ty, init) => {
+                let v = eval_expr(init_sim, init)
+                module_env[n] = sim_deep_copy(
+                  coerce_to_type(v, ty, "const '" + n + "'"),
+                )
+              }
+              Private(n, ty, init_opt) =>
+                match init_opt {
+                  Some(init) => {
+                    let v = eval_expr(init_sim, init)
+                    module_env[n] = sim_deep_copy(
+                      coerce_to_type(v, ty, "private '" + n + "'"),
+                    )
+                  }
+                  None => module_env[n] = zero_of(ty)
+                }
+              Workgroup(n, ty) => module_env[n] = zero_of(ty)
+            }
+          }
+        }
+      }
+    }
+  }
+  module_env
 }
 
 ///|
@@ -155,7 +335,22 @@ pub fn simulate(
   externals~ : Map[String, SimValue] = Map([]),
   fuel~ : Int32 = 100000,
 ) -> SimValue {
-  run_simulate(f, args, externals, Map([]), Ref(fuel))
+  let siblings : Map[String, GpuFn] = Map([])
+  let all_fns : Array[GpuFn] = []
+  if !f.deps.is_empty() {
+    let dep_vis : Map[String, Bool] = Map([])
+    dep_vis[f.name] = true
+    register_fn_deps(f, siblings, dep_vis, all_fns)
+  }
+  all_fns.push(f)
+  let struct_defs : Map[String, Array[(String, WgslType)]] = Map([])
+  let st_vis : Map[String, Bool] = Map([])
+  collect_struct_defs_fn(f, struct_defs, st_vis)
+  let fuel_ref = Ref(fuel)
+  let module_env = init_module_env(
+    all_fns, externals, siblings, struct_defs, fuel_ref,
+  )
+  run_simulate(f, args, externals, siblings, struct_defs, module_env, fuel_ref)
 }
 
 ///|
@@ -172,11 +367,32 @@ pub fn simulate_module(
   fuel~ : Int32 = 100000,
 ) -> SimValue {
   let siblings : Map[String, GpuFn] = Map([])
+  let dep_vis : Map[String, Bool] = Map([])
+  let all_fns : Array[GpuFn] = []
   for sib in fns {
     siblings[sib.name] = sib
+    dep_vis[sib.name] = true
   }
+  for sib in fns {
+    if !sib.deps.is_empty() {
+      register_fn_deps(sib, siblings, dep_vis, all_fns)
+    }
+    all_fns.push(sib)
+  }
+  let struct_defs : Map[String, Array[(String, WgslType)]] = Map([])
+  let st_vis : Map[String, Bool] = Map([])
+  for _, sib in siblings {
+    collect_struct_defs_fn(sib, struct_defs, st_vis)
+  }
+  let fuel_ref = Ref(fuel)
+  let module_env = init_module_env(
+    all_fns, externals, siblings, struct_defs, fuel_ref,
+  )
   match siblings.get(entry) {
-    Some(f) => run_simulate(f, args, externals, siblings, Ref(fuel))
+    Some(f) =>
+      run_simulate(
+        f, args, externals, siblings, struct_defs, module_env, fuel_ref,
+      )
     None => abort("simulate_module: no fn named '" + entry + "' in module")
   }
 }
@@ -187,6 +403,8 @@ fn run_simulate(
   args : Array[SimValue],
   externals : Map[String, SimValue],
   siblings : Map[String, GpuFn],
+  struct_defs : Map[String, Array[(String, WgslType)]],
+  module_env : Map[String, SimValue],
   fuel : Ref[Int32],
 ) -> SimValue {
   if args.length() != f.params.length() {
@@ -195,10 +413,6 @@ fn run_simulate(
     )
   }
   let env : Map[String, SimValue] = Map([])
-  for i in 0..<f.params.length() {
-    let p = f.params[i]
-    env[p.name] = coerce_to_type(args[i], p.ty, "param '" + p.name + "'")
-  }
   let sim : Sim = {
     func: f,
     env,
@@ -206,7 +420,15 @@ fn run_simulate(
     undo_prev: [],
     externals,
     siblings,
+    struct_defs,
+    module_env,
     fuel,
+  }
+  for i in 0..<f.params.length() {
+    let p = f.params[i]
+    env[p.name] = sim_deep_copy(
+      coerce_to_type(args[i], p.ty, "param '" + p.name + "'"),
+    )
   }
   // Mirror wgsl.mbt's effective-return logic: tail-evaluate when
   // `ret` is annotated, or when `ret` is `None` but the body
@@ -255,6 +477,7 @@ fn stmt_returns_value(stmt : Stmt) -> Bool {
       })
     For(_, _, _, body) => stmt_returns_value(body)
     ForOf(_, _, _, body) => stmt_returns_value(body)
+    While(_, body) => stmt_returns_value(body)
     Switch(_, cases) => {
       let mut found = false
       for (_, body) in cases {
@@ -299,6 +522,8 @@ fn kind_of(v : SimValue, ctx : String) -> SimKind {
     Int(_) | VecI(_) => I32K
     UInt(_) | VecU(_) => U32K
     Bool(_) => abort("simulate: Bool used as number (" + ctx + ")")
+    Struct(_) | Elems(_) =>
+      abort("simulate: non-numeric value used as number (" + ctx + ")")
   }
 }
 
@@ -319,6 +544,8 @@ fn shape_of(v : SimValue) -> Int32 {
     VecF(a) => a.length()
     VecI(a) => a.length()
     VecU(a) => a.length()
+    Struct(fields) => fields.length()
+    Elems(arr) => arr.length()
   }
 }
 
@@ -387,6 +614,8 @@ fn comps_of(v : SimValue, ctx : String) -> Array[Double] {
     VecU(a) => a.map(x => x.to_int64().to_double())
     MatF(_, _, a) => a.copy()
     Bool(_) => abort("simulate: Bool used as number (" + ctx + ")")
+    Struct(_) | Elems(_) =>
+      abort("simulate: non-numeric value used as components (" + ctx + ")")
   }
 }
 
@@ -402,6 +631,10 @@ fn comps_i64(v : SimValue, ctx : String) -> Array[Int64] {
     VecI(a) => a.map(x => x.to_int64())
     VecU(a) => a.map(x => x.to_int64())
     Bool(_) => abort("simulate: Bool used as number (" + ctx + ")")
+    Struct(_) | Elems(_) =>
+      abort(
+        "simulate: non-numeric value used as integer components (" + ctx + ")",
+      )
   }
 }
 
@@ -710,16 +943,58 @@ fn coerce_to_type(v : SimValue, ty : WgslType, ctx : String) -> SimValue {
     Mat4f => mat_of_len(v, 4, 4, ctx)
     ArrayOf(elem) =>
       match elem {
-        F32 => rebuild(F32K, true, comps_of(v, ctx))
-        I32 => rebuild(I32K, true, comps_of(v, ctx))
-        U32 => rebuild(U32K, true, comps_of(v, ctx))
+        F32 =>
+          match v {
+            Elems(arr) => VecF(arr.map(x => to_double(x, ctx)))
+            _ => rebuild(F32K, true, comps_of(v, ctx))
+          }
+        I32 =>
+          match v {
+            Elems(arr) => VecI(arr.map(x => to_int32(x, ctx)))
+            _ => rebuild(I32K, true, comps_of(v, ctx))
+          }
+        U32 =>
+          match v {
+            Elems(arr) => VecU(arr.map(x => to_uint32(x, ctx)))
+            _ => rebuild(U32K, true, comps_of(v, ctx))
+          }
         _ =>
-          abort(
-            "simulate: array element type unsupported in simulate v1 (" +
-            ctx +
-            ")",
-          )
+          match v {
+            Elems(arr) => Elems(arr.map(x => coerce_to_type(x, elem, ctx)))
+            _ =>
+              abort(
+                "simulate: array element type unsupported in simulate v1 (" +
+                ctx +
+                ")",
+              )
+          }
       }
+    Struct(name, fields) =>
+      match v {
+        Struct(m) => {
+          let out : Map[String, SimValue] = Map([], capacity=fields.length())
+          for fl in fields {
+            let (fname, fty) = fl
+            match m.get(fname) {
+              Some(fv) =>
+                out[fname] = coerce_to_type(fv, fty, ctx + "." + fname)
+              None =>
+                abort(
+                  "simulate: struct '" +
+                  name +
+                  "' missing field '" +
+                  fname +
+                  "' (" +
+                  ctx +
+                  ")",
+                )
+            }
+          }
+          Struct(out)
+        }
+        _ => abort("simulate: expected struct '" + name + "' (" + ctx + ")")
+      }
+    Ptr(_, inner) => coerce_to_type(v, inner, ctx)
     _ => abort("simulate: unsupported WgslType in simulate v1 (" + ctx + ")")
   }
 }
@@ -774,8 +1049,16 @@ fn zero_of(ty : WgslType) -> SimValue {
         F32 => VecF([])
         I32 => VecI([])
         U32 => VecU([])
-        _ => abort("simulate: array element type unsupported in simulate v1")
+        _ => Elems([])
       }
+    Struct(_, fields) => {
+      let out : Map[String, SimValue] = Map([], capacity=fields.length())
+      for fl in fields {
+        out[fl.0] = zero_of(fl.1)
+      }
+      Struct(out)
+    }
+    Ptr(_, inner) => zero_of(inner)
     _ => abort("simulate: unsupported WgslType in simulate v1")
   }
 }
@@ -785,6 +1068,38 @@ fn zero_of(ty : WgslType) -> SimValue {
 fn coerce_like(v : SimValue, template : SimValue) -> SimValue {
   match template {
     Bool(_) => Bool(truthy(v))
+    Struct(tmpl_fields) =>
+      match v {
+        Struct(m) => {
+          let out : Map[String, SimValue] = Map(
+            [],
+            capacity=tmpl_fields.length(),
+          )
+          for k, tv in tmpl_fields {
+            match m.get(k) {
+              Some(nv) => out[k] = coerce_like(nv, tv)
+              None =>
+                abort("simulate: assignment struct missing field '" + k + "'")
+            }
+          }
+          Struct(out)
+        }
+        _ => abort("simulate: assignment struct mismatch")
+      }
+    Elems(tmpl_arr) =>
+      match v {
+        Elems(arr) => {
+          if arr.length() != tmpl_arr.length() {
+            abort("simulate: assignment array length mismatch")
+          }
+          let out : Array[SimValue] = Array(capacity=arr.length())
+          for i in 0..<arr.length() {
+            out.push(coerce_like(arr[i], tmpl_arr[i]))
+          }
+          Elems(out)
+        }
+        _ => abort("simulate: assignment array mismatch")
+      }
     _ => {
       let kind = kind_of(template, "assignment")
       let comps = comps_of(v, "assignment")
@@ -1257,6 +1572,45 @@ fn compare(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
           _ => abort("simulate: ordered comparison on Bool")
         },
       )
+    (Struct(fa), Struct(fb)) =>
+      match op {
+        Eq | NotEq => {
+          let mut eq = fa.length() == fb.length()
+          if eq {
+            for k, va in fa {
+              match fb.get(k) {
+                Some(vb) =>
+                  if !sim_equal(va, vb) {
+                    eq = false
+                    break
+                  }
+                None => {
+                  eq = false
+                  break
+                }
+              }
+            }
+          }
+          Bool(if op == Eq { eq } else { !eq })
+        }
+        _ => abort("simulate: ordered comparison on Struct")
+      }
+    (Elems(ea), Elems(eb)) =>
+      match op {
+        Eq | NotEq => {
+          let mut eq = ea.length() == eb.length()
+          if eq {
+            for i in 0..<ea.length() {
+              if !sim_equal(ea[i], eb[i]) {
+                eq = false
+                break
+              }
+            }
+          }
+          Bool(if op == Eq { eq } else { !eq })
+        }
+        _ => abort("simulate: ordered comparison on array")
+      }
     (Scalar(x), Scalar(y)) =>
       Bool(
         match op {
@@ -1406,6 +1760,7 @@ fn apply_unary(op : UnOp, v : SimValue) -> SimValue {
         VecF(a) =>
           VecF(a.map(x => bit_not_i32(x.to_int()).to_int64().to_double()))
         Bool(_) => abort("simulate: bitnot on Bool")
+        Struct(_) | Elems(_) => abort("simulate: bitnot on non-integer")
       }
   }
 }
@@ -1467,9 +1822,13 @@ fn lookup_var(sim : Sim, name : String) -> SimValue {
       match sim.externals.get(name) {
         Some(v) => v
         None =>
-          match sim.func.externals.get(name) {
-            Some(ext) => external_value(ext)
-            None => abort("simulate: unbound variable '" + name + "'")
+          match sim.module_env.get(name) {
+            Some(v) => v
+            None =>
+              match sim.func.externals.get(name) {
+                Some(ext) => external_value(ext)
+                None => abort("simulate: unbound variable '" + name + "'")
+              }
           }
       }
   }
@@ -1582,6 +1941,11 @@ fn eval_member(sim : Sim, obj : Expr, prop : String) -> SimValue {
   }
   let base = eval_expr(sim, obj)
   match base {
+    Struct(fields) =>
+      match fields.get(prop) {
+        Some(fv) => fv
+        None => abort("simulate: struct has no field '" + prop + "'")
+      }
     VecF(_) | VecI(_) | VecU(_) => {
       let indices = match swizzle_indices_opt(prop) {
         Some(ix) => ix
@@ -1610,6 +1974,12 @@ fn component_at(base : SimValue, idx : Int32) -> SimValue {
         col.push(a[idx * rows + r])
       }
       VecF(col)
+    }
+    Elems(arr) => {
+      if idx < 0 || idx >= arr.length() {
+        abort("simulate: index out of bounds")
+      }
+      arr[idx]
     }
     VecF(a) => {
       if idx < 0 || idx >= a.length() {
@@ -1714,14 +2084,55 @@ fn eval_expr(sim : Sim, expr : Expr) -> SimValue {
       array_lit_value(elems.map(e => eval_expr(sim, e)), "array literal")
     ObjectLit(fields) => {
       let n = fields.length()
-      if n != 2 && n != 3 && n != 4 {
-        abort("simulate: ObjectLit with \{n} fields unsupported in simulate v1")
-      }
-      let comps : Array[Double] = []
+      let vals : Array[(String, SimValue)] = Array(capacity=n)
+      let mut all_vec_keys = n == 2 || n == 3 || n == 4
       for f in fields {
-        comps.push(to_double(eval_expr(sim, f.1), "object literal field"))
+        let v = eval_expr(sim, f.1)
+        vals.push((f.0, v))
+        match v {
+          Scalar(_) | Int(_) | UInt(_) => ()
+          _ => all_vec_keys = false
+        }
+        if swizzle_indices_opt(f.0) is None {
+          all_vec_keys = false
+        }
       }
-      VecF(comps)
+      if all_vec_keys && !sim.struct_defs.is_empty() {
+        for _, sfields in sim.struct_defs {
+          if sfields.length() == n {
+            let mut exact = true
+            for fl in sfields {
+              let mut has_k = false
+              for p in vals {
+                if p.0 == fl.0 {
+                  has_k = true
+                }
+              }
+              if !has_k {
+                exact = false
+                break
+              }
+            }
+            if exact {
+              all_vec_keys = false
+              break
+            }
+          }
+        }
+      }
+      if all_vec_keys {
+        let comps : Array[Double] = Array(capacity=n)
+        for p in vals {
+          comps.push(to_double(p.1, "object literal field"))
+        }
+        VecF(comps)
+      } else {
+        let m : Map[String, SimValue] = Map([], capacity=n)
+        for p in vals {
+          m[p.0] = sim_deep_copy(p.1)
+        }
+        Struct(m)
+      }
     }
   }
 }
@@ -1733,19 +2144,19 @@ fn array_lit_value(vals : Array[SimValue], ctx : String) -> SimValue {
   }
   let mut has_float = false
   let mut has_uint = false
+  let mut use_elems = false
   for v in vals {
     match v {
       MatF(_, _, _) => has_float = true
       Scalar(_) => has_float = true
       UInt(_) => has_uint = true
       Int(_) => ()
-      VecF(_) | VecI(_) | VecU(_) =>
-        abort(
-          "simulate: nested/vector array elements unsupported in simulate v1",
-        )
-      Bool(_) =>
-        abort("simulate: Bool array elements unsupported in simulate v1")
+      VecF(_) | VecI(_) | VecU(_) | Struct(_) | Elems(_) | Bool(_) =>
+        use_elems = true
     }
+  }
+  if use_elems {
+    return Elems(vals)
   }
   let kind = if has_float { F32K } else if has_uint { U32K } else { I32K }
   let comps : Array[Double] = []
@@ -1767,11 +2178,15 @@ fn write_var(sim : Sim, name : String, v : SimValue) -> Unit {
       match sim.externals.get(name) {
         Some(_) => sim.externals[name] = v
         None =>
-          abort(
-            "simulate: assignment to unbound or comptime variable '" +
-            name +
-            "'",
-          )
+          match sim.module_env.get(name) {
+            Some(_) => sim.module_env[name] = v
+            None =>
+              abort(
+                "simulate: assignment to unbound or comptime variable '" +
+                name +
+                "'",
+              )
+          }
       }
   }
 }
@@ -1784,11 +2199,15 @@ fn read_writable_var(sim : Sim, name : String) -> SimValue {
       match sim.externals.get(name) {
         Some(v) => v
         None =>
-          abort(
-            "simulate: assignment to unbound or comptime variable '" +
-            name +
-            "'",
-          )
+          match sim.module_env.get(name) {
+            Some(v) => v
+            None =>
+              abort(
+                "simulate: assignment to unbound or comptime variable '" +
+                name +
+                "'",
+              )
+          }
       }
   }
 }
@@ -1812,75 +2231,221 @@ fn combine_assign(op : String, cur : SimValue, rhs : SimValue) -> SimValue {
 }
 
 ///|
+priv enum TargetStep {
+  Field(String)
+  Elem(Int32)
+}
+
+///|
+priv enum RawTargetStep {
+  RawField(String)
+  RawElem(Expr)
+}
+
+///|
+fn peel_target(sim : Sim, target : Expr) -> (String, Array[TargetStep]) {
+  let raw : Array[RawTargetStep] = []
+  let mut cur = strip_dollar(target)
+  let mut root = ""
+  while true {
+    match cur {
+      Var(name) => {
+        root = name
+        break
+      }
+      Member(obj, prop) => {
+        raw.push(RawField(prop))
+        cur = strip_dollar(obj)
+      }
+      Index(obj, Str(prop)) => {
+        raw.push(RawField(prop))
+        cur = strip_dollar(obj)
+      }
+      Index(obj, idx_expr) => {
+        raw.push(RawElem(idx_expr))
+        cur = strip_dollar(obj)
+      }
+      _ => abort("simulate: unsupported assignment target in simulate v1")
+    }
+  }
+  let n = raw.length()
+  let steps : Array[TargetStep] = Array(capacity=n)
+  let mut i = n - 1
+  while i >= 0 {
+    match raw[i] {
+      RawField(prop) => steps.push(Field(prop))
+      RawElem(idx_expr) =>
+        steps.push(Elem(to_int32(eval_expr(sim, idx_expr), "index assignment")))
+    }
+    i -= 1
+  }
+  (root, steps)
+}
+
+///|
+fn read_target_chain(
+  cur : SimValue,
+  steps : Array[TargetStep],
+  pos : Int32,
+) -> SimValue {
+  if pos == steps.length() {
+    return cur
+  }
+  match steps[pos] {
+    Field(prop) =>
+      match cur {
+        Struct(fields) =>
+          match fields.get(prop) {
+            Some(fv) => read_target_chain(fv, steps, pos + 1)
+            None => abort("simulate: struct has no field '" + prop + "'")
+          }
+        VecF(_) | VecI(_) | VecU(_) => {
+          let indices = match swizzle_indices_opt(prop) {
+            Some(ix) => ix
+            None =>
+              abort(
+                "simulate: assignment to field '." +
+                prop +
+                "' unsupported in simulate v1",
+              )
+          }
+          if indices.length() != 1 {
+            abort(
+              "simulate: multi-component swizzle assignment unsupported in simulate v1",
+            )
+          }
+          if pos + 1 != steps.length() {
+            abort(
+              "simulate: nested member assignment unsupported in simulate v1",
+            )
+          }
+          pick_components(cur, indices, prop)
+        }
+        _ =>
+          abort(
+            "simulate: assignment to field '." +
+            prop +
+            "' unsupported in simulate v1",
+          )
+      }
+    Elem(idx) => read_target_chain(component_at(cur, idx), steps, pos + 1)
+  }
+}
+
+///|
+fn update_target_chain(
+  cur : SimValue,
+  steps : Array[TargetStep],
+  pos : Int32,
+  v : SimValue,
+) -> SimValue {
+  if pos == steps.length() {
+    return v
+  }
+  match steps[pos] {
+    Field(prop) =>
+      match cur {
+        Struct(fields) =>
+          match fields.get(prop) {
+            Some(fv) => {
+              let updated = update_target_chain(fv, steps, pos + 1, v)
+              fields[prop] = updated
+              Struct(fields)
+            }
+            None => abort("simulate: struct has no field '" + prop + "'")
+          }
+        VecF(_) | VecI(_) | VecU(_) => {
+          let indices = match swizzle_indices_opt(prop) {
+            Some(ix) => ix
+            None =>
+              abort(
+                "simulate: assignment to field '." +
+                prop +
+                "' unsupported in simulate v1",
+              )
+          }
+          if indices.length() != 1 {
+            abort(
+              "simulate: multi-component swizzle assignment unsupported in simulate v1",
+            )
+          }
+          if pos + 1 != steps.length() {
+            abort(
+              "simulate: nested member assignment unsupported in simulate v1",
+            )
+          }
+          set_component(cur, indices[0], v)
+        }
+        _ =>
+          abort(
+            "simulate: assignment to field '." +
+            prop +
+            "' unsupported in simulate v1",
+          )
+      }
+    Elem(idx) =>
+      match cur {
+        Elems(arr) => {
+          if idx < 0 || idx >= arr.length() {
+            abort("simulate: index out of bounds")
+          }
+          let updated = update_target_chain(arr[idx], steps, pos + 1, v)
+          arr[idx] = updated
+          Elems(arr)
+        }
+        MatF(cols, rows, a) => {
+          if idx < 0 || idx >= cols {
+            abort("simulate: matrix column index out of bounds")
+          }
+          let col_v = component_at(cur, idx)
+          let updated = update_target_chain(col_v, steps, pos + 1, v)
+          let cv = comps_of(updated, "matrix column assignment")
+          if cv.length() != rows {
+            abort("simulate: matrix column length mismatch")
+          }
+          let out = a.copy()
+          for r in 0..<rows {
+            out[idx * rows + r] = cv[r]
+          }
+          MatF(cols, rows, out)
+        }
+        VecF(_) | VecI(_) | VecU(_) => {
+          if pos + 1 != steps.length() {
+            abort(
+              "simulate: nested index assignment unsupported in simulate v1",
+            )
+          }
+          set_component(cur, idx, v)
+        }
+        _ => abort("simulate: index into scalar in simulate v1")
+      }
+  }
+}
+
+///|
 fn set_target_value(sim : Sim, target : Expr, v : SimValue) -> Unit {
   match target {
     Var(name) => write_var(sim, name, v)
-    Member(obj, prop) =>
+    Member(obj, "$") =>
       match strip_dollar(obj) {
         Var(name) =>
-          if prop == "$" {
-            match sim.externals.get(name) {
-              Some(_) => sim.externals[name] = v
-              None =>
-                abort(
-                  "simulate: assignment to external '" +
-                  name +
-                  ".$' not in externals map",
-                )
-            }
-          } else {
-            let indices = match swizzle_indices_opt(prop) {
-              Some(ix) => ix
-              None =>
-                abort(
-                  "simulate: assignment to field '." +
-                  prop +
-                  "' unsupported in simulate v1",
-                )
-            }
-            if indices.length() != 1 {
+          match sim.externals.get(name) {
+            Some(_) => sim.externals[name] = v
+            None =>
               abort(
-                "simulate: multi-component swizzle assignment unsupported in simulate v1",
+                "simulate: assignment to external '" +
+                name +
+                ".$' not in externals map",
               )
-            }
-            let base = read_writable_var(sim, name)
-            write_var(sim, name, set_component(base, indices[0], v))
           }
-        _ =>
-          abort("simulate: nested member assignment unsupported in simulate v1")
+        _ => set_target_value(sim, obj, v)
       }
-    Index(obj, idx_expr) =>
-      match strip_dollar(obj) {
-        Var(name) =>
-          match idx_expr {
-            Str(prop) => {
-              let indices = match swizzle_indices_opt(prop) {
-                Some(ix) => ix
-                None =>
-                  abort(
-                    "simulate: assignment to field '." +
-                    prop +
-                    "' unsupported in simulate v1",
-                  )
-              }
-              if indices.length() != 1 {
-                abort(
-                  "simulate: multi-component swizzle assignment unsupported in simulate v1",
-                )
-              }
-              let base = read_writable_var(sim, name)
-              write_var(sim, name, set_component(base, indices[0], v))
-            }
-            _ => {
-              let idx = to_int32(eval_expr(sim, idx_expr), "index assignment")
-              let base = read_writable_var(sim, name)
-              write_var(sim, name, set_component(base, idx, v))
-            }
-          }
-        _ =>
-          abort("simulate: nested index assignment unsupported in simulate v1")
-      }
-    _ => abort("simulate: unsupported assignment target in simulate v1")
+    _ => {
+      let (root, steps) = peel_target(sim, target)
+      let base = read_writable_var(sim, root)
+      let next_root = update_target_chain(base, steps, 0, v)
+      write_var(sim, root, next_root)
+    }
   }
 }
 
@@ -1888,57 +2453,55 @@ fn set_target_value(sim : Sim, target : Expr, v : SimValue) -> Unit {
 fn exec_assign(sim : Sim, target : Expr, op : String, value : Expr) -> Unit {
   let rhs = eval_expr(sim, value)
   match target {
-    Index(obj, idx_expr) =>
-      match idx_expr {
-        Str(_) => ()
-        _ => {
-          let idx = to_int32(eval_expr(sim, idx_expr), "index assignment")
-          match strip_dollar(obj) {
-            Var(name) => {
-              let base = read_writable_var(sim, name)
-              let cur = component_at(base, idx)
-              let next_v = if op == "=" {
-                coerce_like(rhs, cur)
-              } else {
-                coerce_like(combine_assign(op, cur, rhs), cur)
-              }
-              write_var(sim, name, set_component(base, idx, next_v))
-              return
-            }
-            _ =>
+    Var(name) =>
+      if op == "=" {
+        let cur : SimValue? = match sim.env.get(name) {
+          Some(v) => Some(v)
+          None => sim.externals.get(name)
+        }
+        let new_v = match cur {
+          Some(cv) => coerce_like(rhs, cv)
+          None => rhs
+        }
+        write_var(sim, name, new_v)
+      } else {
+        let cur = read_writable_var(sim, name)
+        let new_v = coerce_like(combine_assign(op, cur, rhs), cur)
+        write_var(sim, name, new_v)
+      }
+    Member(obj, "$") =>
+      match strip_dollar(obj) {
+        Var(name) => {
+          let cur = eval_expr(sim, target)
+          let new_v = if op == "=" {
+            coerce_like(rhs, cur)
+          } else {
+            coerce_like(combine_assign(op, cur, rhs), cur)
+          }
+          match sim.externals.get(name) {
+            Some(_) => sim.externals[name] = new_v
+            None =>
               abort(
-                "simulate: nested index assignment unsupported in simulate v1",
+                "simulate: assignment to external '" +
+                name +
+                ".$' not in externals map",
               )
           }
         }
+        _ => exec_assign(sim, obj, op, value)
       }
-    _ => ()
-  }
-  if op == "=" {
-    // Plain `=` converts to the current target kind where a
-    // current value is readable; whole-variable binds to fresh
-    // names keep the RHS as-is.
-    let cur : SimValue? = match target {
-      Var(name) =>
-        match sim.env.get(name) {
-          Some(v) => Some(v)
-          None =>
-            match sim.externals.get(name) {
-              Some(v) => Some(v)
-              None => None
-            }
-        }
-      _ => Some(eval_expr(sim, target))
+    _ => {
+      let (root, steps) = peel_target(sim, target)
+      let base = read_writable_var(sim, root)
+      let cur = read_target_chain(base, steps, 0)
+      let new_v = if op == "=" {
+        coerce_like(rhs, cur)
+      } else {
+        coerce_like(combine_assign(op, cur, rhs), cur)
+      }
+      let next_root = update_target_chain(base, steps, 0, new_v)
+      write_var(sim, root, next_root)
     }
-    let new_v = match cur {
-      Some(cv) => coerce_like(rhs, cv)
-      None => rhs
-    }
-    set_target_value(sim, target, new_v)
-  } else {
-    let cur = eval_expr(sim, target)
-    let new_v = coerce_like(combine_assign(op, cur, rhs), cur)
-    set_target_value(sim, target, new_v)
   }
 }
 
@@ -2082,7 +2645,7 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
   match stmt {
     Block(stmts) => exec_block(sim, stmts)
     Let(name, _, init) => {
-      bind_local(sim, name, eval_expr(sim, init))
+      bind_local(sim, name, sim_deep_copy(eval_expr(sim, init)))
       Normal
     }
     Assign(target, op, value) => {
@@ -2135,7 +2698,7 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
       defer pop_scope(sim, mark)
       for item in items {
         burn(sim)
-        bind_local(sim, name, item)
+        bind_local(sim, name, sim_deep_copy(item))
         match exec_stmt(sim, body) {
           Normal | Continue => ()
           Break => return Normal
@@ -2188,6 +2751,17 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
       set_target_value(sim, target, new_v)
       Normal
     }
+    While(cond, body) => {
+      while truthy(eval_expr(sim, cond)) {
+        burn(sim)
+        match exec_stmt(sim, body) {
+          Normal | Continue => ()
+          Break => return Normal
+          Return(v) => return Return(v)
+        }
+      }
+      Normal
+    }
   }
 }
 
@@ -2197,6 +2771,7 @@ fn iter_components(v : SimValue) -> Array[SimValue] {
     VecF(a) => a.map(x => Scalar(x))
     VecI(a) => a.map(x => Int(x))
     VecU(a) => a.map(x => UInt(x))
+    Elems(a) => a.copy()
     _ => abort("simulate: for-of over non-vector unsupported in simulate v1")
   }
 }
@@ -2316,9 +2891,42 @@ fn eval_call(sim : Sim, callee : String, arg_exprs : Array[Expr]) -> SimValue {
   match sim.siblings.get(name) {
     Some(sf) =>
       if receiver is None {
-        return run_simulate(sf, args, sim.externals, sim.siblings, sim.fuel)
+        return run_simulate(
+          sf,
+          args,
+          sim.externals,
+          sim.siblings,
+          sim.struct_defs,
+          sim.module_env,
+          sim.fuel,
+        )
       }
     None => ()
+  }
+  if receiver is None {
+    match sim.struct_defs.get(name) {
+      Some(fields) => {
+        if args.length() == 0 {
+          return zero_of(Struct(name, fields))
+        }
+        if args.length() != fields.length() {
+          abort(
+            "simulate: struct '" +
+            name +
+            "' constructor expects \{fields.length()} args, got \{args.length()}",
+          )
+        }
+        let m : Map[String, SimValue] = Map([], capacity=fields.length())
+        for i in 0..<fields.length() {
+          let (fname, fty) = fields[i]
+          m[fname] = sim_deep_copy(
+            coerce_to_type(args[i], fty, name + "." + fname),
+          )
+        }
+        return Struct(m)
+      }
+      None => ()
+    }
   }
   dispatch_call(sim, name, args, callee)
 }
@@ -2825,12 +3433,13 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
       }
       Bool(ok)
     }
-    "copy" => a1(name, args)
+    "copy" => sim_deep_copy(a1(name, args))
     "arrayLength" =>
       match a1(name, args) {
         VecF(a) => UInt(a.length().to_int64().to_uint())
         VecI(a) => UInt(a.length().to_int64().to_uint())
         VecU(a) => UInt(a.length().to_int64().to_uint())
+        Elems(a) => UInt(a.length().to_int64().to_uint())
         _ => abort("simulate: 'arrayLength' expects a vector/array value")
       }
     // --- Integer bit functions. ---
@@ -3004,6 +3613,8 @@ fn uint_comps(v : SimValue, ctx : String) -> (Bool, Array[UInt32]) {
     VecI(a) => (true, a.map(x => x.reinterpret_as_uint()))
     VecU(a) => (true, a.copy())
     Bool(_) => abort("simulate: Bool used as integer (" + ctx + ")")
+    Struct(_) | Elems(_) =>
+      abort("simulate: non-integer used as integer (" + ctx + ")")
   }
 }
 

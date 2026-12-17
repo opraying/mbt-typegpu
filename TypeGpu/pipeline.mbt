@@ -535,11 +535,57 @@ pub fn check_varyings(vertex : GpuFn, fragment : GpuFn?) -> String? {
 /// `Some(msg)` otherwise. Callers using the auto pipeline
 /// layout (no explicit layouts) skip this check — reflection
 /// covers them instead.
+fn flatten_fns_for_layout(fns : ArrayView[GpuFn]) -> Array[GpuFn] {
+  let visiting : Map[String, Bool] = Map([])
+  let seen : Map[String, Bool] = Map([])
+  let out : Array[GpuFn] = []
+  fn visit(f : GpuFn) -> Unit {
+    if visiting.contains(f.name) || seen.contains(f.name) {
+      return
+    }
+    visiting[f.name] = true
+    for dep in f.deps {
+      visit(dep)
+    }
+    visiting.remove(f.name)
+    seen[f.name] = true
+    out.push(f)
+  }
+  for f in fns {
+    visit(f)
+  }
+  out
+}
+
+///|
+fn binding_kind_tag(
+  kind : BindingKind,
+  name : String,
+  writes : Map[String, Bool],
+) -> String {
+  match kind {
+    Uniform(_) => "uniform"
+    StorageRead(_) => "readonly_storage"
+    StorageReadWrite(_) => "storage"
+    StorageStruct(_) =>
+      match writes.get(name) {
+        Some(true) => "storage"
+        _ => "readonly_storage"
+      }
+    Texture(_) => "texture"
+    Sampler => "sampler"
+    ComparisonSampler => "comparison_sampler"
+    StorageTexture(_, _) => "storage_texture"
+  }
+}
+
+///|
 pub fn check_storage_coverage(
   fns : Array[GpuFn],
   layouts : Array[NamedLayout],
 ) -> String? {
-  let merged = merged_module_storage(fns)
+  let flat_fns = flatten_fns_for_layout(fns[:])
+  let merged = merged_module_storage(flat_fns)
   for i in 0..<merged.length() {
     let (name, _, access) = merged[i]
     let want = i.reinterpret_as_uint()
@@ -599,8 +645,68 @@ pub fn check_storage_coverage(
       ")",
     )
   }
+  let all_writes : Map[String, Bool] = Map([])
+  for f in flat_fns {
+    stmt_write_roots(f.body, all_writes)
+  }
+  for f in flat_fns {
+    for sb in f.bindings {
+      if binding_is_storage(sb.kind) {
+        let expected_kind = binding_kind_tag(sb.kind, sb.name, all_writes)
+        let mut covered = false
+        let mut wrong_kind = false
+        let mut missing_kind = false
+        for layout in layouts {
+          if layout.index == sb.group {
+            match layout.binding_index(sb.name) {
+              Some(b) =>
+                if b == sb.binding {
+                  match layout.kinds.get(b) {
+                    Some(k) =>
+                      if k == expected_kind {
+                        covered = true
+                      } else {
+                        wrong_kind = true
+                      }
+                    None => missing_kind = true
+                  }
+                }
+              None => ()
+            }
+          }
+        }
+        if !covered {
+          if wrong_kind {
+            return Some(
+              "storage buffer '" +
+              sb.name +
+              "' (group \{sb.group} binding \{sb.binding}) bound with wrong kind (expected " +
+              expected_kind +
+              ")",
+            )
+          }
+          if missing_kind {
+            return Some(
+              "storage buffer '" +
+              sb.name +
+              "' (group \{sb.group} binding \{sb.binding}) has no kind recorded (expected " +
+              expected_kind +
+              ")",
+            )
+          }
+          return Some(
+            "storage buffer '" +
+            sb.name +
+            "' (group \{sb.group} binding \{sb.binding}) not covered by any NamedLayout at group \{sb.group} (expected " +
+            expected_kind +
+            ")",
+          )
+        }
+      }
+    }
+  }
   let mut params_ordinal = 0
-  for f in fns {
+  for f in flat_fns {
     if compute_uniform_param_count(f) > 0 {
       let binding = merged.length() + params_ordinal
       let need = binding.reinterpret_as_uint()
@@ -667,7 +773,10 @@ pub fn create_render_pipeline2(
       None => ()
     }
   }
-  let shader_module = device.create_shader_module(lower_module(fns), label~)
+  let shader_module = device.create_shader_module(
+    resolve_module(fns[:]),
+    label~,
+  )
   defer shader_module.release()
   let layout : @gpu.GpuPipelineLayout? = pipeline_layout_of(
     device,
@@ -733,9 +842,17 @@ fn wgsl_storage_elem_min_size(elem : WgslType) -> UInt64? {
 
 ///|
 fn wgsl_param_align_size(ty : WgslType) -> (Int32, Int32) {
+  wgsl_type_align_size(ty, true)
+}
+
+///|
+fn wgsl_type_align_size(
+  ty : WgslType,
+  uniform_nested_struct : Bool,
+) -> (Int32, Int32) {
   match ty {
     F16 => (2, 2)
-    F32 | I32 | U32 | Bool => (4, 4)
+    F32 | I32 | U32 | Bool | AtomicU32 | AtomicI32 => (4, 4)
     Vec2h => (4, 4)
     Vec3h => (8, 6)
     Vec4h => (8, 8)
@@ -745,6 +862,28 @@ fn wgsl_param_align_size(ty : WgslType) -> (Int32, Int32) {
     Mat2x2f => (8, 16)
     Mat3x3f => (16, 48)
     Mat4f => (16, 64)
+    Ptr(_, inner) => wgsl_type_align_size(inner, uniform_nested_struct)
+    ArrayOf(elem) => {
+      let (a, s) = wgsl_type_align_size(elem, uniform_nested_struct)
+      (a, round_up(s, a))
+    }
+    Struct(_, fields) => {
+      if fields.is_empty() {
+        return (1, 0)
+      }
+      let mut cursor = 0
+      let mut max_align = 1
+      for pair in fields {
+        let fty = pair.1
+        let (fa, fsz) = wgsl_type_align_size(fty, uniform_nested_struct)
+        let nested_struct = uniform_nested_struct && fty is Struct(_, _)
+        let a = if nested_struct { fa.max(16) } else { fa }
+        let fp = if nested_struct { round_up(fsz, 16) } else { fsz }
+        max_align = max_align.max(a)
+        cursor = round_up(cursor, a) + fp
+      }
+      (max_align, round_up(cursor, max_align))
+    }
     _ => (4, 4)
   }
 }
@@ -762,6 +901,367 @@ fn compute_uniform_params_min_size(f : GpuFn) -> UInt64 {
   }
   let total = round_up(cursor, max_align)
   total.max(2).to_uint64()
+}
+
+///|
+fn entry_stage_visibility(entry : EntryKind) -> UInt32 {
+  match entry {
+    Compute(_, _, _) => @gpu.SHADER_STAGE_COMPUTE
+    Vertex => @gpu.SHADER_STAGE_VERTEX
+    Fragment => @gpu.SHADER_STAGE_FRAGMENT
+  }
+}
+
+///|
+fn gpu_binding_layout_for(
+  kind : BindingKind,
+  name : String,
+  writes : Map[String, Bool],
+) -> (@gpu.BindingLayout, String, UInt64?) {
+  match kind {
+    Uniform(ty) => {
+      let (_, sz) = wgsl_type_align_size(ty, true)
+      (
+        @gpu.BindingLayout::Buffer(@gpu.BufferBindingType::Uniform),
+        "uniform",
+        Some(sz.max(4).to_uint64()),
+      )
+    }
+    StorageRead(ty) => {
+      let (a, sz) = wgsl_type_align_size(ty, false)
+      (
+        @gpu.BindingLayout::Buffer(@gpu.BufferBindingType::ReadOnlyStorage),
+        "readonly_storage",
+        Some(round_up(sz, a).max(1).to_uint64()),
+      )
+    }
+    StorageReadWrite(ty) => {
+      let (a, sz) = wgsl_type_align_size(ty, false)
+      (
+        @gpu.BindingLayout::Buffer(@gpu.BufferBindingType::Storage),
+        "storage",
+        Some(round_up(sz, a).max(1).to_uint64()),
+      )
+    }
+    StorageStruct(ty) => {
+      let (_, sz) = wgsl_type_align_size(ty, false)
+      let is_rw = match writes.get(name) {
+        Some(true) => true
+        _ => false
+      }
+      let (bty, tag) = if is_rw {
+        (@gpu.BufferBindingType::Storage, "storage")
+      } else {
+        (@gpu.BufferBindingType::ReadOnlyStorage, "readonly_storage")
+      }
+      (@gpu.BindingLayout::Buffer(bty), tag, Some(sz.max(4).to_uint64()))
+    }
+    Texture(ty) => {
+      let bl = match ty {
+        Texture2d =>
+          @gpu.BindingLayout::Texture(
+            sample_type=@gpu.TextureSampleType::Float,
+            view_dimension=@gpu.TextureViewDimension::D2,
+            multisampled=false,
+          )
+        Texture2dArray =>
+          @gpu.BindingLayout::Texture(
+            sample_type=@gpu.TextureSampleType::Float,
+            view_dimension=@gpu.TextureViewDimension::D2Array,
+            multisampled=false,
+          )
+        Texture3d =>
+          @gpu.BindingLayout::Texture(
+            sample_type=@gpu.TextureSampleType::Float,
+            view_dimension=@gpu.TextureViewDimension::D3,
+            multisampled=false,
+          )
+        TextureCube =>
+          @gpu.BindingLayout::Texture(
+            sample_type=@gpu.TextureSampleType::Float,
+            view_dimension=@gpu.TextureViewDimension::Cube,
+            multisampled=false,
+          )
+        TextureDepth2d =>
+          @gpu.BindingLayout::Texture(
+            sample_type=@gpu.TextureSampleType::Depth,
+            view_dimension=@gpu.TextureViewDimension::D2,
+            multisampled=false,
+          )
+        TextureMultisampled2d =>
+          @gpu.BindingLayout::Texture(
+            sample_type=@gpu.TextureSampleType::Float,
+            view_dimension=@gpu.TextureViewDimension::D2,
+            multisampled=true,
+          )
+        _ =>
+          abort(
+            "derive_bind_group_layouts: unsupported texture type for binding '" +
+            name +
+            "'",
+          )
+      }
+      (bl, "texture", None)
+    }
+    Sampler =>
+      (
+        @gpu.BindingLayout::Sampler(@gpu.SamplerBindingType::Filtering),
+        "sampler",
+        None,
+      )
+    ComparisonSampler =>
+      (
+        @gpu.BindingLayout::Sampler(@gpu.SamplerBindingType::Comparison),
+        "comparison_sampler",
+        None,
+      )
+    StorageTexture(fmt_str, acc_str) => {
+      let format = match @gpu.TextureFormat::parse(fmt_str) {
+        Some(f) => f
+        None =>
+          abort(
+            "derive_bind_group_layouts: unknown storage texture format '" +
+            fmt_str +
+            "'",
+          )
+      }
+      let access = match acc_str {
+        "write" | "write-only" => @gpu.StorageTextureAccess::WriteOnly
+        "read" | "read-only" => @gpu.StorageTextureAccess::ReadOnly
+        "read_write" | "read-write" => @gpu.StorageTextureAccess::ReadWrite
+        _ =>
+          abort(
+            "derive_bind_group_layouts: unknown storage texture access '" +
+            acc_str +
+            "'",
+          )
+      }
+      (
+        @gpu.BindingLayout::StorageTexture(
+          format~,
+          access~,
+          view_dimension=@gpu.TextureViewDimension::D2,
+        ),
+        "storage_texture",
+        None,
+      )
+    }
+  }
+}
+
+///|
+fn collect_fns_and_stage_visibility(
+  roots : ArrayView[GpuFn],
+) -> (Array[GpuFn], Map[String, UInt32]) {
+  let flat = flatten_fns_for_layout(roots)
+  let fn_vis : Map[String, UInt32] = Map([])
+  fn propagate(f : GpuFn, vis : UInt32) -> Unit {
+    let prev = fn_vis.get(f.name).unwrap_or(0U)
+    if (prev & vis) == vis && prev != 0U {
+      return
+    }
+    fn_vis[f.name] = prev | vis
+    for dep in f.deps {
+      propagate(dep, vis)
+    }
+  }
+  for root in roots {
+    propagate(root, entry_stage_visibility(root.entry))
+  }
+  (flat, fn_vis)
+}
+
+///|
+/// Derive ordered `@group(g)` explicit `NamedLayout` objects across `fns`
+/// (including transitive `deps`), merging explicit `ShaderBinding`s and
+/// legacy compute `storage`/`u_params` declarations. Returns one `NamedLayout`
+/// per non-empty group in ascending `@group` index order.
+pub fn derive_bind_group_layouts(
+  device : @gpu.GpuDevice,
+  fns : ArrayView[GpuFn],
+  label~ : String = "",
+) -> Array[NamedLayout] raise @gpu.GpuError {
+  let (flat_fns, fn_vis) = collect_fns_and_stage_visibility(fns)
+  let all_writes = collect_module_writes(flat_fns)
+  let group_slots : Map[
+    UInt32,
+    Array[(UInt32, String, @gpu.BindGroupLayoutEntry, String)],
+  ] = Map([])
+  let binding_src : Map[String, ShaderBinding] = Map([])
+  let legacy_names : Map[String, Bool] = Map([])
+  let add_slot = (
+    g : UInt32,
+    b : UInt32,
+    name : String,
+    entry : @gpu.BindGroupLayoutEntry,
+    kind_tag : String,
+  ) => {
+    let arr = match group_slots.get(g) {
+      Some(xs) => xs
+      None => {
+        let xs : Array[(UInt32, String, @gpu.BindGroupLayoutEntry, String)] = []
+        group_slots[g] = xs
+        xs
+      }
+    }
+    arr.push((b, name, entry, kind_tag))
+  }
+  let merged_storage = merged_module_storage(flat_fns)
+  let mut storage_vis = 0U
+  for f in flat_fns {
+    if f.storage.length() > 0 {
+      storage_vis = storage_vis |
+        fn_vis.get(f.name).unwrap_or(entry_stage_visibility(f.entry))
+    }
+  }
+  for i in 0..<merged_storage.length() {
+    let (name, elem, access) = merged_storage[i]
+    let b = i.reinterpret_as_uint()
+    let (bty, tag) = if access == "read" {
+      (@gpu.BufferBindingType::ReadOnlyStorage, "readonly_storage")
+    } else {
+      (@gpu.BufferBindingType::Storage, "storage")
+    }
+    legacy_names[name] = true
+    add_slot(
+      0U,
+      b,
+      name,
+      {
+        binding: b,
+        visibility: storage_vis,
+        layout: @gpu.BindingLayout::Buffer(bty),
+        has_dynamic_offset: false,
+        min_binding_size: wgsl_storage_elem_min_size(elem),
+      },
+      tag,
+    )
+  }
+  let mut next_u_binding = merged_storage.length()
+  for f in flat_fns {
+    if compute_uniform_param_count(f) > 0 {
+      let b = next_u_binding.reinterpret_as_uint()
+      next_u_binding += 1
+      let uname = wgsl_emit_name(f.name) + "_u_params"
+      legacy_names[uname] = true
+      add_slot(
+        0U,
+        b,
+        uname,
+        {
+          binding: b,
+          visibility: fn_vis.get(f.name).unwrap_or(@gpu.SHADER_STAGE_COMPUTE),
+          layout: @gpu.BindingLayout::Buffer(@gpu.BufferBindingType::Uniform),
+          has_dynamic_offset: false,
+          min_binding_size: Some(compute_uniform_params_min_size(f)),
+        },
+        "uniform",
+      )
+    }
+  }
+  for f in flat_fns {
+    let vis = fn_vis.get(f.name).unwrap_or(entry_stage_visibility(f.entry))
+    for sb in f.bindings {
+      if legacy_names.contains(sb.name) {
+        abort(
+          "derive_bind_group_layouts: binding '" +
+          sb.name +
+          "' collides with legacy storage/u_params binding",
+        )
+      }
+      match binding_src.get(sb.name) {
+        Some(prev) =>
+          if prev.group != sb.group || prev.binding != sb.binding {
+            abort(
+              "derive_bind_group_layouts: binding '" +
+              sb.name +
+              "' declared at multiple @group/@binding slots",
+            )
+          }
+        None => ()
+      }
+      let arr = match group_slots.get(sb.group) {
+        Some(xs) => xs
+        None => {
+          let xs : Array[(UInt32, String, @gpu.BindGroupLayoutEntry, String)] = []
+          group_slots[sb.group] = xs
+          xs
+        }
+      }
+      let mut updated = false
+      for idx in 0..<arr.length() {
+        let (pb, pname, pentry, ptag) = arr[idx]
+        if pb == sb.binding {
+          let same_binding = match binding_src.get(pname) {
+            Some(prev_sb) => pname == sb.name && prev_sb == sb
+            None => false
+          }
+          if !same_binding {
+            abort(
+              "derive_bind_group_layouts: conflicting binding at @group(\{sb.group}) @binding(\{sb.binding})",
+            )
+          }
+          arr[idx] = (
+            pb,
+            pname,
+            { ..pentry, visibility: pentry.visibility | vis, },
+            ptag,
+          )
+          updated = true
+          break
+        }
+      }
+      if !updated {
+        binding_src[sb.name] = sb
+        let (layout, tag, min_sz) = gpu_binding_layout_for(
+          sb.kind,
+          sb.name,
+          all_writes,
+        )
+        arr.push(
+          (
+            sb.binding,
+            sb.name,
+            {
+              binding: sb.binding,
+              visibility: vis,
+              layout,
+              has_dynamic_offset: false,
+              min_binding_size: min_sz,
+            },
+            tag,
+          ),
+        )
+      }
+    }
+  }
+  let groups : Array[UInt32] = []
+  for g, _ in group_slots {
+    groups.push(g)
+  }
+  groups.sort()
+  let result : Array[NamedLayout] = Array(capacity=groups.length())
+  errdefer (for prev in result {
+    prev.layout.release()
+  })
+  for g in groups {
+    let arr = group_slots.get(g).unwrap()
+    arr.sort_by((a, b) => a.0.compare(b.0))
+    let entries : Array[@gpu.BindGroupLayoutEntry] = Array(
+      capacity=arr.length(),
+    )
+    let names : Map[String, UInt32] = Map([])
+    let kinds : Map[UInt32, String] = Map([])
+    for item in arr {
+      let (b, name, entry, tag) = item
+      entries.push(entry)
+      names[name] = b
+      kinds[b] = tag
+    }
+    let bgl = device.create_bind_group_layout(entries[:], label~)
+    result.push({ layout: bgl, index: g, names, kinds, })
+  }
+  result
 }
 
 ///|
@@ -794,6 +1294,23 @@ pub fn derive_compute_layout(
   f : GpuFn,
   label~ : String = "",
 ) -> NamedLayout raise @gpu.GpuError {
+  if !f.bindings.is_empty() || !f.deps.is_empty() {
+    let layouts = derive_bind_group_layouts(device, [f], label~)
+    if layouts.is_empty() {
+      let empty : Array[@gpu.BindGroupLayoutEntry] = []
+      let bgl = device.create_bind_group_layout(empty[:], label~)
+      return { layout: bgl, index: 0U, names: {}, kinds: {}, }
+    }
+    if layouts.length() != 1 || layouts[0].index != 0U {
+      for nl in layouts {
+        nl.layout.release()
+      }
+      abort(
+        "derive_compute_layout: compute layout requires a single @group(0) layout; use derive_bind_group_layouts",
+      )
+    }
+    return layouts[0]
+  }
   let entries : Array[@gpu.BindGroupLayoutEntry] = []
   let names : Map[String, UInt32] = Map([])
   let kinds : Map[UInt32, String] = Map([])
@@ -854,6 +1371,8 @@ pub fn create_compute_pipeline2(
   let derive_explicit = bind_groups.is_empty() &&
     (
       compute_fn.storage.length() > 0 ||
+      compute_fn.bindings.length() > 0 ||
+      compute_fn.deps.length() > 0 ||
       compute_uniform_param_count(compute_fn) > 0
     )
   if bind_groups.length() > 0 {
@@ -863,22 +1382,22 @@ pub fn create_compute_pipeline2(
     }
   }
   let shader_module = device.create_shader_module(
-    lower_module([compute_fn]),
+    resolve_module([compute_fn]),
     label~,
   )
   defer shader_module.release()
-  let derived_layout : NamedLayout? = if derive_explicit {
-    Some(derive_compute_layout(device, compute_fn, label~))
+  let derived_layouts : Array[NamedLayout] = if derive_explicit {
+    derive_bind_group_layouts(device, [compute_fn], label~)
   } else {
-    None
+    []
   }
-  defer (match derived_layout {
-    Some(nl) => nl.layout.release()
-    None => ()
+  defer (for nl in derived_layouts {
+    nl.layout.release()
   })
-  let named_layouts : Array[NamedLayout] = match derived_layout {
-    Some(nl) => [nl]
-    None => bind_groups
+  let named_layouts : Array[NamedLayout] = if derive_explicit {
+    derived_layouts
+  } else {
+    bind_groups
   }
   let layout : @gpu.GpuPipelineLayout? = pipeline_layout_of(
     device,

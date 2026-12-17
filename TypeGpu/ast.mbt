@@ -80,6 +80,7 @@ pub(all) enum Stmt {
   Continue
   Switch(Expr, Array[(Expr?, Stmt)])
   Postfix(String, Expr) // "++" / "--"
+  While(Expr, Stmt) // cond, body
 }
 
 ///|
@@ -125,6 +126,44 @@ pub(all) enum WgslType {
   StorageTexture2d(String, String)
   SamplerT
   ComparisonSamplerT
+  /// Named WGSL struct type (`name`, ordered `fields`).
+  Struct(String, Array[(String, WgslType)])
+  /// WGSL pointer type (`addr_space` e.g. `"function"` or `"storage, read_write"`, `inner`).
+  Ptr(String, WgslType)
+}
+
+///|
+/// Resource binding kind for a `@group(g) @binding(b)` WGSL declaration.
+#derive(Eq, Debug)
+pub(all) enum BindingKind {
+  Uniform(WgslType)
+  StorageRead(WgslType)
+  StorageReadWrite(WgslType)
+  StorageStruct(WgslType)
+  Texture(WgslType)
+  Sampler
+  ComparisonSampler
+  StorageTexture(String, String)
+}
+
+///|
+/// A `@group(g) @binding(b)` shader resource binding declaration.
+#derive(Eq, Debug)
+pub(all) struct ShaderBinding {
+  group : UInt32
+  binding : UInt32
+  name : String
+  kind : BindingKind
+}
+
+///|
+/// Module-scope shader variable declaration (`const`, `var<private>`, or
+/// `var<workgroup>`).
+#derive(Eq, Debug)
+pub(all) enum ShaderVar {
+  Const(String, WgslType, Expr)
+  Private(String, WgslType, Expr?)
+  Workgroup(String, WgslType)
 }
 
 ///|
@@ -245,6 +284,12 @@ pub struct GpuFn {
   /// attributes (pipeline entry points set this; bare helper fns
   /// keep the historical bare-`fn` lowering).
   as_entry : Bool
+  /// Generalized `@group(g) @binding(b)` resource declarations.
+  bindings : Array[ShaderBinding]
+  /// Module-scope `const`, `var<private>`, and `var<workgroup>` declarations.
+  module_vars : Array[ShaderVar]
+  /// Helper `GpuFn`s called by this function (emitted transitively by `resolve_module`).
+  deps : Array[GpuFn]
 }
 
 ///|
@@ -260,6 +305,9 @@ pub fn GpuFn::new(
   ret_attr~ : String? = None,
   ret_fields~ : Array[RetField] = [],
   as_entry~ : Bool = false,
+  bindings~ : ArrayView[ShaderBinding] = [],
+  module_vars~ : ArrayView[ShaderVar] = [],
+  deps~ : ArrayView[GpuFn] = [],
 ) -> GpuFn {
   {
     name,
@@ -273,5 +321,8 @@ pub fn GpuFn::new(
     ret_attr,
     ret_fields,
     as_entry,
+    bindings: bindings.to_owned(),
+    module_vars: module_vars.to_owned(),
+    deps: deps.to_owned(),
   }
 }

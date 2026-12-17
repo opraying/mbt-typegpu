@@ -438,7 +438,7 @@ fn member_attrs(
   uniform_space~ : Bool = false,
 ) -> (String, Layout) {
   let (bound_align, bound_size, innermost) = member_attrs_collect(layout, 0, 0)
-  let space = if uniform_space { Uniform } else { Storage }
+  let space : AddressSpace = if uniform_space { Uniform } else { Storage }
   let nat_align = align_of(innermost, space)
   let need_uniform_struct_align = uniform_space &&
     is_struct_layout(innermost) &&
