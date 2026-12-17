@@ -111,6 +111,12 @@ if [[ ! -f "${STAGE}/Prelude/prelude.mbt" ]]; then
   echo "error: staged SDK missing required Prelude/prelude.mbt" >&2
   exit 1
 fi
+for eco_req in Color/color.mbt Sdf/sdf.mbt Sdf/jump_flood.mbt Noise/noise.mbt Geometry/geometry.mbt; do
+  if [[ ! -f "${STAGE}/${eco_req}" ]]; then
+    echo "error: staged SDK missing required ${eco_req}" >&2
+    exit 1
+  fi
+done
 
 for forbidden in BUILD.md AGENTS.public.md docs examples GpuLiveTest TypeGpu/fixtures TypeGpu/fixtures_gen node_modules flake.nix flake.lock .zed .envrc .mooncakes scripts/ci.sh; do
   if [[ -e "${STAGE}/${forbidden}" ]]; then
@@ -131,7 +137,7 @@ if [[ "${DO_CHECK}" -eq 1 ]]; then
   (
     cd "${STAGE}"
     unset MOON_WORK
-    moon check --deny-warn --target native TypeGpu Prelude
-    moon check --deny-warn --target js TypeGpu Prelude
+    moon check --deny-warn --target native TypeGpu Prelude Color Sdf Noise Geometry
+    moon check --deny-warn --target js TypeGpu Prelude Color Sdf Noise Geometry
   )
 fi

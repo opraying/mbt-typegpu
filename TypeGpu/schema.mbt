@@ -268,6 +268,7 @@ pub(all) enum Layout {
   U16
   AtomicU32
   AtomicI32
+  AtomicVec2u
   Vec2b
   Vec3b
   Vec4b
@@ -324,7 +325,7 @@ pub fn align_of(layout : Layout, space : AddressSpace) -> Int32 {
   match layout {
     F32 | I32 | U32 | Bool | AtomicU32 | AtomicI32 | RawBuffer(_) => 4
     F16 | U16 => 2
-    Vec2f | Vec2i | Vec2u | Vec2b => 8
+    Vec2f | Vec2i | Vec2u | Vec2b | AtomicVec2u => 8
     Vec3f | Vec4f | Vec3i | Vec4i | Vec3u | Vec4u | Vec3b | Vec4b => 16
     // WGSL half-float vectors: vec2<f16> align 4, vec3<f16>/vec4<f16> align 8.
     Vec2h => 4
@@ -445,7 +446,7 @@ pub fn size_of(layout : Layout, space : AddressSpace) -> Int32 {
   match layout {
     F32 | I32 | U32 | Bool | AtomicU32 | AtomicI32 => 4
     F16 | U16 => 2
-    Vec2f | Vec2i | Vec2u | Vec2b => 8
+    Vec2f | Vec2i | Vec2u | Vec2b | AtomicVec2u => 8
     Vec3f | Vec3i | Vec3u | Vec3b => 12
     Vec4f | Vec4i | Vec4u | Vec4b => 16
     Vec2h => 4
@@ -569,6 +570,7 @@ pub fn wgsl_type(layout : Layout) -> String {
     U16 => "u16"
     AtomicU32 => "atomic<u32>"
     AtomicI32 => "atomic<i32>"
+    AtomicVec2u => "atomic<vec2u>"
     Vec2b => "vec2<bool>"
     Vec3b => "vec3<bool>"
     Vec4b => "vec4<bool>"
@@ -749,7 +751,7 @@ fn host_shareable_inner(
 ) -> Bool {
   match layout {
     Bool | U16 | Vec2b | Vec3b | Vec4b | VertexPacked(_) => false
-    AtomicU32 | AtomicI32 => space == Storage
+    AtomicU32 | AtomicI32 | AtomicVec2u => space == Storage
     RawBuffer(n) => n > 0 && n % 4 == 0
     RuntimeArrayOf(elem) =>
       allow_runtime &&
@@ -1137,7 +1139,7 @@ fn pack_into(
         writer.put_i32(x.to_int64().to_int())
       }
     }
-    (Vec2u, VecOf(xs)) => {
+    (Vec2u, VecOf(xs)) | (AtomicVec2u, VecOf(xs)) => {
       require_len(xs.length(), 2, "vec2u")
       writer.put_u32(xs[0].to_int64().to_uint())
       writer.put_u32(xs[1].to_int64().to_uint())

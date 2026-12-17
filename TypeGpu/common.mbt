@@ -145,3 +145,89 @@ pub fn full_screen_triangle_uv() -> GpuFn {
     ]),
   )
 }
+
+///|
+/// Interleave homogeneous SoA `Double` channels (`[ch0, ch1, ...]`, all of equal
+/// length `N`) into tight IEEE-754 little-endian `f32` AoS vertex/buffer bytes.
+pub fn pack_soa_f32(channels : ArrayView[ArrayView[Double]]) -> Bytes {
+  if channels.is_empty() {
+    return Bytes::make(0, b'\x00')
+  }
+  let n = channels[0].length()
+  for c in 1..<channels.length() {
+    if channels[c].length() != n {
+      abort(
+        "TypeGpu common pack_soa_f32: channel \{c} length \{channels[c].length()} != \{n}",
+      )
+    }
+  }
+  let w = @gpu.ByteWriter::new(capacity=(n * channels.length() * 4).max(16))
+  for i in 0..<n {
+    for c in 0..<channels.length() {
+      w.put_f32_double(channels[c][i])
+    }
+  }
+  w.bytes_view().to_owned()
+}
+
+///|
+/// Interleave named SoA field channels into AoS bytes laid out as `elem_layout`
+/// in `space` (`StructOf` or `UnstructOf` — `ArrayOf`/`DisarrayOf` count derives
+/// directly from channel length `N`).
+pub fn write_channels(
+  elem_layout : Layout,
+  channels : ArrayView[(String, ArrayView[Value])],
+  space~ : AddressSpace = Storage,
+) -> Bytes {
+  let unwrapped = unwrap_layout_decorators(elem_layout)
+  let field_names = match unwrapped {
+    StructOf(_, fs) | UnstructOf(fs) => fs.map(p => p.0)
+    _ =>
+      abort(
+        "TypeGpu common write_channels: expected StructOf or UnstructOf element layout",
+      )
+  }
+  if channels.is_empty() {
+    if field_names.is_empty() {
+      return Bytes::make(0, b'\x00')
+    }
+    abort("TypeGpu common write_channels: missing channel '\{field_names[0]}'")
+  }
+  let ch_map : Map[String, ArrayView[Value]] = Map([])
+  let mut count = -1
+  for pair in channels {
+    let (fname, vals) = pair
+    if !field_names.contains(fname) {
+      abort("TypeGpu common write_channels: unknown channel '\{fname}'")
+    }
+    if ch_map.contains(fname) {
+      abort("TypeGpu common write_channels: duplicate channel '\{fname}'")
+    }
+    if count < 0 {
+      count = vals.length()
+    } else if vals.length() != count {
+      abort(
+        "TypeGpu common write_channels: channel '\{fname}' length \{vals.length()} != \{count}",
+      )
+    }
+    ch_map[fname] = vals
+  }
+  for fname in field_names {
+    if !ch_map.contains(fname) {
+      abort("TypeGpu common write_channels: missing channel '\{fname}'")
+    }
+  }
+  let elems : Array[Value] = Array(capacity=count.max(0))
+  for i in 0..<count.max(0) {
+    let fields : Array[Value] = Array(capacity=field_names.length())
+    for fname in field_names {
+      fields.push(ch_map.get(fname).unwrap()[i])
+    }
+    elems.push(FieldsOf(fields))
+  }
+  let seq_layout = match unwrapped {
+    UnstructOf(_) => DisarrayOf(elem_layout, count.max(0))
+    _ => ArrayOf(elem_layout, count.max(0))
+  }
+  pack(seq_layout, ElemsOf(elems), space~)
+}

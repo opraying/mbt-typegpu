@@ -872,7 +872,7 @@ fn append_vertex_attribs(
       abort(
         "TypeGpu declare vertex_layout_for: U16 is an index/host scalar with no WGSL vertex attribute format",
       )
-    AtomicU32 | AtomicI32 =>
+    AtomicU32 | AtomicI32 | AtomicVec2u =>
       abort(
         "TypeGpu declare vertex_layout_for: atomics cannot be vertex attributes",
       )
@@ -1237,6 +1237,7 @@ pub fn is_contiguous(layout : Layout, space : AddressSpace) -> Bool {
     | Vec2b
     | Vec3b
     | Vec4b
+    | AtomicVec2u
     | VertexPacked(_) => true
     Mat2f | Mat4f => true
     Mat3f => false
@@ -1636,7 +1637,7 @@ fn decl_unpack_at(
     Vec2i => decl_read_vec_i(bytes, offset, 2)
     Vec3i => decl_read_vec_i(bytes, offset, 3)
     Vec4i => decl_read_vec_i(bytes, offset, 4)
-    Vec2u => decl_read_vec_u(bytes, offset, 2)
+    Vec2u | AtomicVec2u => decl_read_vec_u(bytes, offset, 2)
     Vec3u => decl_read_vec_u(bytes, offset, 3)
     Vec4u => decl_read_vec_u(bytes, offset, 4)
     Vec2h => decl_read_vec_h(bytes, offset, 2)

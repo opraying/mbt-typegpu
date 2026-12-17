@@ -46,6 +46,12 @@ if [[ ! -f "${WORK}/${SDK}/Prelude/prelude.mbt" ]]; then
   echo "error: packed SDK missing Prelude/prelude.mbt" >&2
   exit 1
 fi
+for eco_req in Color/color.mbt Sdf/sdf.mbt Sdf/jump_flood.mbt Noise/noise.mbt Geometry/geometry.mbt; do
+  if [[ ! -f "${WORK}/${SDK}/${eco_req}" ]]; then
+    echo "error: packed SDK missing ${eco_req}" >&2
+    exit 1
+  fi
+done
 
 DEMO="${WORK}/hello-consumer"
 mkdir -p "${DEMO}"
@@ -71,6 +77,10 @@ cat > "${DEMO}/moon.pkg" <<'EOF'
 import {
   "opraying/typegpu/TypeGpu",
   "opraying/typegpu/Prelude",
+  "opraying/typegpu/Color",
+  "opraying/typegpu/Sdf",
+  "opraying/typegpu/Noise",
+  "opraying/typegpu/Geometry",
 }
 
 pkgtype(kind: "executable")
@@ -212,13 +222,39 @@ fn main {
     abort("unexpected vs_main/wg_sum/host_helper result")
   }
   println("typegpu prelude consumer: ok (" + host_acc.to_string() + ")")
+
+  let hex_rgb = @Color.parse_hex_rgb("#FF8000")
+  match hex_rgb {
+    Some(_) => ()
+    None => abort("expected parse_hex_rgb")
+  }
+  let eco_wgsl = @TypeGpu.resolve_module([
+    @Color.aces_fn(),
+    @Sdf.sd_disk_fn(),
+    @Noise.perlin_2d_sample_fn(),
+    @Geometry.circle_vertex_fn(),
+  ])
+  if !eco_wgsl.contains("fn aces(") ||
+    !eco_wgsl.contains("fn sd_disk(") ||
+    !eco_wgsl.contains("fn perlin_2d_sample(") ||
+    !eco_wgsl.contains("fn circle_vertex(") {
+    abort("expected ecosystem WGSL functions")
+  }
+  let d_disk = @TypeGpu.simulate(@Sdf.sd_disk_fn(), [
+    @TypeGpu.SimValue::VecF([3.0, 4.0]),
+    @TypeGpu.SimValue::Scalar(2.0),
+  ])
+  if d_disk != @TypeGpu.SimValue::Scalar(3.0) {
+    abort("expected sd_disk(3,4, 2) == 3.0")
+  }
+  println("typegpu eco consumer: ok")
 }
 EOF
 
 echo "==> native consumer check + run"
 NATIVE_OUT="$(cd "${DEMO}" && moon check . --target native --deny-warn >/dev/null && moon run . --target native)"
 case "${NATIVE_OUT}" in
-  *"typegpu sdk consumer: ok ("*"typegpu prelude consumer: ok (3)"*) ;;
+  *"typegpu sdk consumer: ok ("*"typegpu prelude consumer: ok (3)"*"typegpu eco consumer: ok"*) ;;
   *)
     echo "error: native output mismatch: ${NATIVE_OUT}" >&2
     exit 1
@@ -229,7 +265,7 @@ echo "    ${NATIVE_OUT}"
 echo "==> js consumer check + run"
 JS_OUT="$(cd "${DEMO}" && moon check . --target js --deny-warn >/dev/null && moon run . --target js)"
 case "${JS_OUT}" in
-  *"typegpu sdk consumer: ok ("*"typegpu prelude consumer: ok (3)"*) ;;
+  *"typegpu sdk consumer: ok ("*"typegpu prelude consumer: ok (3)"*"typegpu eco consumer: ok"*) ;;
   *)
     echo "error: js output mismatch: ${JS_OUT}" >&2
     exit 1

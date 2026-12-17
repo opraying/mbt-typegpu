@@ -112,12 +112,16 @@ pub(all) enum SimValue {
   VecF(Array[Double])
   VecI(Array[Int32])
   VecU(Array[UInt32])
+  /// Boolean vector produced by vector comparisons and `vec2b`/`vec3b`/`vec4b`.
+  VecB(Array[Bool])
   /// f32 matrix, column-major flat components: (cols, rows, comps).
   MatF(Int32, Int32, Array[Double])
   /// Struct value mapping field names to field values.
   Struct(Map[String, SimValue])
   /// Homogeneous element sequence for struct/vector/bool arrays.
   Elems(Array[SimValue])
+  /// 2D RGBA f32 texture buffer for `textureDimensions`/`textureLoad`/`textureStore`.
+  TextureData(Int32, Int32, Array[Double])
 }
 
 ///|
@@ -134,6 +138,7 @@ priv enum SimFlow {
   Break
   Continue
   Return(SimValue)
+  Discarded
 }
 
 ///|
@@ -147,6 +152,7 @@ priv struct Sim {
   struct_defs : Map[String, Array[(String, WgslType)]]
   module_env : Map[String, SimValue]
   fuel : Ref[Int32]
+  discarded : Ref[Bool]
 }
 
 ///|
@@ -156,6 +162,7 @@ fn sim_deep_copy(v : SimValue) -> SimValue {
     VecF(a) => VecF(a.copy())
     VecI(a) => VecI(a.copy())
     VecU(a) => VecU(a.copy())
+    VecB(a) => VecB(a.copy())
     MatF(c, r, a) => MatF(c, r, a.copy())
     Struct(fields) => {
       let copy_fields : Map[String, SimValue] = Map(
@@ -174,6 +181,7 @@ fn sim_deep_copy(v : SimValue) -> SimValue {
       }
       Elems(copy_arr)
     }
+    TextureData(w, h, data) => TextureData(w, h, data.copy())
   }
 }
 
@@ -284,6 +292,7 @@ fn init_module_env(
         struct_defs,
         module_env,
         fuel,
+        discarded: { val: false, },
       }
       for mv in sf.module_vars {
         let name = match mv {
@@ -406,6 +415,7 @@ fn run_simulate(
   struct_defs : Map[String, Array[(String, WgslType)]],
   module_env : Map[String, SimValue],
   fuel : Ref[Int32],
+  discarded~ : Ref[Bool] = { val: false, },
 ) -> SimValue {
   if args.length() != f.params.length() {
     abort(
@@ -423,6 +433,7 @@ fn run_simulate(
     struct_defs,
     module_env,
     fuel,
+    discarded,
   }
   for i in 0..<f.params.length() {
     let p = f.params[i]
@@ -439,15 +450,24 @@ fn run_simulate(
     exec_stmt(sim, f.body)
   }
   match flow {
+    Discarded => Bool(false)
     Return(v) =>
-      match f.ret {
-        Some(ty) => coerce_to_type(v, ty, "return value")
-        None => v
+      if sim.discarded.val {
+        Bool(false)
+      } else {
+        match f.ret {
+          Some(ty) => coerce_to_type(v, ty, "return value")
+          None => v
+        }
       }
     _ =>
-      match f.ret {
-        Some(ty) => zero_of(ty)
-        None => Scalar(0.0)
+      if sim.discarded.val {
+        Bool(false)
+      } else {
+        match f.ret {
+          Some(ty) => zero_of(ty)
+          None => Scalar(0.0)
+        }
       }
   }
 }
@@ -521,8 +541,9 @@ fn kind_of(v : SimValue, ctx : String) -> SimKind {
     Scalar(_) | VecF(_) => F32K
     Int(_) | VecI(_) => I32K
     UInt(_) | VecU(_) => U32K
-    Bool(_) => abort("simulate: Bool used as number (" + ctx + ")")
-    Struct(_) | Elems(_) =>
+    Bool(_) | VecB(_) =>
+      abort("simulate: Bool/VecB used as number (" + ctx + ")")
+    Struct(_) | Elems(_) | TextureData(_, _, _) =>
       abort("simulate: non-numeric value used as number (" + ctx + ")")
   }
 }
@@ -544,8 +565,10 @@ fn shape_of(v : SimValue) -> Int32 {
     VecF(a) => a.length()
     VecI(a) => a.length()
     VecU(a) => a.length()
+    VecB(a) => a.length()
     Struct(fields) => fields.length()
     Elems(arr) => arr.length()
+    TextureData(_, _, data) => data.length()
   }
 }
 
@@ -613,8 +636,9 @@ fn comps_of(v : SimValue, ctx : String) -> Array[Double] {
     VecI(a) => a.map(x => x.to_int64().to_double())
     VecU(a) => a.map(x => x.to_int64().to_double())
     MatF(_, _, a) => a.copy()
-    Bool(_) => abort("simulate: Bool used as number (" + ctx + ")")
-    Struct(_) | Elems(_) =>
+    Bool(_) | VecB(_) =>
+      abort("simulate: Bool/VecB used as number (" + ctx + ")")
+    Struct(_) | Elems(_) | TextureData(_, _, _) =>
       abort("simulate: non-numeric value used as components (" + ctx + ")")
   }
 }
@@ -630,8 +654,9 @@ fn comps_i64(v : SimValue, ctx : String) -> Array[Int64] {
     VecF(a) => a.map(x => x.to_int64())
     VecI(a) => a.map(x => x.to_int64())
     VecU(a) => a.map(x => x.to_int64())
-    Bool(_) => abort("simulate: Bool used as number (" + ctx + ")")
-    Struct(_) | Elems(_) =>
+    Bool(_) | VecB(_) =>
+      abort("simulate: Bool/VecB used as number (" + ctx + ")")
+    Struct(_) | Elems(_) | TextureData(_, _, _) =>
       abort(
         "simulate: non-numeric value used as integer components (" + ctx + ")",
       )
@@ -938,6 +963,12 @@ fn coerce_to_type(v : SimValue, ty : WgslType, ctx : String) -> SimValue {
     Vec2u => vec_of_len(v, 2, U32K, ctx)
     Vec3u => vec_of_len(v, 3, U32K, ctx)
     Vec4u => vec_of_len(v, 4, U32K, ctx)
+    Vec2b => vecb_of_len(v, 2, ctx)
+    Vec3b => vecb_of_len(v, 3, ctx)
+    Vec4b => vecb_of_len(v, 4, ctx)
+    AtomicU32 => UInt(to_uint32(v, ctx))
+    AtomicI32 => Int(to_int32(v, ctx))
+    AtomicVec2u => vec_of_len(v, 2, U32K, ctx)
     Mat2x2f => mat_of_len(v, 2, 2, ctx)
     Mat3x3f => mat_of_len(v, 3, 3, ctx)
     Mat4f => mat_of_len(v, 4, 4, ctx)
@@ -1041,6 +1072,12 @@ fn zero_of(ty : WgslType) -> SimValue {
     Vec2u => VecU([0U, 0U])
     Vec3u => VecU([0U, 0U, 0U])
     Vec4u => VecU([0U, 0U, 0U, 0U])
+    Vec2b => VecB([false, false])
+    Vec3b => VecB([false, false, false])
+    Vec4b => VecB([false, false, false, false])
+    AtomicU32 => UInt(0U)
+    AtomicI32 => Int(0)
+    AtomicVec2u => VecU([0U, 0U])
     Mat2x2f => mat_zeros(2, 2)
     Mat3x3f => mat_zeros(3, 3)
     Mat4f => mat_zeros(4, 4)
@@ -1064,10 +1101,30 @@ fn zero_of(ty : WgslType) -> SimValue {
 }
 
 ///|
+fn vecb_of_len(v : SimValue, n : Int32, ctx : String) -> SimValue {
+  match v {
+    VecB(a) =>
+      if a.length() == n {
+        VecB(a)
+      } else {
+        abort("simulate: expected vec\{n}b (" + ctx + "), got \{a.length()}")
+      }
+    Bool(b) => VecB(Array::make(n, b))
+    _ => abort("simulate: expected vec\{n}b or Bool (" + ctx + ")")
+  }
+}
+
+///|
 /// Convert `v` to the kind/shape of `template` (assignment `=`).
 fn coerce_like(v : SimValue, template : SimValue) -> SimValue {
   match template {
     Bool(_) => Bool(truthy(v))
+    VecB(bs) => vecb_of_len(v, bs.length(), "assignment")
+    TextureData(_, _, _) =>
+      match v {
+        TextureData(_, _, _) => v
+        _ => abort("simulate: assignment TextureData mismatch")
+      }
     Struct(tmpl_fields) =>
       match v {
         Struct(m) => {
@@ -1368,7 +1425,10 @@ fn arith(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
 
 ///|
 fn sim_not(v : SimValue) -> SimValue {
-  Bool(!truthy(v))
+  match v {
+    VecB(bs) => VecB(bs.map(b => !b))
+    _ => Bool(!truthy(v))
+  }
 }
 
 ///|
@@ -1452,6 +1512,22 @@ fn shift_op(a : SimValue, b : SimValue, left : Bool) -> SimValue {
 ///|
 fn bitwise_op(a : SimValue, b : SimValue, mode : String) -> SimValue {
   match (a, b) {
+    (VecB(ba), VecB(bb)) => {
+      if ba.length() != bb.length() {
+        abort("simulate: VecB length mismatch")
+      }
+      let out : Array[Bool] = Array(capacity=ba.length())
+      for i in 0..<ba.length() {
+        out.push(
+          match mode {
+            "&" => ba[i] && bb[i]
+            "|" => ba[i] || bb[i]
+            _ => ba[i] != bb[i]
+          },
+        )
+      }
+      return VecB(out)
+    }
     (Int(x), Int(y)) => {
       let (xi, yi) = (x.to_int64(), y.to_int64())
       let r = match mode {
@@ -1572,6 +1648,28 @@ fn compare(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
           _ => abort("simulate: ordered comparison on Bool")
         },
       )
+    (VecB(ba), VecB(bb)) =>
+      match op {
+        Eq | NotEq => {
+          if ba.length() != bb.length() {
+            abort("simulate: VecB length mismatch")
+          }
+          let out : Array[Bool] = Array(capacity=ba.length())
+          for i in 0..<ba.length() {
+            out.push(if op == Eq { ba[i] == bb[i] } else { ba[i] != bb[i] })
+          }
+          VecB(out)
+        }
+        _ => abort("simulate: ordered comparison on VecB")
+      }
+    (TextureData(wa, ha, da), TextureData(wb, hb, db)) =>
+      match op {
+        Eq | NotEq => {
+          let eq = wa == wb && ha == hb && da == db
+          Bool(if op == Eq { eq } else { !eq })
+        }
+        _ => abort("simulate: ordered comparison on TextureData")
+      }
     (Struct(fa), Struct(fb)) =>
       match op {
         Eq | NotEq => {
@@ -1678,27 +1776,77 @@ fn compare(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
     _ =>
       if promote_kind(kind_of(a, "comparison"), kind_of(b, "comparison")) ==
         U32K {
-        compare_u32(op, a, b)
+        let ca = comps_u32(a, "comparison")
+        let cb = comps_u32(b, "comparison")
+        if sim_is_vec(a) || sim_is_vec(b) {
+          let n = broadcast_len(ca.length(), cb.length(), "vec comparison")
+          let out : Array[Bool] = Array(capacity=n)
+          for i in 0..<n {
+            let x = ca[i % ca.length()]
+            let y = cb[i % cb.length()]
+            out.push(
+              match op {
+                Eq => x == y
+                NotEq => x != y
+                Lt => x < y
+                LtEq => x <= y
+                Gt => x > y
+                GtEq => x >= y
+                _ => abort("simulate: bad comparison")
+              },
+            )
+          }
+          VecB(out)
+        } else {
+          compare_u32(op, a, b)
+        }
       } else if is_mat_value(a) || is_mat_value(b) {
         mat_binop(op, a, b)
       } else if sim_is_vec(a) || sim_is_vec(b) {
-        match op {
-          Eq | NotEq => {
-            let ca = comps_of(a, "comparison")
-            let cb = comps_of(b, "comparison")
-            let mut eq = ca.length() == cb.length()
-            if eq {
-              let mut i = 0
-              while i < ca.length() {
-                if ca[i] != cb[i] {
-                  eq = false
-                }
-                i += 1
-              }
-            }
-            Bool(if op == Eq { eq } else { !eq })
+        let is_f = kind_of(a, "comparison") == F32K ||
+          kind_of(b, "comparison") == F32K
+        if is_f {
+          let ca = comps_of(a, "comparison")
+          let cb = comps_of(b, "comparison")
+          let n = broadcast_len(ca.length(), cb.length(), "vec comparison")
+          let out : Array[Bool] = Array(capacity=n)
+          for i in 0..<n {
+            let x = ca[i % ca.length()]
+            let y = cb[i % cb.length()]
+            out.push(
+              match op {
+                Eq => x == y
+                NotEq => x != y
+                Lt => x < y
+                LtEq => x <= y
+                Gt => x > y
+                GtEq => x >= y
+                _ => abort("simulate: bad comparison")
+              },
+            )
           }
-          _ => abort("simulate: vec comparison unsupported in simulate v1")
+          VecB(out)
+        } else {
+          let ca = comps_i64(a, "comparison")
+          let cb = comps_i64(b, "comparison")
+          let n = broadcast_len(ca.length(), cb.length(), "vec comparison")
+          let out : Array[Bool] = Array(capacity=n)
+          for i in 0..<n {
+            let x = ca[i % ca.length()]
+            let y = cb[i % cb.length()]
+            out.push(
+              match op {
+                Eq => x == y
+                NotEq => x != y
+                Lt => x < y
+                LtEq => x <= y
+                Gt => x > y
+                GtEq => x >= y
+                _ => abort("simulate: bad comparison")
+              },
+            )
+          }
+          VecB(out)
         }
       } else if kind_of(a, "comparison") == F32K ||
         kind_of(b, "comparison") == F32K {
@@ -1739,6 +1887,7 @@ fn compare(op : BinOp, a : SimValue, b : SimValue) -> SimValue {
 fn sim_equal(a : SimValue, b : SimValue) -> Bool {
   match compare(Eq, a, b) {
     Bool(x) => x
+    VecB(bs) => bs.all(x => x)
     _ => abort("simulate: bad equality")
   }
 }
@@ -1759,8 +1908,9 @@ fn apply_unary(op : UnOp, v : SimValue) -> SimValue {
         VecU(a) => VecU(a.map(x => bit_not_u32(x)))
         VecF(a) =>
           VecF(a.map(x => bit_not_i32(x.to_int()).to_int64().to_double()))
-        Bool(_) => abort("simulate: bitnot on Bool")
-        Struct(_) | Elems(_) => abort("simulate: bitnot on non-integer")
+        Bool(_) | VecB(_) => abort("simulate: bitnot on Bool/VecB")
+        Struct(_) | Elems(_) | TextureData(_, _, _) =>
+          abort("simulate: bitnot on non-integer")
       }
   }
 }
@@ -1869,6 +2019,19 @@ fn pick_components(
   indices : Array[Int32],
   prop : String,
 ) -> SimValue {
+  match base {
+    VecB(ba) => {
+      let out : Array[Bool] = Array(capacity=indices.length())
+      for idx in indices {
+        if idx < 0 || idx >= ba.length() {
+          abort("simulate: swizzle '." + prop + "' out of range")
+        }
+        out.push(ba[idx])
+      }
+      return if out.length() > 1 { VecB(out) } else { Bool(out[0]) }
+    }
+    _ => ()
+  }
   let kind = kind_of(base, "member '." + prop + "'")
   let comps = comps_of(base, "member '." + prop + "'")
   let picked : Array[Double] = []
@@ -1946,7 +2109,7 @@ fn eval_member(sim : Sim, obj : Expr, prop : String) -> SimValue {
         Some(fv) => fv
         None => abort("simulate: struct has no field '" + prop + "'")
       }
-    VecF(_) | VecI(_) | VecU(_) => {
+    VecF(_) | VecI(_) | VecU(_) | VecB(_) => {
       let indices = match swizzle_indices_opt(prop) {
         Some(ix) => ix
         None =>
@@ -1999,12 +2162,29 @@ fn component_at(base : SimValue, idx : Int32) -> SimValue {
       }
       UInt(a[idx])
     }
+    VecB(a) => {
+      if idx < 0 || idx >= a.length() {
+        abort("simulate: index out of bounds")
+      }
+      Bool(a[idx])
+    }
     _ => abort("simulate: index into scalar in simulate v1")
   }
 }
 
 ///|
 fn set_component(base : SimValue, idx : Int32, value : SimValue) -> SimValue {
+  match base {
+    VecB(ba) => {
+      if idx < 0 || idx >= ba.length() {
+        abort("simulate: index out of bounds")
+      }
+      let out = ba.copy()
+      out[idx] = truthy(value)
+      return VecB(out)
+    }
+    _ => ()
+  }
   let kind = kind_of(base, "component assignment")
   let comps = comps_of(base, "component assignment")
   if idx < 0 || idx >= comps.length() {
@@ -2020,6 +2200,9 @@ fn set_component(base : SimValue, idx : Int32, value : SimValue) -> SimValue {
 
 ///|
 fn eval_expr(sim : Sim, expr : Expr) -> SimValue {
+  if sim.discarded.val {
+    return Bool(false)
+  }
   match expr {
     Num(text) => parse_num(text)
     Bool(b) => Bool(b)
@@ -2029,7 +2212,13 @@ fn eval_expr(sim : Sim, expr : Expr) -> SimValue {
     Var(name) => lookup_var(sim, name)
     Bin(op, l, r) => {
       let lv = eval_expr(sim, l)
+      if sim.discarded.val {
+        return Bool(false)
+      }
       let rv = eval_expr(sim, r)
+      if sim.discarded.val {
+        return Bool(false)
+      }
       if is_mat_value(lv) || is_mat_value(rv) {
         mat_binop(op, lv, rv)
       } else {
@@ -2046,48 +2235,98 @@ fn eval_expr(sim : Sim, expr : Expr) -> SimValue {
     }
     Log(op, l, r) =>
       match op {
-        And =>
-          if truthy(eval_expr(sim, l)) {
-            Bool(truthy(eval_expr(sim, r)))
+        And => {
+          let lv = eval_expr(sim, l)
+          if sim.discarded.val {
+            return Bool(false)
+          }
+          if truthy(lv) {
+            let rv = eval_expr(sim, r)
+            if sim.discarded.val {
+              Bool(false)
+            } else {
+              Bool(truthy(rv))
+            }
           } else {
             Bool(false)
           }
-        Or =>
-          if truthy(eval_expr(sim, l)) {
+        }
+        Or => {
+          let lv = eval_expr(sim, l)
+          if sim.discarded.val {
+            return Bool(false)
+          }
+          if truthy(lv) {
             Bool(true)
           } else {
-            Bool(truthy(eval_expr(sim, r)))
+            let rv = eval_expr(sim, r)
+            if sim.discarded.val {
+              Bool(false)
+            } else {
+              Bool(truthy(rv))
+            }
           }
+        }
         // Coalesce degrades to the left operand (mirrors lowering);
         // the right operand is not evaluated.
         Coalesce => eval_expr(sim, l)
       }
-    Un(op, e) => apply_unary(op, eval_expr(sim, e))
-    Ternary(c, a, b) =>
-      if truthy(eval_expr(sim, c)) {
+    Un(op, e) => {
+      let ev = eval_expr(sim, e)
+      if sim.discarded.val {
+        Bool(false)
+      } else {
+        apply_unary(op, ev)
+      }
+    }
+    Ternary(c, a, b) => {
+      let cv = eval_expr(sim, c)
+      if sim.discarded.val {
+        return Bool(false)
+      }
+      if truthy(cv) {
         eval_expr(sim, a)
       } else {
         eval_expr(sim, b)
       }
+    }
     Index(obj, idx) =>
       match idx {
         Str(prop) => eval_member(sim, obj, prop)
         _ => {
           let base = eval_expr(sim, obj)
+          if sim.discarded.val {
+            return Bool(false)
+          }
           let iv = eval_expr(sim, idx)
+          if sim.discarded.val {
+            return Bool(false)
+          }
           component_at(base, to_int32(iv, "index"))
         }
       }
     Member(obj, prop) => eval_member(sim, obj, prop)
     Call(callee, args) => eval_call(sim, callee, args)
-    ArrayLit(elems) =>
-      array_lit_value(elems.map(e => eval_expr(sim, e)), "array literal")
+    ArrayLit(elems) => {
+      let vals : Array[SimValue] = Array(capacity=elems.length())
+      for e in elems {
+        let ev = eval_expr(sim, e)
+        if sim.discarded.val {
+          return Bool(false)
+        }
+        vals.push(ev)
+      }
+      array_lit_value(vals, "array literal")
+    }
     ObjectLit(fields) => {
       let n = fields.length()
       let vals : Array[(String, SimValue)] = Array(capacity=n)
       let mut all_vec_keys = n == 2 || n == 3 || n == 4
       for f in fields {
         let v = eval_expr(sim, f.1)
+        if sim.discarded.val {
+          return Bool(false)
+        }
         vals.push((f.0, v))
         match v {
           Scalar(_) | Int(_) | UInt(_) => ()
@@ -2151,8 +2390,14 @@ fn array_lit_value(vals : Array[SimValue], ctx : String) -> SimValue {
       Scalar(_) => has_float = true
       UInt(_) => has_uint = true
       Int(_) => ()
-      VecF(_) | VecI(_) | VecU(_) | Struct(_) | Elems(_) | Bool(_) =>
-        use_elems = true
+      VecF(_)
+      | VecI(_)
+      | VecU(_)
+      | VecB(_)
+      | Struct(_)
+      | Elems(_)
+      | Bool(_)
+      | TextureData(_, _, _) => use_elems = true
     }
   }
   if use_elems {
@@ -2299,7 +2544,7 @@ fn read_target_chain(
             Some(fv) => read_target_chain(fv, steps, pos + 1)
             None => abort("simulate: struct has no field '" + prop + "'")
           }
-        VecF(_) | VecI(_) | VecU(_) => {
+        VecF(_) | VecI(_) | VecU(_) | VecB(_) => {
           let indices = match swizzle_indices_opt(prop) {
             Some(ix) => ix
             None =>
@@ -2354,7 +2599,7 @@ fn update_target_chain(
             }
             None => abort("simulate: struct has no field '" + prop + "'")
           }
-        VecF(_) | VecI(_) | VecU(_) => {
+        VecF(_) | VecI(_) | VecU(_) | VecB(_) => {
           let indices = match swizzle_indices_opt(prop) {
             Some(ix) => ix
             None =>
@@ -2409,7 +2654,7 @@ fn update_target_chain(
           }
           MatF(cols, rows, out)
         }
-        VecF(_) | VecI(_) | VecU(_) => {
+        VecF(_) | VecI(_) | VecU(_) | VecB(_) => {
           if pos + 1 != steps.length() {
             abort(
               "simulate: nested index assignment unsupported in simulate v1",
@@ -2419,6 +2664,19 @@ fn update_target_chain(
         }
         _ => abort("simulate: index into scalar in simulate v1")
       }
+  }
+}
+
+///|
+fn get_target_value(sim : Sim, target : Expr) -> SimValue {
+  match target {
+    Var(name) => lookup_var(sim, name)
+    Member(obj, "$") => get_target_value(sim, obj)
+    _ => {
+      let (root, steps) = peel_target(sim, target)
+      let base = read_writable_var(sim, root)
+      read_target_chain(base, steps, 0)
+    }
   }
 }
 
@@ -2452,6 +2710,9 @@ fn set_target_value(sim : Sim, target : Expr, v : SimValue) -> Unit {
 ///|
 fn exec_assign(sim : Sim, target : Expr, op : String, value : Expr) -> Unit {
   let rhs = eval_expr(sim, value)
+  if sim.discarded.val {
+    return
+  }
   match target {
     Var(name) =>
       if op == "=" {
@@ -2473,6 +2734,9 @@ fn exec_assign(sim : Sim, target : Expr, op : String, value : Expr) -> Unit {
       match strip_dollar(obj) {
         Var(name) => {
           let cur = eval_expr(sim, target)
+          if sim.discarded.val {
+            return
+          }
           let new_v = if op == "=" {
             coerce_like(rhs, cur)
           } else {
@@ -2492,6 +2756,9 @@ fn exec_assign(sim : Sim, target : Expr, op : String, value : Expr) -> Unit {
       }
     _ => {
       let (root, steps) = peel_target(sim, target)
+      if sim.discarded.val {
+        return
+      }
       let base = read_writable_var(sim, root)
       let cur = read_target_chain(base, steps, 0)
       let new_v = if op == "=" {
@@ -2568,7 +2835,12 @@ fn eval_tail_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
     // (which burns fuel itself), so burn one step here (R2-N3).
     ExprStmt(e) => {
       burn(sim)
-      Return(eval_expr(sim, e))
+      let res = eval_expr(sim, e)
+      if sim.discarded.val {
+        Discarded
+      } else {
+        Return(res)
+      }
     }
     If(cond, a, b) => {
       burn(sim)
@@ -2642,24 +2914,55 @@ fn eval_tail_block(sim : Sim, stmt : Stmt) -> SimFlow {
 ///|
 fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
   burn(sim)
+  if sim.discarded.val {
+    return Discarded
+  }
   match stmt {
     Block(stmts) => exec_block(sim, stmts)
     Let(name, _, init) => {
-      bind_local(sim, name, sim_deep_copy(eval_expr(sim, init)))
-      Normal
+      let init_v = eval_expr(sim, init)
+      if sim.discarded.val {
+        Discarded
+      } else {
+        bind_local(sim, name, sim_deep_copy(init_v))
+        Normal
+      }
     }
     Assign(target, op, value) => {
       exec_assign(sim, target, op, value)
-      Normal
+      if sim.discarded.val {
+        Discarded
+      } else {
+        Normal
+      }
     }
     ExprStmt(e) => {
       ignore(eval_expr(sim, e))
-      Normal
+      if sim.discarded.val {
+        Discarded
+      } else {
+        Normal
+      }
     }
-    Return(None) => Return(Scalar(0.0))
-    Return(Some(e)) => Return(eval_expr(sim, e))
-    If(cond, then_stmt, else_stmt) =>
-      if truthy(eval_expr(sim, cond)) {
+    Return(None) =>
+      if sim.discarded.val {
+        Discarded
+      } else {
+        Return(Scalar(0.0))
+      }
+    Return(Some(e)) => {
+      let rv = eval_expr(sim, e)
+      if sim.discarded.val {
+        Discarded
+      } else {
+        Return(rv)
+      }
+    }
+    If(cond, then_stmt, else_stmt) => {
+      let cv = eval_expr(sim, cond)
+      if sim.discarded.val {
+        Discarded
+      } else if truthy(cv) {
         exec_stmt(sim, then_stmt)
       } else {
         match else_stmt {
@@ -2667,6 +2970,7 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
           None => Normal
         }
       }
+    }
     For(init, cond, update, body) => {
       let mark = push_scope(sim)
       defer pop_scope(sim, mark)
@@ -2675,24 +2979,36 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
         Normal => ()
         _ => return init_flow
       }
-      while truthy(eval_expr(sim, cond)) {
+      while true {
+        let cv = eval_expr(sim, cond)
+        if sim.discarded.val {
+          return Discarded
+        }
+        if !truthy(cv) {
+          break
+        }
         burn(sim)
         match exec_stmt(sim, body) {
           Normal => ()
           Break => return Normal
           Continue => ()
           Return(v) => return Return(v)
+          Discarded => return Discarded
         }
         match exec_stmt(sim, update) {
           Normal | Continue => ()
           Break => return Normal
           Return(v) => return Return(v)
+          Discarded => return Discarded
         }
       }
       Normal
     }
     ForOf(name, _, iter_expr, body) => {
       let iter = eval_expr(sim, iter_expr)
+      if sim.discarded.val {
+        return Discarded
+      }
       let items = iter_components(iter)
       let mark = push_scope(sim)
       defer pop_scope(sim, mark)
@@ -2703,6 +3019,7 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
           Normal | Continue => ()
           Break => return Normal
           Return(v) => return Return(v)
+          Discarded => return Discarded
         }
       }
       Normal
@@ -2711,13 +3028,22 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
     Continue => Continue
     Switch(disc_expr, cases) => {
       let disc = eval_expr(sim, disc_expr)
+      if sim.discarded.val {
+        return Discarded
+      }
       let mut chosen : Stmt? = None
       let mut default_stmt : Stmt? = None
       for (case_expr, case_stmt) in cases {
         match case_expr {
           Some(e) =>
-            if chosen is None && sim_equal(disc, eval_expr(sim, e)) {
-              chosen = Some(case_stmt)
+            if chosen is None {
+              let ce = eval_expr(sim, e)
+              if sim.discarded.val {
+                return Discarded
+              }
+              if sim_equal(disc, ce) {
+                chosen = Some(case_stmt)
+              }
             }
           None => default_stmt = Some(case_stmt)
         }
@@ -2740,6 +3066,9 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
     }
     Postfix(op, target) => {
       let cur = eval_expr(sim, target)
+      if sim.discarded.val {
+        return Discarded
+      }
       let one = one_like(cur)
       let new_v = if op == "++" {
         arith(Add, cur, one)
@@ -2752,12 +3081,20 @@ fn exec_stmt(sim : Sim, stmt : Stmt) -> SimFlow {
       Normal
     }
     While(cond, body) => {
-      while truthy(eval_expr(sim, cond)) {
+      while true {
+        let cv = eval_expr(sim, cond)
+        if sim.discarded.val {
+          return Discarded
+        }
+        if !truthy(cv) {
+          break
+        }
         burn(sim)
         match exec_stmt(sim, body) {
           Normal | Continue => ()
           Break => return Normal
           Return(v) => return Return(v)
+          Discarded => return Discarded
         }
       }
       Normal
@@ -2771,6 +3108,7 @@ fn iter_components(v : SimValue) -> Array[SimValue] {
     VecF(a) => a.map(x => Scalar(x))
     VecI(a) => a.map(x => Int(x))
     VecU(a) => a.map(x => UInt(x))
+    VecB(a) => a.map(x => Bool(x))
     Elems(a) => a.copy()
     _ => abort("simulate: for-of over non-vector unsupported in simulate v1")
   }
@@ -2803,6 +3141,159 @@ fn chain_expr(parts : Array[String], upto : Int32) -> Expr {
     i += 1
   }
   e
+}
+
+///|
+fn eval_atomic_call(
+  sim : Sim,
+  bare : String,
+  arg_exprs : Array[Expr],
+) -> SimValue? {
+  match bare {
+    "atomicLoad" => {
+      if arg_exprs.length() != 1 {
+        abort("simulate: 'atomicLoad' expects 1 arg")
+      }
+      Some(get_target_value(sim, arg_exprs[0]))
+    }
+    "atomicStore" => {
+      if arg_exprs.length() != 2 {
+        abort("simulate: 'atomicStore' expects 2 args")
+      }
+      let cur = get_target_value(sim, arg_exprs[0])
+      let v = coerce_like(eval_expr(sim, arg_exprs[1]), cur)
+      set_target_value(sim, arg_exprs[0], v)
+      Some(Scalar(0.0))
+    }
+    "atomicAdd"
+    | "atomicSub"
+    | "atomicMax"
+    | "atomicMin"
+    | "atomicAnd"
+    | "atomicOr"
+    | "atomicXor"
+    | "atomicExchange" => {
+      if arg_exprs.length() != 2 {
+        abort("simulate: '\{bare}' expects 2 args")
+      }
+      let old_v = get_target_value(sim, arg_exprs[0])
+      let rhs = eval_expr(sim, arg_exprs[1])
+      let next_v : SimValue = match old_v {
+        UInt(a) => {
+          let b = to_uint32(rhs, bare)
+          UInt(
+            match bare {
+              "atomicAdd" => a + b
+              "atomicSub" => a - b
+              "atomicMax" => if a > b { a } else { b }
+              "atomicMin" => if a < b { a } else { b }
+              "atomicAnd" => a & b
+              "atomicOr" => a | b
+              "atomicXor" => a ^ b
+              _ => b
+            },
+          )
+        }
+        Int(a) => {
+          let b = to_int32(rhs, bare)
+          Int(
+            match bare {
+              "atomicAdd" => (a.to_int64() + b.to_int64()).to_int()
+              "atomicSub" => (a.to_int64() - b.to_int64()).to_int()
+              "atomicMax" => if a > b { a } else { b }
+              "atomicMin" => if a < b { a } else { b }
+              "atomicAnd" => a & b
+              "atomicOr" => a | b
+              "atomicXor" => a ^ b
+              _ => b
+            },
+          )
+        }
+        _ => abort("simulate: '\{bare}' requires Int or UInt atomic slot")
+      }
+      set_target_value(sim, arg_exprs[0], next_v)
+      Some(old_v)
+    }
+    "atomicCompareExchangeWeak" => {
+      if arg_exprs.length() != 3 {
+        abort("simulate: 'atomicCompareExchangeWeak' expects 3 args")
+      }
+      let old_v = get_target_value(sim, arg_exprs[0])
+      let cmp_v = eval_expr(sim, arg_exprs[1])
+      let new_v = eval_expr(sim, arg_exprs[2])
+      let (matched, coerced_new) = match old_v {
+        UInt(a) => (a == to_uint32(cmp_v, bare), UInt(to_uint32(new_v, bare)))
+        Int(a) => (a == to_int32(cmp_v, bare), Int(to_int32(new_v, bare)))
+        _ => abort("simulate: 'atomicCompareExchangeWeak' requires Int or UInt")
+      }
+      if matched {
+        set_target_value(sim, arg_exprs[0], coerced_new)
+      }
+      Some(Struct(Map([("old_value", old_v), ("exchanged", Bool(matched))])))
+    }
+    "atomicStoreMax" | "atomicStoreMin" => {
+      if arg_exprs.length() != 2 {
+        abort("simulate: '\{bare}' expects 2 args")
+      }
+      let old_v = get_target_value(sim, arg_exprs[0])
+      let new_v = eval_expr(sim, arg_exprs[1])
+      match (old_v, new_v) {
+        (VecU(oa), VecU(na)) if oa.length() == 2 && na.length() == 2 => {
+          let old64 = oa[0].to_uint64() | (oa[1].to_uint64() << 32)
+          let new64 = na[0].to_uint64() | (na[1].to_uint64() << 32)
+          let take = if bare == "atomicStoreMax" {
+            new64 > old64
+          } else {
+            new64 < old64
+          }
+          if take {
+            set_target_value(sim, arg_exprs[0], VecU(na.copy()))
+          }
+          Some(Scalar(0.0))
+        }
+        _ => abort("simulate: '\{bare}' expects VecU(2) target and VecU(2) arg")
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn tex_xy(coord : SimValue, ctx : String) -> (Int32, Int32) {
+  let cs = comps_i64(coord, ctx)
+  if cs.length() < 2 {
+    abort("simulate: '\{ctx}' expects 2D coordinate vector")
+  }
+  (cs[0].to_int(), cs[1].to_int())
+}
+
+///|
+fn make_vecb_ctor(name : String, args : Array[SimValue], n : Int32) -> SimValue {
+  if args.length() == 1 {
+    return match args[0] {
+      VecB(bs) =>
+        if bs.length() == n {
+          VecB(bs.copy())
+        } else {
+          abort("simulate: '\{name}' length mismatch")
+        }
+      _ => VecB(Array::make(n, truthy(args[0])))
+    }
+  }
+  let out : Array[Bool] = Array(capacity=n)
+  for a in args {
+    match a {
+      VecB(bs) =>
+        for b in bs {
+          out.push(b)
+        }
+      _ => out.push(truthy(a))
+    }
+  }
+  if out.length() != n {
+    abort("simulate: '\{name}' expected \{n} bools, got \{out.length()}")
+  }
+  VecB(out)
 }
 
 ///|
@@ -2881,12 +3372,32 @@ fn eval_call(sim : Sim, callee : String, arg_exprs : Array[Expr]) -> SimValue {
   let args : Array[SimValue] = Array(
     capacity=arg_exprs.length() + (if receiver is Some(_) { 1 } else { 0 }),
   )
+  if receiver is None {
+    if name == "discard" {
+      sim.discarded.val = true
+      return Bool(false)
+    }
+    match eval_atomic_call(sim, name, arg_exprs) {
+      Some(v) => return v
+      None => ()
+    }
+  }
   match receiver {
-    Some(recv) => args.push(eval_expr(sim, recv))
+    Some(recv) => {
+      let rv = eval_expr(sim, recv)
+      if sim.discarded.val {
+        return Bool(false)
+      }
+      args.push(rv)
+    }
     None => ()
   }
   for a in arg_exprs {
-    args.push(eval_expr(sim, a))
+    let av = eval_expr(sim, a)
+    if sim.discarded.val {
+      return Bool(false)
+    }
+    args.push(av)
   }
   match sim.siblings.get(name) {
     Some(sf) =>
@@ -2899,6 +3410,7 @@ fn eval_call(sim : Sim, callee : String, arg_exprs : Array[Expr]) -> SimValue {
           sim.struct_defs,
           sim.module_env,
           sim.fuel,
+          discarded=sim.discarded,
         )
       }
     None => ()
@@ -2977,8 +3489,75 @@ fn dispatch_call(
     "vec2u" => make_vec_ctor(name, args, 2, U32K)
     "vec3u" => make_vec_ctor(name, args, 3, U32K)
     "vec4u" => make_vec_ctor(name, args, 4, U32K)
-    "vec2b" | "vec3b" | "vec4b" =>
-      abort("simulate: bool vector constructors unsupported in simulate v1")
+    "vec2b" => make_vecb_ctor(name, args, 2)
+    "vec3b" => make_vecb_ctor(name, args, 3)
+    "vec4b" => make_vecb_ctor(name, args, 4)
+    "textureDimensions" => {
+      need_args_range(name, args, 1, 2)
+      let lvl = if args.length() == 2 {
+        to_int32(args[1], name).max(0)
+      } else {
+        0
+      }
+      match args[0] {
+        TextureData(w, h, _) => {
+          if w <= 0 || h <= 0 {
+            abort(
+              "simulate: 'textureDimensions' requires positive width and height",
+            )
+          }
+          let dw = if lvl >= 31 { 1 } else { (w >> lvl).max(1) }
+          let dh = if lvl >= 31 { 1 } else { (h >> lvl).max(1) }
+          VecU([dw.reinterpret_as_uint(), dh.reinterpret_as_uint()])
+        }
+        _ => abort("simulate: 'textureDimensions' expects TextureData")
+      }
+    }
+    "textureLoad" => {
+      need_args_range(name, args, 2, 3)
+      match args[0] {
+        TextureData(w, h, data) => {
+          if w <= 0 || h <= 0 || data.length() < w * h * 4 {
+            abort(
+              "simulate: 'textureLoad' TextureData dimensions/length mismatch",
+            )
+          }
+          let (cx, cy) = tex_xy(args[1], name)
+          if cx < 0 || cx >= w || cy < 0 || cy >= h {
+            VecF([0.0, 0.0, 0.0, 0.0])
+          } else {
+            let base = (cy * w + cx) * 4
+            VecF([data[base], data[base + 1], data[base + 2], data[base + 3]])
+          }
+        }
+        _ => abort("simulate: 'textureLoad' expects TextureData")
+      }
+    }
+    "textureStore" => {
+      need_args(name, args, 3)
+      match args[0] {
+        TextureData(w, h, data) => {
+          if w <= 0 || h <= 0 || data.length() < w * h * 4 {
+            abort(
+              "simulate: 'textureStore' TextureData dimensions/length mismatch",
+            )
+          }
+          let (cx, cy) = tex_xy(args[1], name)
+          let px = comps_of(args[2], name)
+          if px.length() != 4 {
+            abort("simulate: 'textureStore' expects 4-component color")
+          }
+          if cx >= 0 && cx < w && cy >= 0 && cy < h {
+            let base = (cy * w + cx) * 4
+            for i in 0..<4 {
+              data[base + i] = px[i]
+            }
+          }
+          Scalar(0.0)
+        }
+        _ => abort("simulate: 'textureStore' expects TextureData")
+      }
+    }
     "array" => array_lit_value(args, "array()")
     _ =>
       match sim_bitcast_opt(name, args) {
@@ -3313,21 +3892,47 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
     // --- Selection / logic / comparisons / operator rows. ---
     "select" => {
       let (f, t, c) = a3(name, args)
-      if truthy(c) {
-        t
-      } else {
-        f
+      match c {
+        VecB(mask) =>
+          match (f, t) {
+            (VecB(fb), VecB(tb)) => {
+              if fb.length() != mask.length() || tb.length() != mask.length() {
+                abort("simulate: 'select' VecB mask length mismatch")
+              }
+              let out : Array[Bool] = Array(capacity=mask.length())
+              for i in 0..<mask.length() {
+                out.push(if mask[i] { tb[i] } else { fb[i] })
+              }
+              VecB(out)
+            }
+            _ => {
+              let kind = promote_kind(kind_of(f, name), kind_of(t, name))
+              let cf = comps_of(f, name)
+              let ct = comps_of(t, name)
+              if cf.length() != mask.length() || ct.length() != mask.length() {
+                abort("simulate: 'select' vector mask length mismatch")
+              }
+              let out : Array[Double] = Array(capacity=mask.length())
+              for i in 0..<mask.length() {
+                out.push(if mask[i] { ct[i] } else { cf[i] })
+              }
+              rebuild(kind, true, out)
+            }
+          }
+        _ => if truthy(c) { t } else { f }
       }
     }
     "all" =>
       match a1(name, args) {
         Bool(b) => Bool(b)
-        _ => abort("simulate: 'all' expects Bool in simulate v1")
+        VecB(bs) => Bool(bs.all(b => b))
+        _ => abort("simulate: 'all' expects Bool or VecB")
       }
     "any" =>
       match a1(name, args) {
         Bool(b) => Bool(b)
-        _ => abort("simulate: 'any' expects Bool in simulate v1")
+        VecB(bs) => Bool(bs.any(b => b))
+        _ => abort("simulate: 'any' expects Bool or VecB")
       }
     "eq" => {
       let (x, y) = a2(name, args)
@@ -3439,6 +4044,7 @@ fn builtin_impl(name : String, args : Array[SimValue]) -> SimValue {
         VecF(a) => UInt(a.length().to_int64().to_uint())
         VecI(a) => UInt(a.length().to_int64().to_uint())
         VecU(a) => UInt(a.length().to_int64().to_uint())
+        VecB(a) => UInt(a.length().to_int64().to_uint())
         Elems(a) => UInt(a.length().to_int64().to_uint())
         _ => abort("simulate: 'arrayLength' expects a vector/array value")
       }
@@ -3612,8 +4218,9 @@ fn uint_comps(v : SimValue, ctx : String) -> (Bool, Array[UInt32]) {
     VecF(a) => (true, a.map(x => x.to_int64().to_uint()))
     VecI(a) => (true, a.map(x => x.reinterpret_as_uint()))
     VecU(a) => (true, a.copy())
-    Bool(_) => abort("simulate: Bool used as integer (" + ctx + ")")
-    Struct(_) | Elems(_) =>
+    Bool(_) | VecB(_) =>
+      abort("simulate: Bool/VecB used as integer (" + ctx + ")")
+    Struct(_) | Elems(_) | TextureData(_, _, _) =>
       abort("simulate: non-integer used as integer (" + ctx + ")")
   }
 }

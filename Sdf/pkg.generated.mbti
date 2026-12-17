@@ -1,0 +1,88 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/typegpu/Sdf"
+
+import {
+  "opraying/typegpu/TypeGpu",
+  "opraying/webgpu/WebGPU",
+}
+
+// Values
+pub fn all_fns() -> Array[@TypeGpu.GpuFn]
+
+pub fn jfa_distance_fn() -> @TypeGpu.GpuFn
+
+pub fn jfa_init_seeds_fn() -> @TypeGpu.GpuFn
+
+pub fn jfa_step_fn() -> @TypeGpu.GpuFn
+
+pub fn op_extrude_x_fn() -> @TypeGpu.GpuFn
+
+pub fn op_extrude_y_fn() -> @TypeGpu.GpuFn
+
+pub fn op_extrude_z_fn() -> @TypeGpu.GpuFn
+
+pub fn op_smooth_difference_fn() -> @TypeGpu.GpuFn
+
+pub fn op_smooth_union_fn() -> @TypeGpu.GpuFn
+
+pub fn op_union_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_arc_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_bezier_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_box2d_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_box3d_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_box_frame3d_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_capped_cylinder_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_capped_torus_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_capsule_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_disk_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_hexagon2d_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_line3d_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_line_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_pie_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_plane_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_rhombus3d_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_rounded_box2d_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_rounded_box3d_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_sphere_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_torus_fn() -> @TypeGpu.GpuFn
+
+pub fn sd_triangle3d_fn() -> @TypeGpu.GpuFn
+
+// Errors
+
+// Types and methods
+pub struct JumpFloodRunner {
+  width : Int32
+  height : Int32
+  ping : @TypeGpu.TypedBuffer
+  pong : @TypeGpu.TypedBuffer
+  params : @TypeGpu.TypedBuffer
+  out_dist : @TypeGpu.TypedBuffer
+  out_tex : @TypeGpu.TypedTexture
+  // private fields
+}
+pub fn JumpFloodRunner::new(@TypeGpu.Root, Int32, Int32, label? : String) -> Self raise @WebGPU.GpuError
+pub fn JumpFloodRunner::run(Self, @TypeGpu.Root, @TypeGpu.TypedTexture) -> @TypeGpu.TypedBuffer raise @WebGPU.GpuError
+
+// Type aliases
+
+// Traits

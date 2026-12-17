@@ -99,6 +99,8 @@ pub fn normalize_number(String) -> String
 
 pub fn pack(Layout, Value, space? : AddressSpace) -> Bytes
 
+pub fn pack_soa_f32(ArrayView[ArrayView[Double]]) -> Bytes
+
 pub fn patch_bytes(Layout, AddressSpace, Array[(String, Value)]) -> Bytes
 
 pub fn patch_ranges(Layout, AddressSpace, ArrayView[(String, Value)]) -> Array[PatchWrite]
@@ -140,6 +142,8 @@ pub fn wgsl_method_name(String) -> String?
 pub fn wgsl_struct(Layout) -> String
 
 pub fn wgsl_type(Layout) -> String
+
+pub fn write_channels(Layout, ArrayView[(String, ArrayView[Value])], space? : AddressSpace) -> Bytes
 
 // Errors
 
@@ -323,6 +327,7 @@ pub(all) enum Layout {
   U16
   AtomicU32
   AtomicI32
+  AtomicVec2u
   Vec2b
   Vec3b
   Vec4b
@@ -484,9 +489,11 @@ pub(all) enum SimValue {
   VecF(Array[Double])
   VecI(Array[Int32])
   VecU(Array[UInt32])
+  VecB(Array[Bool])
   MatF(Int32, Int32, Array[Double])
   Struct(Map[String, SimValue])
   Elems(Array[SimValue])
+  TextureData(Int32, Int32, Array[Double])
 }
 
 pub struct Slot[T] {
@@ -639,6 +646,7 @@ pub(all) enum WgslType {
   Mat3x3f
   AtomicU32
   AtomicI32
+  AtomicVec2u
   Texture2d
   Texture2dArray
   Texture3d

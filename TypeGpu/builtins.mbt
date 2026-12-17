@@ -311,6 +311,8 @@ fn build_builtins() -> Array[BuiltinSig] {
     // WGSL returns a struct { old_value, exchanged }; approximated
     // here by the old_value type (U32) -- see the header note.
     sig1("atomicCompareExchangeWeak", U32, [AtomicU32, U32, U32]),
+    sig1("atomicStoreMax", F32, [AtomicVec2u, Vec2u]),
+    sig1("atomicStoreMin", F32, [AtomicVec2u, Vec2u]),
     // workgroupUniformLoad(&ptr) -> T; U32 is the value placeholder.
     // (The three barriers have no rows: see `barrier_builtin`.)
     sig1("workgroupUniformLoad", U32, [U32]),
@@ -448,8 +450,9 @@ let builtin_map : Map[String, BuiltinSig] = {
 
 ///|
 /// The full builtin registry, in WGSL-spec grouping order (no
-/// duplicate `name`s). 178 rows representing 178 of TypeGPU
-/// 0.12.7 `std`'s 189 exports; the other 11 are covered by the
+/// duplicate `name`s). 180 rows representing TypeGPU 0.12.12
+/// `std` exports (including `atomicStoreMax`/`atomicStoreMin`);
+/// the remaining special forms are covered by the
 /// `struct_returning_builtin`, `barrier_builtin`,
 /// `comptime_only_builtin`, and generic-`bitcast` helpers (see
 /// the file header for the accounting).

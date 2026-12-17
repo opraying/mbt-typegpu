@@ -35,6 +35,7 @@ fn type_name(ty : WgslType) -> String {
     Mat3x3f => "mat3x3f"
     AtomicU32 => "atomic<u32>"
     AtomicI32 => "atomic<i32>"
+    AtomicVec2u => "atomic<vec2u>"
     Texture2d => "texture_2d<f32>"
     Texture2dArray => "texture_2d_array<f32>"
     Texture3d => "texture_3d<f32>"
@@ -974,13 +975,17 @@ fn atomic_ret_type_from_first(
     | "atomicOr"
     | "atomicXor"
     | "atomicExchange"
-    | "atomicCompareExchangeWeak" => true
+    | "atomicCompareExchangeWeak"
+    | "atomicStoreMax"
+    | "atomicStoreMin" => true
     _ => false
   }
   if !is_atomic {
     return None
   }
-  if bare == "atomicStore" {
+  if bare == "atomicStore" ||
+    bare == "atomicStoreMax" ||
+    bare == "atomicStoreMin" {
     return Some(F32)
   }
   match first_ty {
@@ -2850,7 +2855,9 @@ fn expr_write_roots(expr : Expr, acc : Map[String, Bool]) -> Unit {
         | "atomicOr"
         | "atomicXor"
         | "atomicExchange"
-        | "atomicCompareExchangeWeak" =>
+        | "atomicCompareExchangeWeak"
+        | "atomicStoreMax"
+        | "atomicStoreMin" =>
           match args {
             [first, ..] =>
               match root_of(first) {

@@ -1,0 +1,98 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/typegpu/Geometry"
+
+import {
+  "moonbitlang/core/debug",
+  "opraying/typegpu/TypeGpu",
+}
+
+// Values
+pub fn all_fns() -> Array[@TypeGpu.GpuFn]
+
+pub fn bisect_ccw_fn() -> @TypeGpu.GpuFn
+
+pub fn bisect_no_check_fn() -> @TypeGpu.GpuFn
+
+pub fn cap_arrow_fn(length? : Double, width? : Double, slant? : Double) -> @TypeGpu.GpuFn
+
+pub fn cap_butt_fn() -> @TypeGpu.GpuFn
+
+pub fn cap_fn_for(CapStyle) -> @TypeGpu.GpuFn
+
+pub fn cap_square_fn() -> @TypeGpu.GpuFn
+
+pub fn cap_triangle_fn() -> @TypeGpu.GpuFn
+
+pub fn cap_wedge_fn() -> @TypeGpu.GpuFn
+
+pub fn circle_consecutive_tri_idx_fn() -> @TypeGpu.GpuFn
+
+pub fn circle_geometry(Int32) -> Array[(Double, Double)]
+
+pub fn circle_subdiv_level_fn() -> @TypeGpu.GpuFn
+
+pub fn circle_vertex_count(Int32) -> Int32
+
+pub fn circle_vertex_fn() -> @TypeGpu.GpuFn
+
+pub fn cross2d_fn() -> @TypeGpu.GpuFn
+
+pub fn external_normals_fn() -> @TypeGpu.GpuFn
+
+pub fn intersect_lines_fn() -> @TypeGpu.GpuFn
+
+pub fn join_bevel_fn() -> @TypeGpu.GpuFn
+
+pub fn join_fn_for(JoinStyle) -> @TypeGpu.GpuFn
+
+pub fn join_input_ty() -> @TypeGpu.WgslType
+
+pub fn join_miter_fn(limit? : Double) -> @TypeGpu.GpuFn
+
+pub fn join_round_fn() -> @TypeGpu.GpuFn
+
+pub fn line_control_point_ty() -> @TypeGpu.WgslType
+
+pub fn line_segment_indices(Int32) -> Array[UInt32]
+
+pub fn line_segment_output_ty() -> @TypeGpu.WgslType
+
+pub fn line_segment_wireframe_indices(Int32) -> Array[UInt32]
+
+pub fn line_vertex_fn(start_cap? : CapStyle, end_cap? : CapStyle, start_cap_slot? : @TypeGpu.Slot[@TypeGpu.External], end_cap_slot? : @TypeGpu.Slot[@TypeGpu.External]) -> @TypeGpu.GpuFn
+
+pub fn miter_point_no_check_fn() -> @TypeGpu.GpuFn
+
+pub fn polyline_vertex_fn(join_style? : JoinStyle, start_cap? : CapStyle, end_cap? : CapStyle, join_slot? : @TypeGpu.Slot[@TypeGpu.External], start_cap_slot? : @TypeGpu.Slot[@TypeGpu.External], end_cap_slot? : @TypeGpu.Slot[@TypeGpu.External]) -> @TypeGpu.GpuFn
+
+pub fn rot90ccw_fn() -> @TypeGpu.GpuFn
+
+pub fn rot90cw_fn() -> @TypeGpu.GpuFn
+
+pub fn slerp_approx_fn() -> @TypeGpu.GpuFn
+
+pub fn solve_join_fn() -> @TypeGpu.GpuFn
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum CapStyle {
+  Butt
+  Square
+  Arrow
+  Triangle
+  Wedge
+  Round
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum JoinStyle {
+  Bevel
+  Miter
+  Round
+}
+
+// Type aliases
+
+// Traits

@@ -6,4 +6,9 @@ import {
   "opraying/webgpu/WebGPUNative",
 }
 
+import {
+  "opraying/typegpu/Color",
+  "opraying/typegpu/Sdf",
+} for "test"
+
 supported_targets = "native"

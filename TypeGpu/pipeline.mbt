@@ -832,7 +832,7 @@ fn wgsl_storage_elem_min_size(elem : WgslType) -> UInt64? {
   match elem {
     F16 => Some(2UL)
     F32 | I32 | U32 | Bool | AtomicU32 | AtomicI32 | Vec2h => Some(4UL)
-    Vec2f | Vec2i | Vec2u | Vec3h | Vec4h => Some(8UL)
+    Vec2f | Vec2i | Vec2u | AtomicVec2u | Vec3h | Vec4h => Some(8UL)
     Vec3f | Vec4f | Vec3i | Vec4i | Vec3u | Vec4u | Mat2x2f => Some(16UL)
     Mat3x3f => Some(48UL)
     Mat4f => Some(64UL)
@@ -856,7 +856,7 @@ fn wgsl_type_align_size(
     Vec2h => (4, 4)
     Vec3h => (8, 6)
     Vec4h => (8, 8)
-    Vec2f | Vec2i | Vec2u | Vec2b => (8, 8)
+    Vec2f | Vec2i | Vec2u | Vec2b | AtomicVec2u => (8, 8)
     Vec3f | Vec3i | Vec3u | Vec3b => (16, 12)
     Vec4f | Vec4i | Vec4u | Vec4b => (16, 16)
     Mat2x2f => (8, 16)

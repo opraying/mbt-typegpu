@@ -257,10 +257,8 @@ test "builtins is_constructor_name recognizes bare WGSL constructors" {
 ///|
 test "builtins registry has no duplicate names" {
   let all = @TypeGpu.all_builtins()
-  // Exact row count: 178 of TypeGPU 0.12.7 std's 189 exports are
-  // rows here; the other 11 are frexp/modf (struct returns), the
-  // 3 barriers, the 5 comptime-only names, and generic bitcast.
-  assert_eq(all.length(), 178) catch {
+  // Exact row count: 180 builtin rows (178 base + atomicStoreMax + atomicStoreMin).
+  assert_eq(all.length(), 180) catch {
     err => abort(err.to_string())
   }
   for i in 0..<all.length() {

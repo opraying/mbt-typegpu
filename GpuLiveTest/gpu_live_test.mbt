@@ -1543,3 +1543,299 @@ test "gpu live: m3 TypedTexture::generate_mipmaps and optional TimestampQuerySet
   }
   assert_eq(device.take_uncaptured_errors(), [])
 }
+
+///|
+test "m4 live: SDF + Oklab + ACES tonemap + linear_to_srgb fragment pass" {
+  let exec = @GpuLiveTest.new_executor()
+  defer exec.destroy()
+  let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
+
+  let vs = @TypeGpu.GpuFn::new(
+    "m4_fsq_vs",
+    params=[{ name: "vid", ty: @TypeGpu.WgslType::U32, }],
+    param_attrs=[
+      { location: None, builtin: Some("vertex_index"), interpolate: None, },
+    ],
+    ret_fields=[
+      {
+        name: "pos",
+        ty: @TypeGpu.WgslType::Vec4f,
+        attr: { location: None, builtin: Some("position"), interpolate: None, },
+      },
+      {
+        name: "uv",
+        ty: @TypeGpu.WgslType::Vec2f,
+        attr: { location: Some(0), builtin: None, interpolate: None, },
+      },
+    ],
+    entry=@TypeGpu.EntryKind::Vertex,
+    as_entry=true,
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Let(
+        "x",
+        false,
+        @TypeGpu.Expr::Bin(
+          @TypeGpu.BinOp::Sub,
+          @TypeGpu.Expr::Call("f32", [
+            @TypeGpu.Expr::Bin(
+              @TypeGpu.BinOp::Shl,
+              @TypeGpu.Expr::Bin(
+                @TypeGpu.BinOp::BitAnd,
+                @TypeGpu.Expr::Var("vid"),
+                @TypeGpu.Expr::Num("1u"),
+              ),
+              @TypeGpu.Expr::Num("2u"),
+            ),
+          ]),
+          @TypeGpu.Expr::Num("1.0"),
+        ),
+      ),
+      @TypeGpu.Stmt::Let(
+        "y",
+        false,
+        @TypeGpu.Expr::Bin(
+          @TypeGpu.BinOp::Sub,
+          @TypeGpu.Expr::Call("f32", [
+            @TypeGpu.Expr::Bin(
+              @TypeGpu.BinOp::Shl,
+              @TypeGpu.Expr::Bin(
+                @TypeGpu.BinOp::BitAnd,
+                @TypeGpu.Expr::Var("vid"),
+                @TypeGpu.Expr::Num("2u"),
+              ),
+              @TypeGpu.Expr::Num("1u"),
+            ),
+          ]),
+          @TypeGpu.Expr::Num("1.0"),
+        ),
+      ),
+      @TypeGpu.Stmt::Let(
+        "uv",
+        false,
+        @TypeGpu.Expr::Bin(
+          @TypeGpu.BinOp::Add,
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Mul,
+            @TypeGpu.Expr::Call("vec2f", [
+              @TypeGpu.Expr::Var("x"),
+              @TypeGpu.Expr::Var("y"),
+            ]),
+            @TypeGpu.Expr::Num("0.5"),
+          ),
+          @TypeGpu.Expr::Num("0.5"),
+        ),
+      ),
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::ObjectLit([
+            (
+              "pos",
+              @TypeGpu.Expr::Call("vec4f", [
+                @TypeGpu.Expr::Var("x"),
+                @TypeGpu.Expr::Var("y"),
+                @TypeGpu.Expr::Num("0.0"),
+                @TypeGpu.Expr::Num("1.0"),
+              ]),
+            ),
+            ("uv", @TypeGpu.Expr::Var("uv")),
+          ]),
+        ),
+      ),
+    ]),
+  )
+
+  let fs = @TypeGpu.GpuFn::new(
+    "m4_sdf_color_fs",
+    params=[{ name: "uv", ty: @TypeGpu.WgslType::Vec2f, }],
+    param_attrs=[{ location: Some(0), builtin: None, interpolate: None, }],
+    ret=Some(@TypeGpu.WgslType::Vec4f),
+    entry=@TypeGpu.EntryKind::Fragment,
+    as_entry=true,
+    body=@TypeGpu.Stmt::Block([
+      @TypeGpu.Stmt::Let(
+        "p",
+        false,
+        @TypeGpu.Expr::Bin(
+          @TypeGpu.BinOp::Mul,
+          @TypeGpu.Expr::Bin(
+            @TypeGpu.BinOp::Sub,
+            @TypeGpu.Expr::Var("uv"),
+            @TypeGpu.Expr::Call("vec2f", [@TypeGpu.Expr::Num("0.5")]),
+          ),
+          @TypeGpu.Expr::Num("2.0"),
+        ),
+      ),
+      @TypeGpu.Stmt::Let(
+        "d",
+        false,
+        @TypeGpu.Expr::Call("sd_disk", [
+          @TypeGpu.Expr::Var("p"),
+          @TypeGpu.Expr::Num("0.45"),
+        ]),
+      ),
+      @TypeGpu.Stmt::Let(
+        "t",
+        false,
+        @TypeGpu.Expr::Call("smoothstep", [
+          @TypeGpu.Expr::Num("-0.05"),
+          @TypeGpu.Expr::Num("0.05"),
+          @TypeGpu.Expr::Var("d"),
+        ]),
+      ),
+      @TypeGpu.Stmt::Let(
+        "warm_lab",
+        false,
+        @TypeGpu.Expr::Call("vec3f", [
+          @TypeGpu.Expr::Num("0.78"),
+          @TypeGpu.Expr::Num("0.14"),
+          @TypeGpu.Expr::Num("0.09"),
+        ]),
+      ),
+      @TypeGpu.Stmt::Let(
+        "cool_lab",
+        false,
+        @TypeGpu.Expr::Call("vec3f", [
+          @TypeGpu.Expr::Num("0.28"),
+          @TypeGpu.Expr::Num("-0.03"),
+          @TypeGpu.Expr::Num("-0.09"),
+        ]),
+      ),
+      @TypeGpu.Stmt::Let(
+        "lab",
+        false,
+        @TypeGpu.Expr::Call("mix", [
+          @TypeGpu.Expr::Var("warm_lab"),
+          @TypeGpu.Expr::Var("cool_lab"),
+          @TypeGpu.Expr::Var("t"),
+        ]),
+      ),
+      @TypeGpu.Stmt::Let(
+        "lin",
+        false,
+        @TypeGpu.Expr::Call("oklab_to_linear_rgb", [@TypeGpu.Expr::Var("lab")]),
+      ),
+      @TypeGpu.Stmt::Let(
+        "toned",
+        false,
+        @TypeGpu.Expr::Call("aces", [@TypeGpu.Expr::Var("lin")]),
+      ),
+      @TypeGpu.Stmt::Let(
+        "srgb",
+        false,
+        @TypeGpu.Expr::Call("linear_to_srgb", [@TypeGpu.Expr::Var("toned")]),
+      ),
+      @TypeGpu.Stmt::Return(
+        Some(
+          @TypeGpu.Expr::Call("vec4f", [
+            @TypeGpu.Expr::Var("srgb"),
+            @TypeGpu.Expr::Num("1.0"),
+          ]),
+        ),
+      ),
+    ]),
+    deps=[
+      @Sdf.sd_disk_fn(),
+      @Color.oklab_to_linear_rgb_fn(),
+      @Color.aces_fn(),
+      @Color.linear_to_srgb_fn(),
+    ],
+  )
+
+  let dst_tex = root.typed_texture(
+    32,
+    32,
+    @gpu.TextureFormat::RGBA8Unorm,
+    usages=@gpu.TEXTURE_USAGE_RENDER_ATTACHMENT | @gpu.TEXTURE_USAGE_COPY_SRC,
+    label="m4-sdf-color-dst",
+  )
+  let desc = @TypeGpu.PipelineDesc::new(vs, fragment=fs)
+  root
+  .render_handle(desc, label="m4-sdf-color-pipe")
+  .draw_once(
+    dst_tex.view(),
+    clear_color=Some({ r: 0.0, g: 0.0, b: 0.0, a: 1.0, }),
+    vertex_count=3U,
+  )
+
+  let rgba = dst_tex.raw.read_rgba8()
+  assert_eq(rgba.length(), 32 * 32 * 4)
+
+  // Verify center pixel (16, 16) and corner pixel (0, 0) against CPU simulate_module.
+  let fs_mods = [
+    @Sdf.sd_disk_fn(),
+    @Color.oklab_to_linear_rgb_fn(),
+    @Color.aces_fn(),
+    @Color.linear_to_srgb_fn(),
+    fs,
+  ]
+  for coord in [(16, 16), (0, 0)] {
+    let px = coord.0
+    let py = coord.1
+    let u = (px.to_double() + 0.5) / 32.0
+    let v_coord = 1.0 - (py.to_double() + 0.5) / 32.0
+    let sim_res = @TypeGpu.simulate_module(fs_mods, "m4_sdf_color_fs", [
+      @TypeGpu.SimValue::VecF([u, v_coord]),
+    ])
+    let sim_rgba = match sim_res {
+      @TypeGpu.SimValue::VecF(cs) => cs
+      _ => abort("expected VecF from m4_sdf_color_fs")
+    }
+    let off = (py * 32 + px) * 4
+    for c in 0..<3 {
+      let gpu_v = rgba[off + c].to_int().to_double() / 255.0
+      assert_true((gpu_v - sim_rgba[c]).abs() <= 0.02)
+    }
+  }
+  let center_r = rgba[(16 * 32 + 16) * 4].to_int()
+  let corner_r = rgba[0].to_int()
+  assert_true(center_r > corner_r + 80)
+  assert_eq(device.take_uncaptured_errors(), [])
+}
+
+///|
+test "m4 live: Sdf JumpFloodRunner computes GPU distance map on Metal" {
+  let exec = @GpuLiveTest.new_executor()
+  defer exec.destroy()
+  let device = @gpu.GpuDevice::new(exec)
+  let root = @TypeGpu.Root::new(device)
+  defer root.dispose()
+
+  let w = 32
+  let h = 32
+  let seed_bytes = FixedArray::make(w * h * 4, b'\x00')
+  for y in 0..<h {
+    for x in 0..<w {
+      let dx = x - 16
+      let dy = y - 16
+      let off = (y * w + x) * 4
+      if dx * dx + dy * dy <= 36 {
+        seed_bytes[off] = b'\xff'
+        seed_bytes[off + 1] = b'\xff'
+        seed_bytes[off + 2] = b'\xff'
+      }
+      seed_bytes[off + 3] = b'\xff'
+    }
+  }
+  let seed_mask = root.typed_texture(
+    w,
+    h,
+    @gpu.TextureFormat::RGBA8Unorm,
+    usages=@gpu.TEXTURE_USAGE_TEXTURE_BINDING | @gpu.TEXTURE_USAGE_COPY_DST,
+    label="m4-jfa-mask",
+  )
+  seed_mask.write(seed_bytes.unsafe_reinterpret_as_bytes(), bytes_per_row=128U)
+
+  let runner = @Sdf.JumpFloodRunner::new(root, w, h, label="m4-jfa")
+  let dist_buf = runner.run(root, seed_mask)
+  let dist_raw = dist_buf.raw.read()
+  assert_eq(dist_raw.length(), w * h * 4)
+
+  let center_d = @GpuLiveTest.f32_bits_le(dist_raw, (16 * w + 16) * 4)
+  let corner_d = @GpuLiveTest.f32_bits_le(dist_raw, 0)
+  let expected_corner = (16.0 * 16.0 + 16.0 * 16.0).sqrt() - 6.0
+  assert_true(center_d <= -4.0)
+  assert_true((corner_d - expected_corner).abs() <= 2.5)
+  assert_eq(device.take_uncaptured_errors(), [])
+}

@@ -1,0 +1,59 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/typegpu/Color"
+
+import {
+  "opraying/typegpu/TypeGpu",
+}
+
+// Values
+pub fn aces_fn() -> @TypeGpu.GpuFn
+
+pub fn all_fns() -> Array[@TypeGpu.GpuFn]
+
+pub fn cbrt_fn() -> @TypeGpu.GpuFn
+
+pub fn compute_max_saturation_fn() -> @TypeGpu.GpuFn
+
+pub fn find_cusp_fn() -> @TypeGpu.GpuFn
+
+pub fn find_gamut_intersection_fn() -> @TypeGpu.GpuFn
+
+pub fn hable_curve_fn() -> @TypeGpu.GpuFn
+
+pub fn hable_fn() -> @TypeGpu.GpuFn
+
+pub fn hsv_to_rgb_fn() -> @TypeGpu.GpuFn
+
+pub fn linear_rgb_to_oklab_fn() -> @TypeGpu.GpuFn
+
+pub fn linear_to_srgb_fn() -> @TypeGpu.GpuFn
+
+pub fn neutral_fn() -> @TypeGpu.GpuFn
+
+pub fn oklab_gamut_clip_fn(alpha? : Double) -> @TypeGpu.GpuFn
+
+pub fn oklab_to_linear_rgb_fn() -> @TypeGpu.GpuFn
+
+pub fn oklab_to_rgb_fn() -> @TypeGpu.GpuFn
+
+pub fn parse_hex_rgb(String) -> (Double, Double, Double)?
+
+pub fn parse_hex_rgba(String) -> (Double, Double, Double, Double)?
+
+pub fn reinhard_fn() -> @TypeGpu.GpuFn
+
+pub fn rgb_to_hsv_fn() -> @TypeGpu.GpuFn
+
+pub fn rgb_to_oklab_fn() -> @TypeGpu.GpuFn
+
+pub fn rgb_to_ycbcr_fn() -> @TypeGpu.GpuFn
+
+pub fn srgb_to_linear_fn() -> @TypeGpu.GpuFn
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

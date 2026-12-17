@@ -1,0 +1,110 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/typegpu/Noise"
+
+import {
+  "opraying/typegpu/TypeGpu",
+  "opraying/webgpu/WebGPU",
+}
+
+// Values
+pub fn all_fns() -> Array[@TypeGpu.GpuFn]
+
+pub fn bpeter_next_fn() -> @TypeGpu.GpuFn
+
+pub fn bpeter_sample_fn() -> @TypeGpu.GpuFn
+
+pub fn bpeter_seed_fn() -> @TypeGpu.GpuFn
+
+pub fn create_perlin_table(seed? : UInt32) -> Array[UInt32]
+
+pub fn hash_fn() -> @TypeGpu.GpuFn
+
+pub fn lcg32_next_fn() -> @TypeGpu.GpuFn
+
+pub fn lcg32_sample_fn() -> @TypeGpu.GpuFn
+
+pub fn perlin_2d_gradient_fn() -> @TypeGpu.GpuFn
+
+pub fn perlin_2d_sample_fn() -> @TypeGpu.GpuFn
+
+pub fn perlin_2d_sample_with_gradient_fn() -> @TypeGpu.GpuFn
+
+pub fn perlin_3d_gradient_fn() -> @TypeGpu.GpuFn
+
+pub fn perlin_3d_sample_fn() -> @TypeGpu.GpuFn
+
+pub fn quintic_deriv2_fn() -> @TypeGpu.GpuFn
+
+pub fn quintic_interp2_fn() -> @TypeGpu.GpuFn
+
+pub fn quintic_interp3_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_bernoulli_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_cauchy_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_exponential_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_float01_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_in_unit_circle_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_in_unit_cube_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_in_unit_hemisphere_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_in_unit_sphere_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_normal_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_on_unit_circle_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_on_unit_cube_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_on_unit_hemisphere_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_on_unit_sphere_fn() -> @TypeGpu.GpuFn
+
+pub fn rand_uniform_exclusive_fn() -> @TypeGpu.GpuFn
+
+pub fn rotl_fn() -> @TypeGpu.GpuFn
+
+pub fn scramble_seed2_fn() -> @TypeGpu.GpuFn
+
+pub fn scramble_seed3_fn() -> @TypeGpu.GpuFn
+
+pub fn scramble_seed4_fn() -> @TypeGpu.GpuFn
+
+pub fn scramble_seed_fn() -> @TypeGpu.GpuFn
+
+pub fn u32_to_01_fn() -> @TypeGpu.GpuFn
+
+pub fn xoroshiro64ss_next_fn() -> @TypeGpu.GpuFn
+
+pub fn xoroshiro64ss_sample_fn() -> @TypeGpu.GpuFn
+
+pub fn xoroshiro64ss_seed2_fn() -> @TypeGpu.GpuFn
+
+pub fn xoroshiro64ss_seed3_fn() -> @TypeGpu.GpuFn
+
+pub fn xoroshiro64ss_seed4_fn() -> @TypeGpu.GpuFn
+
+pub fn xoroshiro64ss_seed_fn() -> @TypeGpu.GpuFn
+
+// Errors
+
+// Types and methods
+pub struct StaticPerlinCache {
+  width : Int32
+  height : Int32
+  buffer : @TypeGpu.TypedBuffer
+  get_gradient_fn : @TypeGpu.GpuFn
+}
+pub fn StaticPerlinCache::bind_fn(Self, @TypeGpu.GpuFn) -> @TypeGpu.GpuFn
+pub fn StaticPerlinCache::destroy(Self) -> Unit
+pub fn StaticPerlinCache::inject_slot(Self) -> @TypeGpu.ExternalSlot
+pub fn StaticPerlinCache::new(@TypeGpu.Root, Int32, Int32, group? : UInt32, binding? : UInt32, label? : String) -> Self raise @WebGPU.GpuError
+
+// Type aliases
+
+// Traits

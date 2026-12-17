@@ -38,6 +38,7 @@ fn leaf_key_of(layout : Layout) -> String? {
     Mat4f => Some("mat4x4f")
     AtomicU32 => Some("atomic<u32>")
     AtomicI32 => Some("atomic<i32>")
+    AtomicVec2u => Some("atomic<vec2u>")
     U16 => Some("u16")
     Vec2b => Some("vec2<bool>")
     Vec3b => Some("vec3<bool>")
@@ -58,6 +59,7 @@ fn layout_of_key(key : String) -> Layout {
     "f16" => F16
     "atomic<u32>" => AtomicU32
     "atomic<i32>" => AtomicI32
+    "atomic<vec2u>" => AtomicVec2u
     "vec2<bool>" => Vec2b
     "vec3<bool>" => Vec3b
     "vec4<bool>" => Vec4b

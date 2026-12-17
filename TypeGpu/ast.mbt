@@ -115,6 +115,7 @@ pub(all) enum WgslType {
   Mat3x3f
   AtomicU32
   AtomicI32
+  AtomicVec2u
   Texture2d
   Texture2dArray
   Texture3d
