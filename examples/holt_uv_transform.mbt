@@ -17,7 +17,17 @@
 /// are uncompiled generator inputs); `sin`/`cos` resolve as WGSL
 /// externals, mirroring `gallery_shaders.mbt`.
 /// @gpu
-pub fn holt_uv_transform(u : Double, v : Double, offset_x : Double, offset_y : Double, rotation_deg : Double, scale : Double, anchor_x : Double, anchor_y : Double, aspect : Double) -> Vec2f {
+pub fn holt_uv_transform(
+  u : Double,
+  v : Double,
+  offset_x : Double,
+  offset_y : Double,
+  rotation_deg : Double,
+  scale : Double,
+  anchor_x : Double,
+  anchor_y : Double,
+  aspect : Double,
+) -> Vec2f {
   let rotation_rad = rotation_deg * 0.0174532925
   let cos_angle = cos(rotation_rad)
   let sin_angle = sin(rotation_rad)
@@ -27,5 +37,8 @@ pub fn holt_uv_transform(u : Double, v : Double, offset_x : Double, offset_y : D
   let square_y = centered_y
   let rotated_x = square_x * cos_angle - square_y * sin_angle
   let rotated_y = square_x * sin_angle + square_y * cos_angle
-  vec2f(rotated_x / aspect - offset_x + anchor_x, rotated_y - offset_y + anchor_y)
+  vec2f(
+    rotated_x / aspect - offset_x + anchor_x,
+    rotated_y - offset_y + anchor_y,
+  )
 }

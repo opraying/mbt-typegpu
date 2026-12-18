@@ -35,7 +35,15 @@
 /// helpers defined; `sin`/`atan2`/`sqrt`/`fract`/`floor`/`abs`/
 /// `min`/`max`/`clamp` are WGSL externals.
 /// @gpu
-pub fn workbench_dials(u : Double, v : Double, t : Double, aspect : Double, value : Double, segments : Double, form : Double) -> Double {
+pub fn workbench_dials(
+  u : Double,
+  v : Double,
+  t : Double,
+  aspect : Double,
+  value : Double,
+  segments : Double,
+  form : Double,
+) -> Double {
   let px = (u - 0.5) * aspect
   let mut cy = 0.7
   let mut start = 0.0 - 1.5707964

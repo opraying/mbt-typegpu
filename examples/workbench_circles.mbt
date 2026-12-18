@@ -9,6 +9,8 @@
 /// `smoothstep(0.02, 0, dist)`. The same edge-fade idiom appears in
 /// the fragment of `typegpu/circles.ts` (`clamp((r - 0.9) * 20, 0,
 // 0.5)` mix), which is why this file carries the circles name.
+
+///|
 /// License: MIT, Copyright (c) 2026 Yifeng "Evan" Wang (`LICENSE` at
 /// the workbench root).
 ///
@@ -21,7 +23,14 @@
 /// field body. No host helpers defined; `sin`/`sqrt`/`clamp` are
 /// WGSL externals.
 /// @gpu
-pub fn workbench_circles(u : Double, v : Double, t : Double, base_radius : Double, pulse : Double, speed : Double) -> Double {
+pub fn workbench_circles(
+  u : Double,
+  v : Double,
+  t : Double,
+  base_radius : Double,
+  pulse : Double,
+  speed : Double,
+) -> Double {
   let px = (u - 0.5) * 2.0
   let py = (v - 0.5) * 2.0
   let radius = base_radius + pulse * sin(t * speed)

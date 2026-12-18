@@ -19,7 +19,16 @@
 /// `strength` keeps upstream's sign convention (negative = bulge).
 /// No host helpers defined; `sqrt`/`min`/`max`/`clamp` are WGSL externals.
 /// @gpu
-pub fn holt_warp_bulge(u : Double, v : Double, center_x : Double, center_y : Double, strength : Double, radius : Double, falloff : Double, aspect : Double) -> Vec2f {
+pub fn holt_warp_bulge(
+  u : Double,
+  v : Double,
+  center_x : Double,
+  center_y : Double,
+  strength : Double,
+  radius : Double,
+  falloff : Double,
+  aspect : Double,
+) -> Vec2f {
   let effect_radius = radius * 0.5
   let inner_radius = effect_radius * max(1.0 - falloff - 0.001, 0.0)
   let dx = u * aspect - center_x * aspect

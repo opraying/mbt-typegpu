@@ -28,7 +28,12 @@
 /// fades the raw distance itself. No host helpers defined;
 /// `sin`/`cos`/`sqrt`/`abs`/`min`/`max` are WGSL externals.
 /// @gpu
-pub fn workbench_sdf(u : Double, v : Double, t : Double, aspect : Double) -> Double {
+pub fn workbench_sdf(
+  u : Double,
+  v : Double,
+  t : Double,
+  aspect : Double,
+) -> Double {
   let px = (u - 0.5) * 2.0 * aspect
   let py = (v - 0.5) * 2.0
   let scx = 0.35 * sin(t)

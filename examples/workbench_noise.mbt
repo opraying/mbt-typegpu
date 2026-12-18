@@ -21,7 +21,12 @@
 /// can apply `pow(value, k)` app-side. No host helpers defined;
 /// `sin`/`floor`/`fract` are WGSL externals.
 /// @gpu
-pub fn workbench_noise(u : Double, v : Double, t : Double, scale : Double) -> Double {
+pub fn workbench_noise(
+  u : Double,
+  v : Double,
+  t : Double,
+  scale : Double,
+) -> Double {
   let px0 = u + t * 0.13
   let py0 = v + t * 0.07
   let mut freq = scale

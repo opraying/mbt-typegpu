@@ -21,7 +21,15 @@
 /// handling keeps upstream's UV-scaled delta. No host helpers
 /// defined; `atan2`/`floor`/`min` are WGSL externals.
 /// @gpu
-pub fn holt_reveal_angular(u : Double, v : Double, aspect : Double, center_x : Double, center_y : Double, start_deg : Double, mode : Double) -> Double {
+pub fn holt_reveal_angular(
+  u : Double,
+  v : Double,
+  aspect : Double,
+  center_x : Double,
+  center_y : Double,
+  start_deg : Double,
+  mode : Double,
+) -> Double {
   let rel_x = (u - center_x) * aspect
   let rel_y = v - center_y
   let ang = atan2(rel_y, rel_x)

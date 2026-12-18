@@ -54,7 +54,18 @@ pub let wave_next : StorageArray[Double] = []
 
 ///|
 /// @compute(8, 8, 1)
-pub fn holt_wave_step(gid : Vec3u, width : Int32, height : Int32, dt : Double, damping : Double, cursor_x : Double, cursor_y : Double, cursor_speed : Double, radius : Double, aspect : Double) -> Unit {
+pub fn holt_wave_step(
+  gid : Vec3u,
+  width : Int32,
+  height : Int32,
+  dt : Double,
+  damping : Double,
+  cursor_x : Double,
+  cursor_y : Double,
+  cursor_speed : Double,
+  radius : Double,
+  aspect : Double,
+) -> Unit {
   let cx = i32(gid.x)
   let cy = i32(gid.y)
   if cx < width && cy < height {
@@ -96,7 +107,10 @@ pub fn holt_wave_step(gid : Vec3u, width : Int32, height : Int32, dt : Double, d
     let dist_sq = ddx * ddx + ddy * ddy
     let limit = radius * 3.0
     if dist_sq < limit * limit && cursor_speed > 0.01 {
-      let influence = (exp(0.0 - dist_sq / (radius * radius)) - 0.00012340980408667956) * 1.000123425035946
+      let influence = (
+          exp(0.0 - dist_sq / (radius * radius)) - 0.00012340980408667956
+        ) *
+        1.000123425035946
       next = next - influence * cursor_speed * dt * 3.0
     }
     wave_next[idx] = next

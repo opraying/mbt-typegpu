@@ -22,7 +22,12 @@
 /// defined; `sin`/`cos`/`exp`/`sqrt`/`fract`/`abs`/`clamp`/`max` are
 /// WGSL externals.
 /// @gpu
-pub fn workbench_disco(u : Double, v : Double, t : Double, aspect : Double) -> Double {
+pub fn workbench_disco(
+  u : Double,
+  v : Double,
+  t : Double,
+  aspect : Double,
+) -> Double {
   let mut px = (u - 0.5) * 2.0
   let mut py = (v - 0.5) * 2.0
   if aspect > 1.0 {

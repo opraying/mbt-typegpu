@@ -43,7 +43,19 @@ pub let next_vel : StorageArray[Double] = []
 
 ///|
 /// @compute(64, 1, 1)
-pub fn workbench_boids_step(gid : Vec3u, count : Int32, scan_limit : Int32, sep_dist : Double, sep_strength : Double, ali_dist : Double, ali_strength : Double, coh_dist : Double, coh_strength : Double, max_speed : Double, domain : Double) -> Unit {
+pub fn workbench_boids_step(
+  gid : Vec3u,
+  count : Int32,
+  scan_limit : Int32,
+  sep_dist : Double,
+  sep_strength : Double,
+  ali_dist : Double,
+  ali_strength : Double,
+  coh_dist : Double,
+  coh_strength : Double,
+  max_speed : Double,
+  domain : Double,
+) -> Unit {
   let i = i32(gid.x)
   if i < count {
     let mut scan = count

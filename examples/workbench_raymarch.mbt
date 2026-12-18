@@ -27,8 +27,13 @@
 /// darkening. No host helpers defined; `sin`/`cos`/`sqrt`/`abs`/
 /// `min`/`max`/`floor`/`fract`/`clamp` are WGSL externals.
 /// @gpu
-pub fn workbench_raymarch(u : Double, v : Double, t : Double, aspect : Double) -> Double {
-  let px = ((u - 0.5) * 2.0) * aspect
+pub fn workbench_raymarch(
+  u : Double,
+  v : Double,
+  t : Double,
+  aspect : Double,
+) -> Double {
+  let px = (u - 0.5) * 2.0 * aspect
   let py = (v - 0.5) * 2.0
   let rlen = sqrt(px * px + py * py + 1.0)
   let rdx = px / rlen
@@ -63,9 +68,20 @@ pub fn workbench_raymarch(u : Double, v : Double, t : Double, aspect : Double) -
     let ox = max(qx, 0.0)
     let oy = max(qy, 0.0)
     let oz = max(qz, 0.0)
-    let dbox = sqrt(ox * ox + oy * oy + oz * oz) + min(max(qx, max(qy, qz)), 0.0)
-    let da = sqrt((lx - o1x) * (lx - o1x) + (ly - o1y) * (ly - o1y) + (lz - o1z) * (lz - o1z)) - 0.5
-    let db = sqrt((lx - o2x) * (lx - o2x) + (ly - o2y) * (ly - o2y) + (lz - o2z) * (lz - o2z)) - 0.3
+    let dbox = sqrt(ox * ox + oy * oy + oz * oz) +
+      min(max(qx, max(qy, qz)), 0.0)
+    let da = sqrt(
+        (lx - o1x) * (lx - o1x) +
+        (ly - o1y) * (ly - o1y) +
+        (lz - o1z) * (lz - o1z),
+      ) -
+      0.5
+    let db = sqrt(
+        (lx - o2x) * (lx - o2x) +
+        (ly - o2y) * (ly - o2y) +
+        (lz - o2z) * (lz - o2z),
+      ) -
+      0.3
     let h1 = max(0.1 - abs(da - db), 0.0) / 0.1
     let dsph = min(da, db) - h1 * h1 * 0.1 * 0.25
     let h2 = max(0.2 - abs(dsph - dbox), 0.0) / 0.2

@@ -33,7 +33,12 @@ pub let mat_out : StorageArray[Double] = []
 
 ///|
 /// @compute(8, 8, 1)
-pub fn workbench_matmul(gid : Vec3u, rows : Int32, shared : Int32, cols : Int32) -> Unit {
+pub fn workbench_matmul(
+  gid : Vec3u,
+  rows : Int32,
+  shared : Int32,
+  cols : Int32,
+) -> Unit {
   let row = i32(gid.x)
   let col = i32(gid.y)
   if row < rows && col < cols {
